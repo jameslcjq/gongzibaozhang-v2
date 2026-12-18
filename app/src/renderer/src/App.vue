@@ -47,6 +47,7 @@ const PayrollAnnualReportPage = defineAsyncComponent(() => import('./components/
 const SalaryBriefPanel = defineAsyncComponent(() => import('./components/SalaryBriefPanel.vue'))
 const HistorySalaryPage = defineAsyncComponent(() => import('./components/HistorySalaryPage.vue'))
 const PersonnelBudgetCheckPage = defineAsyncComponent(() => import('./components/PersonnelBudgetCheckPage.vue'))
+const BudgetPersonnelPage = defineAsyncComponent(() => import('./components/BudgetPersonnelPage.vue'))
 const ArchivePage = defineAsyncComponent(() => import('./components/ArchivePage.vue'))
 import { internalToolsEnabled } from './internalToolsMode'
 import type {
@@ -112,6 +113,7 @@ const activeModuleKey = ref((visibleModules[0] ?? modules[0]).key)
 const hasVisitedPayrollModule = ref(activeModuleKey.value === 'payroll')
 const hasVisitedIntegrationModule = ref(activeModuleKey.value === 'integration')
 const hasVisitedBudgetCheckModule = ref(activeModuleKey.value === 'budgetCheck')
+const hasVisitedBudgetModule = ref(activeModuleKey.value === 'budget')
 const hasVisitedArchiveModule = ref(activeModuleKey.value === 'archive')
 const archiveEntryStorageKey = 'salary-system:archive-entry-enabled'
 const archiveEntryEnabled = ref(localStorage.getItem(archiveEntryStorageKey) !== '0')
@@ -455,6 +457,9 @@ watch(activeModuleKey, () => {
   }
   if (activeModuleKey.value === 'budgetCheck') {
     hasVisitedBudgetCheckModule.value = true
+  }
+  if (activeModuleKey.value === 'budget') {
+    hasVisitedBudgetModule.value = true
   }
   if (activeModuleKey.value === 'archive') {
     hasVisitedArchiveModule.value = true
@@ -1145,6 +1150,12 @@ onUnmounted(() => {
         v-if="hasVisitedBudgetCheckModule"
         v-show="activeModuleKey === 'budgetCheck'"
         :active="activeModuleKey === 'budgetCheck'"
+      />
+
+      <BudgetPersonnelPage
+        v-if="hasVisitedBudgetModule"
+        v-show="activeModuleKey === 'budget'"
+        :active="activeModuleKey === 'budget'"
       />
 
       <ArchivePage

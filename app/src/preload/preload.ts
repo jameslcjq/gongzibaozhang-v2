@@ -897,6 +897,34 @@ const salaryApi = {
       unitName: string
     }): Promise<import('@shared/personnelBudgetTypes').PersonnelBudgetExportResult> =>
       ipcRenderer.invoke('personnel-budget:export-audit', payload)
+  },
+  budgetPersonnel: {
+    getSalarySources: (): Promise<import('@shared/budgetPersonnelTypes').BudgetPersonnelSalarySourceSummary> =>
+      ipcRenderer.invoke('budget-v17:salary-sources'),
+    pickExcel: (title?: string): Promise<string | null> =>
+      ipcRenderer.invoke('budget-v17:pick-excel', title),
+    preview: (
+      input: import('@shared/budgetPersonnelTypes').BudgetPersonnelRunInput
+    ): Promise<import('@shared/budgetPersonnelTypes').BudgetPersonnelPreviewResult> =>
+      ipcRenderer.invoke('budget-v17:preview', input),
+    exportReconcile: (
+      input: import('@shared/budgetPersonnelTypes').BudgetPersonnelRunInput
+    ): Promise<import('@shared/budgetPersonnelTypes').BudgetPersonnelExportResult> =>
+      ipcRenderer.invoke('budget-v17:export', input),
+    getRules: (): Promise<import('@shared/budgetPersonnelTypes').BudgetPersonnelRuleState> =>
+      ipcRenderer.invoke('budget-v17:rules-get'),
+    saveRules: (
+      rawRules: unknown
+    ): Promise<import('@shared/budgetPersonnelTypes').BudgetPersonnelRuleState> =>
+      ipcRenderer.invoke('budget-v17:rules-save', rawRules),
+    resetRules: (): Promise<import('@shared/budgetPersonnelTypes').BudgetPersonnelRuleState> =>
+      ipcRenderer.invoke('budget-v17:rules-reset'),
+    exportRules: (): Promise<{ filePath: string }> =>
+      ipcRenderer.invoke('budget-v17:rules-export'),
+    importRules: (
+      filePath?: string
+    ): Promise<import('@shared/budgetPersonnelTypes').BudgetPersonnelRuleState | null> =>
+      ipcRenderer.invoke('budget-v17:rules-import', filePath)
   }
 }
 
