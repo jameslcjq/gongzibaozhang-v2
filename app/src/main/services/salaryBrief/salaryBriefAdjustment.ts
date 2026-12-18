@@ -63,10 +63,19 @@ type ActiveRow = Record<string, unknown> & { id: number }
 
 async function readBrief(filePath: string) {
   const workbook = await readExternalWorkbook(filePath, { type: 'buffer', cellDates: false })
-  const sheet = workbook.Sheets[workbook.SheetNames[0]]
-  if (!sheet) throw new Error('调资简表是空的')
-  const aoa = XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1, defval: '', raw: true })
-  return parseSalaryBrief(aoa)
+  if (!workbook.SheetNames.length) throw new Error('调资简表是空的')
+  let lastError: unknown = null
+  for (const sheetName of workbook.SheetNames) {
+    const sheet = workbook.Sheets[sheetName]
+    if (!sheet) continue
+    const aoa = XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1, defval: '', raw: true })
+    try {
+      return parseSalaryBrief(aoa)
+    } catch (error) {
+      lastError = error
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error('调资简表里没有人员数据')
 }
 
 type Context = Awaited<ReturnType<typeof buildContext>>

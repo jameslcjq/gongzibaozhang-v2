@@ -197,8 +197,9 @@ export function extractRowStructuredSummary(
   cells: readonly string[],
   headings: readonly string[] = []
 ): ArchiveRowStructuredSummary {
-  const normHeadings = headings.map((h) => String(h ?? '').trim())
-  const safeCells = alignRowCellsToHeadings(cells, normHeadings).cells
+  const aligned = alignRowCellsToHeadings(cells, headings)
+  const normHeadings = aligned.headings
+  const safeCells = aligned.cells
 
   let nameIdx = findHeadingIndex(normHeadings, /^姓名$|姓名/)
   const genderIdx = findHeadingIndex(normHeadings, /^性别$|性别/)
@@ -1208,8 +1209,27 @@ export function getEnrichedArchivePageDetail(
     }
   })
 
+  // 若整页数据行均命中了更匹配的标准花名册模板（如 27 列「职称变动+教护龄」被 OCR 误标为 27 列「年度晋级+提高10%」），
+  // 同步纠偏 layoutMeta.headings，使页面「校准」弹窗也展示正确列名。
+  let resolvedLayoutMeta = detail.layoutMeta
+  if (resolvedLayoutMeta && resolvedLayoutMeta.headings.length >= 8) {
+    const firstValidRow = detail.rows.find(
+      (r) => (!latestRunId || r.runId === latestRunId) && r.kind === 'main' && !r.voided && r.rawCells.length === resolvedLayoutMeta!.headings.length
+    )
+    if (firstValidRow) {
+      const probe = alignRowCellsToHeadings(firstValidRow.latestRevision?.reviewedCells ?? firstValidRow.rawCells, resolvedLayoutMeta.headings)
+      if (probe.shifted && probe.headings.length === resolvedLayoutMeta.headings.length) {
+        resolvedLayoutMeta = {
+          ...resolvedLayoutMeta,
+          headings: probe.headings
+        }
+      }
+    }
+  }
+
   return {
     ...detail,
+    layoutMeta: resolvedLayoutMeta,
     rows: enrichedRows
   }
 }

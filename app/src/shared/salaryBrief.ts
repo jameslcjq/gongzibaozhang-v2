@@ -210,7 +210,10 @@ export function parseSalaryBrief(aoa: unknown[][]): SalaryBriefParseResult {
       ...(schoolingYearsCol >= 0 ? { schoolingYears: optionalNumber(row[schoolingYearsCol]) } : {})
     })
   }
-  if (!records.length) throw new Error('调资简表里没有人员数据')
+  if (!records.length) {
+    const sampleWarn = warnings.length ? `（${warnings.slice(0, 2).join('；')}）` : `（表头在第 ${headerRow + 1} 行，工作表共 ${aoa.length} 行）`
+    throw new Error(`调资简表里没有人员数据${sampleWarn}`)
+  }
   return {
     title,
     cutoff,

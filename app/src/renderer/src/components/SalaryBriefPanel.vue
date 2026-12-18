@@ -138,6 +138,8 @@ const watcherBusyCount = computed(() => {
 const totalArchiveIssueCount = computed(() =>
   archiveBatchIds.value.reduce((acc, id) => acc + (archiveBatchSummaries.value[id]?.issueCount ?? 0), 0)
 )
+// 已有《工资相关数据简表》兜底时，年度调资页不再提示档案图片待校准（统一在「工资档案」页提醒）
+const showArchiveIssueBanner = computed(() => !currentBriefPath.value && totalArchiveIssueCount.value > 0)
 
 const firstIssueBatchId = computed(
   () => archiveBatchIds.value.find((id) => (archiveBatchSummaries.value[id]?.issueCount ?? 0) > 0) ?? ''
@@ -783,7 +785,7 @@ function round2(value: number): number {
       <div
         class="source-status-banner"
         :class="
-          watcherBusyCount > 0 || totalArchiveIssueCount > 0
+          watcherBusyCount > 0 || showArchiveIssueBanner
             ? 'is-orange'
             : hasAnySource
               ? 'is-green'
@@ -798,7 +800,7 @@ function round2(value: number): number {
               <span>识别并按官方工资标准表校准完成后，将自动载入并计算补发金额。</span>
             </div>
           </template>
-          <template v-else-if="hasAnySource && totalArchiveIssueCount > 0">
+          <template v-else-if="hasAnySource && showArchiveIssueBanner">
             <span class="status-dot is-orange" />
             <div class="banner-text">
               <strong>已自动载入 {{ adjustmentYear }} 年调资数据（{{ mountedSourceSummary }}），其中 {{ totalArchiveIssueCount }} 条待校准</strong>
@@ -822,7 +824,7 @@ function round2(value: number): number {
 
         <div class="banner-actions">
           <el-button
-            v-if="totalArchiveIssueCount > 0 && firstIssueBatchId"
+            v-if="showArchiveIssueBanner && firstIssueBatchId"
             size="small"
             type="warning"
             @click="calibrateArchiveBatch(firstIssueBatchId)"

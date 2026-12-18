@@ -1799,70 +1799,119 @@ function scoreAlignedCells(cells: readonly string[], headings: readonly string[]
   return score
 }
 
+const CANONICAL_ROSTER_HEADING_TEMPLATES: readonly (readonly string[])[] = [
+  // 27 列：职称等级变动花名册（含「教护龄」列，9 + 7 + 7 + 4 = 27）
+  [
+    '序号', '人员编号', '姓名', '性别', '工作时间', '工作年限', '应计学龄', '最高学历', '教护龄',
+    '变动前小计', '变动前岗位', '变动前岗位工资', '变动前薪级', '变动前薪级工资', '变动前义教津贴', '变动前义教补贴',
+    '变动后小计', '变动后岗位', '变动后岗位工资', '变动后薪级', '变动后薪级工资', '变动后义教津贴', '变动后义教补贴',
+    '月增资额', '起薪年月', '补发月数', '补发金额'
+  ],
+  // 27 列：每年一次晋级花名册扩展版（含「教护龄」「提高10%」「岗位」「上年考核」，12 + 6 + 6 + 3 = 27）
+  [
+    '序号', '人员编号', '姓名', '性别', '工作时间', '工作年限', '应计学龄', '最高学历', '教护龄', '提高10%', '岗位', '上年考核',
+    '变动前小计', '变动前岗位工资', '变动前薪级', '变动前薪级工资', '变动前义教津贴', '变动前义教补贴',
+    '变动后小计', '变动后岗位工资', '变动后薪级', '变动后薪级工资', '变动后义教津贴', '变动后义教补贴',
+    '月增资额', '补发月数', '补发金额'
+  ],
+  // 26 列：职称等级变动花名册标准版（无「教护龄」，8 + 7 + 7 + 4 = 26）
+  [
+    '序号', '人员编号', '姓名', '性别', '工作时间', '工作年限', '应计学龄', '最高学历',
+    '变动前小计', '变动前岗位', '变动前岗位工资', '变动前薪级', '变动前薪级工资', '变动前义教津贴', '变动前义教补贴',
+    '变动后小计', '变动后岗位', '变动后岗位工资', '变动后薪级', '变动后薪级工资', '变动后义教津贴', '变动后义教补贴',
+    '月增资额', '起薪年月', '补发月数', '补发金额'
+  ],
+  // 26 列：每年一次晋级花名册标准版（含「岗位」「上年考核」，10 + 6 + 6 + 4 = 26）
+  [
+    '序号', '人员编号', '姓名', '性别', '工作时间', '工作年限', '应计学龄', '最高学历', '岗位', '上年考核',
+    '变动前小计', '变动前岗位工资', '变动前薪级', '变动前薪级工资', '变动前义教津贴', '变动前义教补贴',
+    '变动后小计', '变动后岗位工资', '变动后薪级', '变动后薪级工资', '变动后义教津贴', '变动后义教补贴',
+    '月增资额', '起薪年月', '补发月数', '补发金额'
+  ],
+  // 25 列：职称/定级花名册（无「工作年限」，7 + 7 + 7 + 4 = 25）
+  [
+    '序号', '人员编号', '姓名', '性别', '工作时间', '应计学龄', '最高学历',
+    '变动前小计', '变动前岗位', '变动前岗位工资', '变动前薪级', '变动前薪级工资', '变动前义教津贴', '变动前义教补贴',
+    '变动后小计', '变动后岗位', '变动后岗位工资', '变动后薪级', '变动后薪级工资', '变动后义教津贴', '变动后义教补贴',
+    '月增资额', '起薪年月', '补发月数', '补发金额'
+  ]
+]
+
 /**
- * 基于列内容特征锚点（岗位等级、薪级、起薪年月、金额列）自动检测并纠偏 OCR 切列错位。
- * 典型场景：老版花名册多出一列窄空白「教护龄」或红章遮挡导致表线少切/多切 1~2 列，
- * 使「最高学历」之后所有工资列整体左移或右移。
+ * 基于列内容特征锚点（岗位等级、薪级、起薪年月、金额列）自动检测并纠偏：
+ * 1. 同列数不同版式误判（如 27 列「职称变动+教护龄」被 OCR 模板误标为 27 列「每年晋级+提高10%」）；
+ * 2. 窄空白列或红章遮挡导致表线少切/多切 1~2 列的整行错位。
  */
 export function alignRowCellsToHeadings(
   cells: readonly string[],
   headings: readonly string[]
-): { cells: string[]; shifted: boolean } {
+): { cells: string[]; headings: string[]; shifted: boolean } {
   const safeCells = cells.map((c) => String(c ?? '').trim())
-  if (headings.length < 8 || safeCells.length < 6) {
-    return { cells: safeCells, shifted: false }
+  const safeHeadings = headings.map((h) => String(h ?? '').trim())
+  if (safeHeadings.length < 8 || safeCells.length < 6) {
+    return { cells: safeCells, headings: safeHeadings, shifted: false }
   }
 
-  const baseScore = scoreAlignedCells(safeCells, headings)
+  const baseScore = scoreAlignedCells(safeCells, safeHeadings)
   let bestScore = baseScore
   let bestCells = safeCells
+  let bestHeadings = safeHeadings
 
-  // 找到左侧身份区与右侧工资区的自然分界点（通常在工作时间/工作年限/应计学龄/最高学历附近）
+  // 1. 优先检验同列数（或相差 0 列）的其他标准花名册模板，解决如 27 列职称变动被误判为 27 列年度晋级的问题
+  for (const tpl of CANONICAL_ROSTER_HEADING_TEMPLATES) {
+    if (tpl.length !== safeCells.length) continue
+    const s = scoreAlignedCells(safeCells, tpl)
+    if (s > bestScore) {
+      bestScore = s
+      bestCells = safeCells
+      bestHeadings = [...tpl]
+    }
+  }
+
+  // 2. 检验左侧身份区与右侧工资区分界处的 ±1~2 列错位
   const splitCandidates = new Set<number>()
-  const eduIdx = headings.findIndex((h) => /最高学历|学历|教护龄|上年考核|考核/.test(normHeading(h)))
-  const workYearsIdx = headings.findIndex((h) => /工作年限|工龄|应计学龄/.test(normHeading(h)))
-  const firstSalaryIdx = headings.findIndex((h) => /小计|变动前|岗位工资|岗位等级|岗位/.test(normHeading(h)))
+  const eduIdx = safeHeadings.findIndex((h) => /最高学历|学历|教护龄|上年考核|考核/.test(normHeading(h)))
+  const workYearsIdx = safeHeadings.findIndex((h) => /工作年限|工龄|应计学龄/.test(normHeading(h)))
+  const firstSalaryIdx = safeHeadings.findIndex((h) => /小计|变动前|岗位工资|岗位等级|岗位/.test(normHeading(h)))
   for (const idx of [eduIdx, eduIdx + 1, workYearsIdx, workYearsIdx + 1, firstSalaryIdx, 6, 7, 8, 9]) {
-    if (idx >= 3 && idx <= Math.min(safeCells.length, headings.length) - 3) {
+    if (idx >= 3 && idx <= Math.min(safeCells.length, safeHeadings.length) - 3) {
       splitCandidates.add(idx)
     }
   }
 
   for (const splitAt of splitCandidates) {
-    // 1. 删除 splitAt 处多余的 1~2 列（例如 OCR 多切出窄空白「教护龄」列，导致右侧全右移）
     for (const removeCount of [1, 2]) {
       if (splitAt + removeCount >= safeCells.length) continue
       const removed = safeCells.slice(splitAt, splitAt + removeCount)
-      // 不删除包含明显岗位等级/日期/大额工资的列
       if (removed.some((c) => isPostLevelCell(c) || isYmCell(c))) continue
       const candidate = [...safeCells.slice(0, splitAt), ...safeCells.slice(splitAt + removeCount)]
-      const s = scoreAlignedCells(candidate, headings)
+      const s = scoreAlignedCells(candidate, safeHeadings)
       if (s > bestScore) {
         bestScore = s
         bestCells = candidate
+        bestHeadings = safeHeadings
       }
     }
 
-    // 2. 在 splitAt 处补插 1~2 个空列（例如表头有「教护龄」但 OCR 漏切了该窄列，导致右侧全左移）
     for (const insertCount of [1, 2]) {
       const candidate = [
         ...safeCells.slice(0, splitAt),
         ...Array<string>(insertCount).fill(''),
         ...safeCells.slice(splitAt)
       ]
-      const s = scoreAlignedCells(candidate, headings)
+      const s = scoreAlignedCells(candidate, safeHeadings)
       if (s > bestScore) {
         bestScore = s
         bestCells = candidate
+        bestHeadings = safeHeadings
       }
     }
   }
 
-  // 仅当新对齐在多个强锚点上显著优于原位置（>= +6 分）时才采用，防止误纠偏
   if (bestScore >= baseScore + 6) {
-    return { cells: bestCells, shifted: true }
+    return { cells: bestCells, headings: bestHeadings, shifted: true }
   }
-  return { cells: safeCells, shifted: false }
+  return { cells: safeCells, headings: safeHeadings, shifted: false }
 }
 
 /**
@@ -1876,8 +1925,9 @@ export function calibrateArchiveSalaryRow(
   headings: readonly string[],
   options: { archiveYear?: number } = {}
 ): ArchiveRowCalibrationResult {
-  const safeHeadings = headings.map((h) => String(h ?? '').trim())
-  const safeCells = alignRowCellsToHeadings(cells, safeHeadings).cells
+  const aligned = alignRowCellsToHeadings(cells, headings)
+  const safeHeadings = aligned.headings
+  const safeCells = aligned.cells
 
   const postLevelIdxs = findHeadingIndices(safeHeadings, /岗位等级|变动[前后].*岗位等级|聘任岗位|^(?:变动[前后])?岗位$/)
   const postSalaryIdxs = findHeadingIndices(safeHeadings, /岗位工资|职务工资/)

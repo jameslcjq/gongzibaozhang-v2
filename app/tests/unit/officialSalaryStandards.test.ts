@@ -176,5 +176,22 @@ describe('官方多版本事业单位工资标准与 OCR 自动校准', () => {
     expect(resB.issues).toHaveLength(0)
     expect(resB.salary.afterPostLevel).toBe('专技7级')
     expect(resB.salary.monthlyDelta).toBe(475)
+
+    // 场景 C（第 39 页真实场景）：27 列「职称变动+教护龄」被 OCR 误标为 27 列「年度晋级扩展版(含提高10%/上年考核)」
+    const wrong27ExtendedHeadings = [
+      '序号', '人员编号', '姓名', '性别', '工作时间', '工作年限', '应计学龄', '最高学历', '教护龄', '提高10%', '岗位', '上年考核',
+      '变动前小计', '变动前岗位工资', '变动前薪级', '变动前薪级工资', '变动前义教津贴', '变动前义教补贴',
+      '变动后小计', '变动后岗位工资', '变动后薪级', '变动后薪级工资', '变动后义教津贴', '变动后义教补贴',
+      '月增资额', '补发月数', '补发金额'
+    ]
+    const resC = calibrateArchiveSalaryRow(shiftedRightCells, wrong27ExtendedHeadings, { archiveYear: 2026 })
+    expect(resC.status).toBe('ok')
+    expect(resC.issues).toHaveLength(0)
+    expect(resC.salary.beforePostLevel).toBe('专技8级')
+    expect(resC.salary.beforePostSalary).toBe(2935)
+    expect(resC.salary.afterPostLevel).toBe('专技7级')
+    expect(resC.salary.afterPostSalary).toBe(3356)
+    expect(resC.salary.monthlyDelta).toBe(475)
+    expect(resC.salary.effectiveYm).toBe('2026-01')
   })
 })
