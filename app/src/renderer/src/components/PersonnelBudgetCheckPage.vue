@@ -16,8 +16,23 @@
       </div>
 
       <div class="pb-toolbar-right">
-        <el-button size="small" type="primary" plain :loading="loadingIndicator" @click="importIndicator()">
-          导入指标/计划表
+        <el-button
+          size="small"
+          :type="planIndicator ? 'success' : 'primary'"
+          plain
+          :loading="loadingIndicator"
+          @click="importIndicator()"
+        >
+          {{ planIndicator ? '✓ 更新用款计划表' : '导入用款计划表' }}
+        </el-button>
+        <el-button
+          size="small"
+          :type="balanceIndicator ? 'success' : 'primary'"
+          :plain="Boolean(balanceIndicator)"
+          :loading="loadingIndicator"
+          @click="importIndicator()"
+        >
+          {{ balanceIndicator ? '✓ 更新直接支付表' : '导入直接支付表' }}
         </el-button>
         <el-button size="small" type="warning" plain :loading="loadingAudit" @click="importAuditVouchers()">
           导入集中支付明细
@@ -90,7 +105,7 @@
     </div>
 
     <el-tabs v-model="activeTab" class="pb-tabs">
-      <el-tab-pane label="12科目全年预测与追加" name="forecast">
+      <el-tab-pane label="人员经费全年预测与追加" name="forecast">
         <div v-if="!hasIndicatorData" class="pb-empty-audit">
           <p class="pb-empty-title">请先导入 {{ selectedYear }} 年指标表，再查看经费余额与追加测算</p>
           <p class="pb-empty-desc">
@@ -137,7 +152,9 @@
               <div class="pb-card-label">总剩余可用指标</div>
               <div class="pb-card-value">{{ formatMoney(totals.availableBalance) }}</div>
               <div class="pb-card-sub">
-                未下计划 {{ formatMoney(totals.unplannedBalance) }} · 计划可付 {{ formatMoney(totals.planAvailableBalance) }}
+                未下计划 {{ formatMoney(totals.unplannedBalance) }} ·
+                <span v-if="missingBalanceFile" class="pb-text-warn">计划可付 未导入（请点右上角「导入直接支付表」）</span>
+                <template v-else>计划可付 {{ formatMoney(totals.planAvailableBalance) }}</template>
               </div>
             </div>
             <div class="pb-card">
@@ -184,8 +201,11 @@
             <el-table-column label="未下计划余额" align="right" width="112">
               <template #default="{ row }">{{ formatMoney(row.unplannedBalance) }}</template>
             </el-table-column>
-            <el-table-column label="计划可支付余额" align="right" width="118">
-              <template #default="{ row }">{{ formatMoney(row.planAvailableBalance) }}</template>
+            <el-table-column label="计划可支付余额" align="right" width="124">
+              <template #default="{ row }">
+                <span v-if="missingBalanceFile" class="pb-text-warn">未导直接支付</span>
+                <template v-else>{{ formatMoney(row.planAvailableBalance) }}</template>
+              </template>
             </el-table-column>
             <el-table-column label="总剩余可用" align="right" width="132">
               <template #default="{ row }">
@@ -394,7 +414,7 @@
                 @change="schedulePersistState"
               >
                 <el-option
-                  v-for="item in subjects"
+                  v-for="item in visibleSubjects"
                   :key="item.key"
                   :label="item.label"
                   :value="item.key"
@@ -437,6 +457,7 @@ import {
 const props = defineProps<{ active: boolean }>()
 
 const subjects = PERSONNEL_BUDGET_SUBJECTS
+const visibleSubjects = subjects.filter((s) => s.key !== 'contractTeacher')
 const subjectLabelMap = Object.fromEntries(subjects.map((s) => [s.key, s.label])) as Record<
   PersonnelBudgetSubjectKey,
   string
@@ -470,6 +491,9 @@ const oneOffItems = reactive<Record<PersonnelBudgetSubjectKey, number>>(createZe
 const manualAdjustments = reactive<Record<PersonnelBudgetSubjectKey, number>>(createZeroSubjectMap())
 
 const hasIndicatorData = computed(() => indicatorRows.value.length > 0)
+const missingBalanceFile = computed(
+  () => Boolean(planIndicator.value && planIndicator.value.formatType === 'plan-entry' && !balanceIndicator.value)
+)
 
 const loadedSourceSummary = computed(() => {
   const parts: string[] = []
@@ -551,7 +575,7 @@ const forecastRows = computed(() => {
     }
   }
 
-  return subjects.map((meta) => {
+  return visibleSubjects.map((meta) => {
     const k = meta.key
     const localYtd = roundMoney(baseline.value?.ytdBySubject[k] ?? 0)
     const fiscalActualPaid = roundMoney(auditResult.value?.byActualSubject[k] ?? 0)
