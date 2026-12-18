@@ -293,20 +293,6 @@ export function parseBudgetIndicatorRows(
     warnings.push(
       '当前导入的是《直接支付录入》（仅含当前有余额的已下计划指标）；建议同时导入《一般用款计划录入》，即可完整显示年初指标及未下计划余额。'
     )
-  } else if (formatType === 'plan-entry' && parsed.length > 0) {
-    warnings.push(
-      '已读取《一般用款计划录入》（含全年年初指标、年中追加与未下计划余额）；如需并入已下计划的可支付余额，请再导入《直接支付录入》。'
-    )
-  }
-  const specialCount = parsed.filter((item) => item.isSpecialSubItem).length
-  if (specialCount > 0) {
-    warnings.push(`已自动识别并默认剔除 ${specialCount} 条专项小指标（如心理教师津贴），避免干扰日常津贴补贴余额。`)
-  }
-  const ambiguousCount = parsed.filter((item) => item.ambiguous30102 && !item.isSpecialSubItem).length
-  if (ambiguousCount > 0) {
-    warnings.push(
-      `检测到 ${ambiguousCount} 条年中追加 30102 指标未写明“提租补贴”或“津贴补贴”，系统已按金额预判归属，您可在「调整指标归属」中一键核对切换。`
-    )
   }
 
   return {
@@ -497,7 +483,11 @@ function inferActualSubjectFromPaymentSummary(
   const isNonCentralDirectPay =
     /工资/.test(s) && !/工资汇总|绩效|津贴|补贴|代扣|公积金|养老|医保|个税/.test(s)
   if (isNonCentralDirectPay) {
-    return { subject: 'baseSalary', hasPersonalInUnitIndicator, isNonCentralDirectPay: true }
+    return {
+      subject: voucherSubject ?? indicatorSubject ?? 'baseSalary',
+      hasPersonalInUnitIndicator,
+      isNonCentralDirectPay: true
+    }
   }
 
   return { subject: voucherSubject ?? indicatorSubject, hasPersonalInUnitIndicator, isNonCentralDirectPay: false }
@@ -540,6 +530,7 @@ export function analyzeCentralizedPaymentVouchersFromRows(
   const colFundNature = findColIndex(headers, ['资金性质'])
 
   const byIndicatorSubject = createZeroSubjectMap()
+  const byIndicatorSpecialSubject = createZeroSubjectMap()
   const byActualSubject = createZeroSubjectMap()
   const edgeMap = new Map<string, CrossSubjectTransferEdge>()
   const issues: CrossSubjectAuditIssue[] = []
@@ -590,10 +581,15 @@ export function analyzeCentralizedPaymentVouchersFromRows(
     const inferred = inferActualSubjectFromPaymentSummary(summary, indicatorSubject, voucherSubject)
     const actualSubject = inferred.subject ?? voucherSubject ?? indicatorSubject
 
+    const isSpecialSubItem = isSpecialSubItemDescription(indicatorSummary, econCode)
     if (indicatorSubject) {
-      byIndicatorSubject[indicatorSubject] = roundMoney(byIndicatorSubject[indicatorSubject] + amount)
+      if (isSpecialSubItem) {
+        byIndicatorSpecialSubject[indicatorSubject] = roundMoney(byIndicatorSpecialSubject[indicatorSubject] + amount)
+      } else {
+        byIndicatorSubject[indicatorSubject] = roundMoney(byIndicatorSubject[indicatorSubject] + amount)
+      }
     }
-    if (actualSubject) {
+    if (actualSubject && !isSpecialSubItem) {
       byActualSubject[actualSubject] = roundMoney(byActualSubject[actualSubject] + amount)
     }
 
@@ -732,6 +728,7 @@ export function analyzeCentralizedPaymentVouchersFromRows(
     issueCount: issues.length,
     crossSubjectAmount,
     byIndicatorSubject,
+    byIndicatorSpecialSubject,
     byActualSubject,
     transferEdges,
     issues,

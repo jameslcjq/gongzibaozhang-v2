@@ -312,11 +312,27 @@ describe('personnelBudgetForecast', () => {
         '8,000,000.00',
         '年初预算-事业人员工资-基本工资',
         '111一般公共预算资金'
+      ],
+      // 7. 专职心理教师专项津贴（单独统计到 byIndicatorSpecialSubject，不计入日常津贴补贴已付）
+      [
+        'ID9',
+        '2026直006号',
+        '0101公共财政拨款',
+        '30102津贴补贴',
+        '事业人员工资',
+        '9,000.00',
+        '2026-03-10',
+        '沭阳县某单位',
+        '2026工资汇总006490号-3-321322000-019124-4月事业津贴补贴实发',
+        '县财行〔2026〕000080号',
+        '9,000.00',
+        '2025年秋季学期专职心理教师岗位津贴',
+        '111一般公共预算资金'
       ]
     ]
 
     const audit = analyzeCentralizedPaymentVouchersFromRows(rows, { filePath: 'v.xlsx', fileName: 'v.xlsx' })
-    expect(audit.personnelVoucherRows).toBe(6)
+    expect(audit.personnelVoucherRows).toBe(7)
     expect(audit.refundRowCount).toBe(1)
     expect(audit.issues.map((i) => i.kind)).toEqual([
       'explicit-mismatch',
@@ -326,5 +342,6 @@ describe('personnelBudgetForecast', () => {
     ])
     expect(audit.crossSubjectAmount).toBe(630000)
     expect(audit.transferEdges).toHaveLength(2)
+    expect(audit.byIndicatorSpecialSubject?.allowance).toBe(9000)
   })
 })

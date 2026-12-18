@@ -74,20 +74,33 @@ function budgetStateFilePath(year: number): string {
   return join(dataRoot, `personnel-budget-${Math.trunc(year)}.json`)
 }
 
-export function loadSavedBudgetState(year: number): PersonnelBudgetSavedState | null {
+export async function loadSavedBudgetState(year: number): Promise<PersonnelBudgetSavedState | null> {
   const filePath = budgetStateFilePath(year)
   if (!existsSync(filePath)) return null
   try {
     const raw = readFileSync(filePath, 'utf8')
     const parsed = JSON.parse(raw) as PersonnelBudgetSavedState
     if (!parsed || typeof parsed !== 'object' || Number(parsed.year) !== Number(year)) return null
+    let auditResult = parsed.auditResult ?? null
+    if (
+      auditResult &&
+      !auditResult.byIndicatorSpecialSubject &&
+      auditResult.filePath &&
+      existsSync(auditResult.filePath)
+    ) {
+      try {
+        auditResult = await analyzeCentralizedPaymentVoucherFile(auditResult.filePath)
+      } catch {
+        // 原文件路径不可读时保留已保存结果
+      }
+    }
     return {
       year: Number(parsed.year),
       updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : '',
       planIndicator: parsed.planIndicator ?? null,
       balanceIndicator: parsed.balanceIndicator ?? null,
       mergedRows: Array.isArray(parsed.mergedRows) ? parsed.mergedRows : [],
-      auditResult: parsed.auditResult ?? null,
+      auditResult,
       monthlyStandardOverrides: parsed.monthlyStandardOverrides ?? {},
       oneOffItems: { ...createZeroSubjectMap(), ...(parsed.oneOffItems ?? {}) },
       manualAdjustments: { ...createZeroSubjectMap(), ...(parsed.manualAdjustments ?? {}) }
@@ -295,9 +308,9 @@ export async function loadLocalBudgetBaseline(year: number): Promise<LocalBudget
 
   const monthlyStandardBySubject = latestNormal ? { ...latestNormal.bySubject } : createZeroSubjectMap()
   if (monthlyDetails.length === 0) {
-    warnings.push(`${year} 年本地暂无已生成的月度报账凭证或历史工资记录，您可在表格中直接填写或调整月标准。`)
-  } else if (monthlyDetails.some((m) => m.source === 'history-salary')) {
-    warnings.push('部分月份仅来自历史工资（不含单位五险一金缴费），请核对五险一金的本地累计与月标准。')
+    warnings.push(`${year} 年本地暂无已正式月结的月度报账凭证或历史工资记录，您可在表格中直接填写或调整月标准。`)
+  } else if (monthlyDetails.every((m) => m.source === 'history-salary')) {
+    warnings.push('本年本地暂无已月结报账凭证（历史工资不含单位五险一金），请在表格中核对或填写五险一金月标准。')
   }
 
   return {

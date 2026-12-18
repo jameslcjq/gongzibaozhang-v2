@@ -150,6 +150,7 @@ export type CrossSubjectAuditResult = {
   issueCount: number
   crossSubjectAmount: number
   byIndicatorSubject: Record<PersonnelBudgetSubjectKey, number>
+  byIndicatorSpecialSubject?: Record<PersonnelBudgetSubjectKey, number>
   byActualSubject: Record<PersonnelBudgetSubjectKey, number>
   transferEdges: CrossSubjectTransferEdge[]
   issues: CrossSubjectAuditIssue[]

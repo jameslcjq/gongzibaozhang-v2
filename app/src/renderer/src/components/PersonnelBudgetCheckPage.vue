@@ -100,7 +100,7 @@
         :title="msg"
         type="warning"
         show-icon
-        :closable="false"
+        closable
       />
     </div>
 
@@ -153,7 +153,10 @@
               <div class="pb-card-value">{{ formatMoney(totals.availableBalance) }}</div>
               <div class="pb-card-sub">
                 未下计划 {{ formatMoney(totals.unplannedBalance) }} ·
-                <span v-if="missingBalanceFile" class="pb-text-warn">计划可付 未导入（请点右上角「导入直接支付表」）</span>
+                <span v-if="missingBalanceFile" class="pb-text-warn">计划可付 未导入（请导入直接支付表或集中支付明细）</span>
+                <template v-else-if="usingDerivedBalanceFromAudit">
+                  计划可付 {{ formatMoney(totals.planAvailableBalance) }}（由总指标−集中支付已付推算）
+                </template>
                 <template v-else>计划可付 {{ formatMoney(totals.planAvailableBalance) }}</template>
               </div>
             </div>
@@ -491,8 +494,11 @@ const oneOffItems = reactive<Record<PersonnelBudgetSubjectKey, number>>(createZe
 const manualAdjustments = reactive<Record<PersonnelBudgetSubjectKey, number>>(createZeroSubjectMap())
 
 const hasIndicatorData = computed(() => indicatorRows.value.length > 0)
+const usingDerivedBalanceFromAudit = computed(() =>
+  Boolean(planIndicator.value && planIndicator.value.formatType === 'plan-entry' && !balanceIndicator.value && auditResult.value)
+)
 const missingBalanceFile = computed(
-  () => Boolean(planIndicator.value && planIndicator.value.formatType === 'plan-entry' && !balanceIndicator.value)
+  () => Boolean(planIndicator.value && planIndicator.value.formatType === 'plan-entry' && !balanceIndicator.value && !auditResult.value)
 )
 
 const loadedSourceSummary = computed(() => {
@@ -503,6 +509,8 @@ const loadedSourceSummary = computed(() => {
   }
   if (balanceIndicator.value) {
     parts.push(`直接支付表（${balanceIndicator.value.fileName}）`)
+  } else if (usingDerivedBalanceFromAudit.value && auditResult.value) {
+    parts.push(`集中支付扣减（${auditResult.value.fileName}）`)
   }
   return parts.join(' + ')
 })
@@ -534,16 +542,22 @@ function issueKindLabel(kind: CrossSubjectAuditIssueKind): string {
 }
 
 const allWarnings = computed(() => {
+  const isSuppressedLegacyWarning = (w: string): boolean =>
+    w.includes('请再导入《直接支付录入》') ||
+    w.includes('专项小指标（如心理教师津贴）') ||
+    w.includes('年中追加 30102 指标未写明')
+
   const list: string[] = []
   if (baseline.value?.warnings?.length) list.push(...baseline.value.warnings)
   if (planIndicator.value?.warnings?.length) {
     for (const w of planIndicator.value.warnings) {
-      if (balanceIndicator.value && w.includes('请再导入《直接支付录入》')) continue
+      if (isSuppressedLegacyWarning(w)) continue
       list.push(w)
     }
   }
   if (balanceIndicator.value?.warnings?.length) {
     for (const w of balanceIndicator.value.warnings) {
+      if (isSuppressedLegacyWarning(w)) continue
       if (planIndicator.value && w.includes('建议同时导入《一般用款计划录入》')) continue
       if (!list.includes(w)) list.push(w)
     }
@@ -559,10 +573,12 @@ const forecastRows = computed(() => {
   const unplannedMap = createZeroSubjectMap()
   const planAvailMap = createZeroSubjectMap()
   const availMap = createZeroSubjectMap()
+  const includeSpecialPaidMap: Partial<Record<PersonnelBudgetSubjectKey, boolean>> = {}
 
   for (const row of indicatorRows.value) {
     if (row.excluded || !row.subjectKey) continue
     const k = row.subjectKey
+    if (row.isSpecialSubItem) includeSpecialPaidMap[k] = true
     allocMap[k] = roundMoney(allocMap[k] + row.allocatedAmount)
     paidMap[k] = roundMoney(paidMap[k] + row.paidAmount)
     unplannedMap[k] = roundMoney(unplannedMap[k] + (row.unplannedBalance ?? 0))
@@ -587,8 +603,15 @@ const forecastRows = computed(() => {
     const projectedAnnual = roundMoney(localYtd + remainingProjected + oneOff + manual)
     const allocated = allocMap[k]
     const unplannedBalance = unplannedMap[k]
-    const planAvailableBalance = planAvailMap[k]
-    const availableBalance = availMap[k]
+    let planAvailableBalance = planAvailMap[k]
+    let availableBalance = availMap[k]
+    if (usingDerivedBalanceFromAudit.value && auditResult.value) {
+      const regularPaid = auditResult.value.byIndicatorSubject[k] ?? 0
+      const specialPaid = includeSpecialPaidMap[k] ? auditResult.value.byIndicatorSpecialSubject?.[k] ?? 0 : 0
+      const totalIndicatorPaid = roundMoney(regularPaid + specialPaid)
+      availableBalance = roundMoney(Math.max(0, allocated - totalIndicatorPaid))
+      planAvailableBalance = roundMoney(Math.max(0, availableBalance - unplannedBalance))
+    }
     const suggestedSupplement = hasIndicatorData.value
       ? roundMoney(Math.max(0, remainingProjected + oneOff + manual - availableBalance))
       : 0
