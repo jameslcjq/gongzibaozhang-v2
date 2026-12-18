@@ -381,6 +381,9 @@ function conciseRowNote(row: ArchiveRowDetail): string {
     case 'ready':
       return inheritMatch ? inheritMatch[1].trim() : ''
     case 'unmatched':
+      if (row.suggestedNameCorrection) {
+        return `${inheritPrefix}曾纠错「${row.suggestedNameCorrection.wrongName}」→「${row.suggestedNameCorrection.targetName}」，请确认自动更新`
+      }
       return `${inheritPrefix}不在工资库（发布自动跳过）`
     case 'suspected_void':
       return `${inheritPrefix}疑似纸面划掉，请确认`
@@ -404,6 +407,10 @@ function handleBatchCommand(command: string): void {
 
 const unmatchedRowsOnPage = computed(() =>
   currentRunRows.value.filter((r) => r.matchStatus === 'unmatched')
+)
+
+const suggestedNameFixRowsOnPage = computed(() =>
+  currentRunRows.value.filter((r) => r.matchStatus === 'unmatched' && Boolean(r.suggestedNameCorrection))
 )
 
 const batchIssues = computed<ArchiveBatchIssueItem[]>(() => batchPublishState.value?.issues ?? [])
@@ -1037,6 +1044,92 @@ async function autoMatchEntireBatch(): Promise<void> {
     batchMatching.value = false
     batchMatchProgress.value = ''
   }
+}
+
+async function applySuggestedNameCorrection(row: ArchiveRowDetail, silent = false): Promise<boolean> {
+  const corr = row.suggestedNameCorrection
+  if (!corr || !selectedPageId.value) return false
+  try {
+    const sourceCells = [...(row.latestRevision?.reviewedCells ?? row.rawCells)]
+    const norm = (s: string) => String(s ?? '').replace(/[\s\u3000·•.]/g, '').trim()
+    let replaced = false
+    const updatedCells = sourceCells.map((cell) => {
+      if (!replaced && norm(cell) === norm(corr.wrongName)) {
+        replaced = true
+        return corr.targetName
+      }
+      return String(cell ?? '')
+    })
+
+    if (replaced) {
+      pageDetail.value = await window.salaryApi.payrollArchive.fixRowAndRematch({
+        pageId: selectedPageId.value,
+        rowId: row.rowId,
+        runId: row.runId,
+        reviewedCells: updatedCells
+      })
+      const refreshedRow = pageDetail.value?.rows.find((r) => r.rowId === row.rowId && r.runId === row.runId)
+      if (corr.teacherKey && refreshedRow && refreshedRow.matchStatus !== 'ready') {
+        pageDetail.value = await window.salaryApi.payrollArchive.assignRowTeacher({
+          pageId: selectedPageId.value,
+          rowId: row.rowId,
+          runId: row.runId,
+          teacherKey: corr.teacherKey
+        })
+      }
+    } else if (corr.teacherKey) {
+      pageDetail.value = await window.salaryApi.payrollArchive.assignRowTeacher({
+        pageId: selectedPageId.value,
+        rowId: row.rowId,
+        runId: row.runId,
+        teacherKey: corr.teacherKey
+      })
+    } else {
+      return false
+    }
+
+    if (!silent) {
+      batchPublishState.value = await window.salaryApi.payrollArchive.getBatchPublishState(selectedBatchId.value)
+      activeRowId.value = row.rowId
+      markEditedIfPublished()
+      ElMessage.success(`已自动将「${corr.wrongName}」更新为「${corr.targetName}」并重新匹配`)
+      await nextTick()
+      await renderWhitelistMaskCanvas()
+    }
+    return true
+  } catch (error) {
+    if (!silent) ElMessage.error(error instanceof Error ? error.message : String(error))
+    return false
+  }
+}
+
+async function applyAllSuggestedNameFixesOnPage(): Promise<void> {
+  const targets = [...suggestedNameFixRowsOnPage.value]
+  if (!targets.length || !selectedPageId.value) return
+  const preview = targets
+    .slice(0, 6)
+    .map((r) => `${r.suggestedNameCorrection?.wrongName} → ${r.suggestedNameCorrection?.targetName}`)
+    .join('、')
+  const suffix = targets.length > 6 ? ` 等共 ${targets.length} 条` : `（共 ${targets.length} 条）`
+  try {
+    await ElMessageBox.confirm(
+      `检测到本页有历史 OCR 常见错名：${preview}${suffix}。确认后将自动修改姓名并重新匹配，是否继续？`,
+      '确认应用历史 OCR 纠错',
+      { type: 'warning', confirmButtonText: '确认自动更新', cancelButtonText: '取消' }
+    )
+  } catch {
+    return
+  }
+
+  let applied = 0
+  for (const row of targets) {
+    if (await applySuggestedNameCorrection(row, true)) applied += 1
+  }
+  batchPublishState.value = await window.salaryApi.payrollArchive.getBatchPublishState(selectedBatchId.value)
+  markEditedIfPublished()
+  ElMessage.success(`已自动更新 ${applied} 条常见错名并完成重新匹配`)
+  await nextTick()
+  await renderWhitelistMaskCanvas()
 }
 
 async function quickAssignTeacher(row: ArchiveRowDetail, teacherKey: string): Promise<void> {
@@ -2017,6 +2110,15 @@ onBeforeUnmount(() => {
                 重配本页
               </el-button>
               <el-button
+                v-if="canReview && suggestedNameFixRowsOnPage.length > 0"
+                size="small"
+                type="warning"
+                plain
+                @click="applyAllSuggestedNameFixesOnPage"
+              >
+                确认历史纠错({{ suggestedNameFixRowsOnPage.length }})
+              </el-button>
+              <el-button
                 v-if="canReview && unmatchedRowsOnPage.length > 0"
                 size="small"
                 text
@@ -2069,6 +2171,19 @@ onBeforeUnmount(() => {
                   >
                     标准校验：{{ row.calibration.issues[0].message }}
                     <span v-if="row.calibration.issues.length > 1">（共 {{ row.calibration.issues.length }} 项）</span>
+                  </div>
+                  <div
+                    v-if="canReview && row.matchStatus === 'unmatched' && row.suggestedNameCorrection"
+                    class="dup-candidates"
+                  >
+                    <el-button
+                      size="small"
+                      type="warning"
+                      plain
+                      @click.stop="applySuggestedNameCorrection(row)"
+                    >
+                      确认改为「{{ row.suggestedNameCorrection.targetName }}」（曾纠错：{{ row.suggestedNameCorrection.wrongName }}）
+                    </el-button>
                   </div>
                   <div
                     v-if="canReview && row.matchStatus === 'duplicate_name' && row.duplicateCandidates?.length"

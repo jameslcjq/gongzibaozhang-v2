@@ -229,8 +229,12 @@ async function callHubApi<T>(
     'X-Client-Instance': params.instanceUid,
     Authorization: `Bearer ${params.token}`
   }
-  if (params.idempotencyKey) {
-    headers['Idempotency-Key'] = params.idempotencyKey
+  const effectiveIdempotencyKey =
+    params.idempotencyKey || (params.method !== 'GET' ? `req-${randomUUID()}` : undefined)
+  if (effectiveIdempotencyKey) {
+    const safeKey = effectiveIdempotencyKey.slice(0, 128)
+    headers['X-Idempotency-Key'] = safeKey
+    headers['Idempotency-Key'] = safeKey
   }
   let bodyStr: string | undefined
   if (params.body !== undefined) {

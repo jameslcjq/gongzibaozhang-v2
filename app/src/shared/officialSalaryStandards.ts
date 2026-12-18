@@ -1772,6 +1772,7 @@ export function calibrateArchiveSalaryRow(
   const effIdxs = findHeadingIndices(safeHeadings, /起薪年月|起薪时间|执行时间|变动时间/)
   const workStartIdx = findHeadingIndices(safeHeadings, /工作时间|参加工作/)[0] ?? -1
   const workYearsIdx = findHeadingIndices(safeHeadings, /工作年限|工龄/)[0] ?? -1
+  const schoolYearsIdx = findHeadingIndices(safeHeadings, /应计学龄|学龄/)[0] ?? -1
 
   // 区分变动前/变动后列索引
   const splitBeforeAfter = (idxs: number[], beforeRe: RegExp, afterRe: RegExp): [number, number] => {
@@ -1811,6 +1812,17 @@ export function calibrateArchiveSalaryRow(
   }
   const workStartYm = workStartIdx >= 0 ? normalizeYmValue(safeCells[workStartIdx]) : ''
   const workingYears = workYearsIdx >= 0 ? parseWorkingYears(safeCells[workYearsIdx]) : null
+  const schoolYears = schoolYearsIdx >= 0 ? parseWorkingYears(safeCells[schoolYearsIdx]) : null
+  // 江苏/沭阳岗位津贴按「套改年限 = 工作年限 + 应计学龄」分档；若表内无应计学龄列，按常见学龄（0~5年）并集容错
+  const effectiveAllowanceYearsList: number[] = []
+  if (workingYears !== null) {
+    effectiveAllowanceYearsList.push(workingYears)
+    if (schoolYears !== null && schoolYears > 0) {
+      effectiveAllowanceYearsList.push(workingYears + schoolYears)
+    } else if (schoolYearsIdx < 0) {
+      effectiveAllowanceYearsList.push(workingYears + 3, workingYears + 4, workingYears + 5)
+    }
+  }
 
   const salary: ArchiveRowCalibratedSalary = {
     postLevel: afterPostLevel || beforePostLevel,
@@ -1938,7 +1950,15 @@ export function calibrateArchiveSalaryRow(
     livingIdx: number
   ) => {
     if (postLevel && allowVal !== null && allowVal > 0) {
-      const allowed = getAllowedPostAllowances(postLevel, salary.workingYears)
+      const allowedSet = new Set<number>()
+      if (effectiveAllowanceYearsList.length > 0) {
+        for (const yrs of effectiveAllowanceYearsList) {
+          for (const v of getAllowedPostAllowances(postLevel, yrs)) allowedSet.add(v)
+        }
+      } else {
+        for (const v of getAllowedPostAllowances(postLevel, null)) allowedSet.add(v)
+      }
+      const allowed = Array.from(allowedSet).sort((a, b) => a - b)
       if (allowed.length > 0) {
         checkedRuleCount += 1
         if (!allowed.includes(Math.round(allowVal))) {

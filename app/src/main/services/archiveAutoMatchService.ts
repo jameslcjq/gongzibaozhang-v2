@@ -16,6 +16,7 @@ import {
   saveArchiveReviewRevision
 } from './archiveService'
 import { calibrateArchiveSalaryRow } from '../../shared/officialSalaryStandards'
+import { loadOcrNameCorrectionMap, recordOcrNameCorrection } from './archiveNameCorrectionStore'
 
 export type ArchiveRowDecision = {
   localOnly?: boolean
@@ -1043,6 +1044,7 @@ export function getEnrichedArchivePageDetail(
   }
 
   const batchMeta = getArchiveBatchMetadata(db, unitId, detail.page.batchId)
+  const nameCorrectionMap = loadOcrNameCorrectionMap()
 
   const enrichedRows: ArchiveRowDetail[] = detail.rows.map((row) => {
     const isLatestRun = !latestRunId || row.runId === latestRunId
@@ -1172,6 +1174,20 @@ export function getEnrichedArchivePageDetail(
       matchNote = `${inheritedTag} · ${matchNote}`
     }
 
+    let suggestedNameCorrection: ArchiveRowDetail['suggestedNameCorrection'] = null
+    if (matchStatus === 'unmatched' && structured.name && duplicateCandidates.length === 0) {
+      const candidate = nameCorrectionMap[normalizeTeacherName(structured.name)]
+      if (candidate && candidate.targetName !== normalizeTeacherName(structured.name)) {
+        const targetExists =
+          (candidate.teacherKey && teachers.some((t) => t.key === candidate.teacherKey)) ||
+          indexByName.has(normalizeTeacherName(candidate.targetName))
+        if (targetExists) {
+          suggestedNameCorrection = candidate
+          matchNote = `历史纠错建议：「${candidate.wrongName}」→「${candidate.targetName}」，确认后可自动更新`
+        }
+      }
+    }
+
     const calibration =
       row.kind !== 'unknown' && !row.voided && !structured.isSummaryRow && headings.length > 0
         ? calibrateArchiveSalaryRow(cells, headings, { archiveYear: batchMeta.archiveYear })
@@ -1186,6 +1202,7 @@ export function getEnrichedArchivePageDetail(
       matchNote,
       matchedTeacher,
       duplicateCandidates,
+      suggestedNameCorrection,
       structured,
       calibration
     }
@@ -1251,6 +1268,15 @@ export function assignArchiveRowTeacher(
   confirmArchiveBinding(db, unitId, { pageId: input.pageId, rowId: input.rowId, revision, personId }, actor)
   savePageRowDecision(db, unitId, input.pageId, input.rowId, { localOnly: false, dismissedSuspectedVoid: true }, actor)
 
+  // 若原始 OCR 识别姓名与人工指定教师姓名不同，且原识别姓名不在工资库中，记住该 OCR 常见错名映射
+  const rawName = normalizeTeacherName(
+    extractRowStructuredSummary(row.rawCells, detail.layoutMeta?.headings ?? []).name
+  )
+  const targetName = normalizeTeacherName(teacher.name)
+  if (rawName && targetName && rawName !== targetName && !teachers.some((t) => normalizeTeacherName(t.name) === rawName)) {
+    recordOcrNameCorrection({ wrongName: rawName, targetName, teacherKey: teacher.key })
+  }
+
   // 联动本页紧随其后的无姓名续行（自动沿用刚确认的同一位教师）
   autoMatchArchivePageRows(db, unitId, input.pageId, input.unitKey ?? '', actor)
 
@@ -1283,6 +1309,23 @@ export function fixArchiveRowAndRematch(
     actor
   )
   savePageRowDecision(db, unitId, input.pageId, input.rowId, { localOnly: false }, actor)
+
+  // 若手工改名把查无此人的 OCR 错名改成了新姓名，记住「原错名 → 正确姓名」供后续提醒确认
+  const headings = detail.layoutMeta?.headings ?? []
+  const rawName = normalizeTeacherName(extractRowStructuredSummary(row.rawCells, headings).name)
+  const fixedName = normalizeTeacherName(extractRowStructuredSummary(input.reviewedCells, headings).name)
+  if (rawName && fixedName && rawName !== fixedName) {
+    const teachers = buildSchoolTeacherIndex(db, input.unitKey)
+    if (!teachers.some((t) => normalizeTeacherName(t.name) === rawName)) {
+      const matchedTarget = teachers.filter((t) => normalizeTeacherName(t.name) === fixedName)
+      recordOcrNameCorrection({
+        wrongName: rawName,
+        targetName: fixedName,
+        teacherKey: matchedTarget.length === 1 ? matchedTarget[0].key : undefined
+      })
+    }
+  }
+
   autoMatchArchivePageRows(db, unitId, input.pageId, input.unitKey ?? '', actor)
   return getEnrichedArchivePageDetail(db, unitId, input.pageId, input.unitKey)
 }

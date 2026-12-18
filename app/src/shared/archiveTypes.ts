@@ -147,6 +147,13 @@ export type ArchiveRowStructuredSummary = {
   fields: Record<string, string>
 }
 
+export type ArchiveOcrNameCorrectionSuggestion = {
+  wrongName: string
+  targetName: string
+  teacherKey?: string
+  updatedAt: string
+}
+
 export type ArchiveRowDetail = {
   rowId: string
   runId: string
@@ -163,6 +170,7 @@ export type ArchiveRowDetail = {
   matchNote?: string
   matchedTeacher?: ArchiveTeacherCandidate | null
   duplicateCandidates?: ArchiveTeacherCandidate[]
+  suggestedNameCorrection?: ArchiveOcrNameCorrectionSuggestion | null
   structured?: ArchiveRowStructuredSummary
   calibration?: ArchiveRowCalibrationResult
   latestRevision: ArchiveRowRevisionItem | null
