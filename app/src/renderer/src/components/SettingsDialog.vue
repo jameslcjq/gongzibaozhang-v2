@@ -25,6 +25,7 @@ import {
   type VoucherCheckRule
 } from '@shared/voucherCheckRules'
 import type { AutoVoucherGenerateRuleLibrary } from '@shared/autoVoucherGenerateRules'
+import type { BudgetPersonnelRuleState } from '@shared/budgetPersonnelTypes'
 import {
   balanceTargetLines,
   getAllowedEcoCodes,
@@ -110,6 +111,11 @@ const voucherRulesLoading = ref(false)
 const voucherRulesSaving = ref(false)
 const voucherRulesFileBusy = ref(false)
 const autoVoucherRulesEditor = ref<AutoVoucherRulesEditor | null>(null)
+const budgetRuleState = ref<BudgetPersonnelRuleState | null>(null)
+const budgetRulesJsonDraft = ref('')
+const budgetRulesLoading = ref(false)
+const budgetRulesSaving = ref(false)
+const BUDGET_RULES_CHANGED_EVENT = 'budget-personnel-rules-changed'
 
 const unitForm = reactive<UnitSettings>({
   unitFullName: '',
@@ -179,6 +185,7 @@ watch(
         void loadPayrollSettings()
         void loadExternalSites()
         void loadVoucherRules()
+        void loadBudgetPersonnelRules()
       }
     }
   }
@@ -192,6 +199,7 @@ watch(
       void loadPayrollSettings()
       void loadExternalSites()
       void loadVoucherRules()
+      void loadBudgetPersonnelRules()
     }
   }
 )
@@ -720,6 +728,87 @@ const {
   voucherRulesFileBusy,
   autoVoucherRulesEditor
 })
+
+function notifyBudgetRulesChanged() {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent(BUDGET_RULES_CHANGED_EVENT))
+  }
+}
+
+async function loadBudgetPersonnelRules() {
+  budgetRulesLoading.value = true
+  try {
+    const state = await window.salaryApi.budgetPersonnel.getRules()
+    budgetRuleState.value = state
+    budgetRulesJsonDraft.value = JSON.stringify(state.rules, null, 2)
+  } catch (error) {
+    ElMessage.error((error as Error).message || '读取预算更新规则失败')
+  } finally {
+    budgetRulesLoading.value = false
+  }
+}
+
+async function saveBudgetPersonnelRules() {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(budgetRulesJsonDraft.value)
+  } catch (error) {
+    ElMessage.error(`JSON 语法错误：${(error as Error).message}`)
+    return
+  }
+  budgetRulesSaving.value = true
+  try {
+    const state = await window.salaryApi.budgetPersonnel.saveRules(parsed)
+    budgetRuleState.value = state
+    budgetRulesJsonDraft.value = JSON.stringify(state.rules, null, 2)
+    notifyBudgetRulesChanged()
+    ElMessage.success('预算更新规则已保存并立即生效')
+  } catch (error) {
+    ElMessage.error((error as Error).message || '保存预算更新规则失败')
+  } finally {
+    budgetRulesSaving.value = false
+  }
+}
+
+async function importBudgetPersonnelRules() {
+  budgetRulesSaving.value = true
+  try {
+    const state = await window.salaryApi.budgetPersonnel.importRules()
+    if (!state) return
+    budgetRuleState.value = state
+    budgetRulesJsonDraft.value = JSON.stringify(state.rules, null, 2)
+    notifyBudgetRulesChanged()
+    ElMessage.success('已导入预算更新规则 JSON 并生效')
+  } catch (error) {
+    ElMessage.error((error as Error).message || '导入预算更新规则失败')
+  } finally {
+    budgetRulesSaving.value = false
+  }
+}
+
+async function exportBudgetPersonnelRules() {
+  try {
+    const res = await window.salaryApi.budgetPersonnel.exportRules()
+    ElMessage.success(`规则已导出至：${res.filePath}`)
+  } catch (error) {
+    ElMessage.error((error as Error).message || '导出预算更新规则失败')
+  }
+}
+
+async function resetBudgetPersonnelRules() {
+  budgetRulesSaving.value = true
+  try {
+    const state = await window.salaryApi.budgetPersonnel.resetRules()
+    budgetRuleState.value = state
+    budgetRulesJsonDraft.value = JSON.stringify(state.rules, null, 2)
+    notifyBudgetRulesChanged()
+    ElMessage.success('已恢复内置 V17 默认规则')
+  } catch (error) {
+    ElMessage.error((error as Error).message || '恢复默认规则失败')
+  } finally {
+    budgetRulesSaving.value = false
+  }
+}
 
 function escapeHtml(value: string): string {
   return value
@@ -1257,6 +1346,48 @@ function formatSize(bytes: number): string {
         <AutoVoucherGenerateRulesPage ref="autoVoucherRulesEditor" :auto-load="props.licenseValid !== false" />
       </el-tab-pane>
 
+      <el-tab-pane label="预算规则" name="budget-rules">
+        <div class="settings-section voucher-rule-toolbar" v-loading="budgetRulesLoading">
+          <div>
+            <div class="voucher-rule-heading">
+              <h4>预算更新规则（V17）</h4>
+              <el-tag :type="budgetRuleState?.isCustom ? 'warning' : 'success'" size="small" effect="plain">
+                {{ budgetRuleState?.isCustom ? '自定义规则' : '内置默认 V17' }}
+              </el-tag>
+            </div>
+            <p>
+              修改表格列名映射、交通费标准、提租补贴比例或人员属性后直接保存或导入 JSON 即可生效，无需重新发布软件。规则保存在本机
+              <span v-if="budgetRuleState?.ruleFilePath">（{{ budgetRuleState.ruleFilePath }}）</span>。
+            </p>
+          </div>
+          <div class="voucher-rule-actions">
+            <el-button size="small" :loading="budgetRulesSaving" @click="importBudgetPersonnelRules">
+              导入规则 JSON
+            </el-button>
+            <el-button size="small" @click="exportBudgetPersonnelRules">导出当前规则 JSON</el-button>
+            <el-button size="small" type="warning" plain :loading="budgetRulesSaving" @click="resetBudgetPersonnelRules">
+              恢复默认 V17
+            </el-button>
+            <el-button size="small" type="primary" :loading="budgetRulesSaving" @click="saveBudgetPersonnelRules">
+              校验并保存生效
+            </el-button>
+          </div>
+        </div>
+
+        <div class="settings-section">
+          <p v-if="budgetRuleState?.updatedAt">
+            上次更新时间：{{ budgetRuleState.updatedAt.slice(0, 19).replace('T', ' ') }}
+          </p>
+          <el-input
+            v-model="budgetRulesJsonDraft"
+            type="textarea"
+            :rows="18"
+            spellcheck="false"
+            class="budget-rules-json-editor"
+          />
+        </div>
+      </el-tab-pane>
+
       <el-tab-pane label="备份与恢复" name="database">
         <div class="settings-section">
           <h4>备份与恢复</h4>
@@ -1449,6 +1580,11 @@ function formatSize(bytes: number): string {
   color: var(--text-3);
   font-size: 13px;
   line-height: 1.6;
+}
+
+.budget-rules-json-editor :deep(textarea) {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px;
 }
 
 .settings-section .unit-lock-tip {

@@ -6,11 +6,10 @@
         <el-tag :type="ruleState?.isCustom ? 'warning' : 'success'" size="small" effect="plain">
           {{ ruleState?.isCustom ? '已启用自定义规则' : '内置 V17 规则' }}
         </el-tag>
-        <span class="bp-subtitle">财政供养人员核对更新 · 动态识别多层表头 · 不改动本地库表结构</span>
+        <span class="bp-subtitle">财政供养人员核对更新 · 规则可在「系统设置 → 预算规则」中免发版更新</span>
       </div>
       <div class="bp-toolbar-right">
         <el-button size="small" :loading="loadingSources" @click="loadSalarySources">刷新工资来源</el-button>
-        <el-button size="small" type="primary" plain @click="openRulesDrawer">规则配置（免发版）</el-button>
       </div>
     </header>
 
@@ -262,48 +261,11 @@
       description="选择财政预算人员表、人员明细导出与工资来源后，点击「核对预览」查看变更与差异"
       :image-size="72"
     />
-
-    <el-drawer v-model="rulesDrawerOpen" title="预算更新规则配置（免发版生效）" size="580px">
-      <div class="bp-rules-drawer">
-        <el-alert
-          type="info"
-          show-icon
-          :closable="false"
-          title="修改列名映射、交通费标准、提租补贴比例或人员属性后点击保存即可生效，无需重新发布软件。"
-        />
-
-        <div class="bp-rules-meta">
-          <span>状态：{{ ruleState?.isCustom ? '自定义规则（已覆盖默认）' : '内置 V17 默认规则' }}</span>
-          <span v-if="ruleState?.updatedAt">上次更新：{{ ruleState.updatedAt.slice(0, 19).replace('T', ' ') }}</span>
-        </div>
-
-        <div class="bp-rules-actions">
-          <el-button size="small" @click="handleImportRules">导入规则 JSON</el-button>
-          <el-button size="small" @click="handleExportRules">导出当前规则 JSON</el-button>
-          <el-button size="small" type="warning" plain @click="handleResetRules">恢复默认 V17</el-button>
-        </div>
-
-        <el-input
-          v-model="rulesJsonDraft"
-          type="textarea"
-          :rows="22"
-          spellcheck="false"
-          class="bp-rules-editor"
-        />
-
-        <div class="bp-rules-footer">
-          <el-button @click="rulesDrawerOpen = false">取消</el-button>
-          <el-button type="primary" :loading="savingRules" @click="handleSaveRules">
-            校验并保存生效
-          </el-button>
-        </div>
-      </div>
-    </el-drawer>
   </section>
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import type {
   BudgetPersonnelDifferenceItem,
@@ -339,10 +301,7 @@ const exportResult = ref<BudgetPersonnelExportResult | null>(null)
 const resultTab = ref<'diffs' | 'sheets'>('diffs')
 const diffTypeFilter = ref('')
 const diffKeyword = ref('')
-
-const rulesDrawerOpen = ref(false)
-const rulesJsonDraft = ref('')
-const savingRules = ref(false)
+const BUDGET_RULES_CHANGED_EVENT = 'budget-personnel-rules-changed'
 
 function defaultCurrentYm(): string {
   const now = new Date()
@@ -526,69 +485,18 @@ async function openPath(targetPath: string) {
   }
 }
 
-function openRulesDrawer() {
-  rulesJsonDraft.value = JSON.stringify(ruleState.value?.rules ?? {}, null, 2)
-  rulesDrawerOpen.value = true
-}
-
-async function handleSaveRules() {
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(rulesJsonDraft.value)
-  } catch (error) {
-    ElMessage.error(`JSON 语法错误：${(error as Error).message}`)
-    return
-  }
-  savingRules.value = true
-  try {
-    ruleState.value = await window.salaryApi.budgetPersonnel.saveRules(parsed)
-    roundRentSubsidyUpToYuan.value = ruleState.value.rules.options.roundRentSubsidyUpToYuan
-    rulesDrawerOpen.value = false
-    ElMessage.success('规则已保存并立即生效')
-  } catch (error) {
-    ElMessage.error((error as Error).message || '保存规则失败')
-  } finally {
-    savingRules.value = false
-  }
-}
-
-async function handleImportRules() {
-  try {
-    const updated = await window.salaryApi.budgetPersonnel.importRules()
-    if (!updated) return
-    ruleState.value = updated
-    rulesJsonDraft.value = JSON.stringify(updated.rules, null, 2)
-    roundRentSubsidyUpToYuan.value = updated.rules.options.roundRentSubsidyUpToYuan
-    ElMessage.success('已导入规则 JSON 并生效')
-  } catch (error) {
-    ElMessage.error((error as Error).message || '导入规则失败')
-  }
-}
-
-async function handleExportRules() {
-  try {
-    const res = await window.salaryApi.budgetPersonnel.exportRules()
-    ElMessage.success(`规则已导出至：${res.filePath}`)
-  } catch (error) {
-    ElMessage.error((error as Error).message || '导出规则失败')
-  }
-}
-
-async function handleResetRules() {
-  try {
-    const state = await window.salaryApi.budgetPersonnel.resetRules()
-    ruleState.value = state
-    rulesJsonDraft.value = JSON.stringify(state.rules, null, 2)
-    roundRentSubsidyUpToYuan.value = state.rules.options.roundRentSubsidyUpToYuan
-    ElMessage.success('已恢复内置 V17 默认规则')
-  } catch (error) {
-    ElMessage.error((error as Error).message || '恢复默认规则失败')
-  }
+function onBudgetRulesChanged() {
+  void loadRuleState()
 }
 
 onMounted(() => {
   void loadSalarySources()
   void loadRuleState()
+  window.addEventListener(BUDGET_RULES_CHANGED_EVENT, onBudgetRulesChanged)
+})
+
+onUnmounted(() => {
+  window.removeEventListener(BUDGET_RULES_CHANGED_EVENT, onBudgetRulesChanged)
 })
 
 watch(
