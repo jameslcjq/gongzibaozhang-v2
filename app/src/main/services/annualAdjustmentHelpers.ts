@@ -1,0 +1,10 @@
+// annualAdjustment 助手模块入口：已按职责拆入 ./annual-adjustment/，此处保持全部对外导出兼容。
+export * from './annual-adjustment/types'
+export * from './annual-adjustment/utils'
+export * from './annual-adjustment/excelComTemplates'
+export * from './annual-adjustment/annualCalculations'
+export * from './annual-adjustment/annualSources'
+export * from './annual-adjustment/workbookWriters'
+export * from './annual-adjustment/integratedPlan'
+export * from './annual-adjustment/socialBaseFlow'
+export { readSocialBaseTargetSnapshot } from './payrollWriteSnapshot'

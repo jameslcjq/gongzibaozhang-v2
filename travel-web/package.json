@@ -1,0 +1,19 @@
+{
+  "name": "laojiu-travel-web",
+  "version": "0.1.0",
+  "private": true,
+  "description": "差旅登记打印 Web 服务",
+  "type": "commonjs",
+  "scripts": {
+    "start": "node --no-warnings server.js",
+    "check": "node --check server.js && node --check public/app.js && node --check public/travel-policy.js && node --check public/travel-locations.js && node --check public/travel-form-enhance.js && node --check public/public-form.js && node --check public/admin-travel-auto.js && node --check public/travel-subject-guard.js",
+    "test": "node test-registration.cjs && node test-travel-policy.cjs && node test-travel-locations.cjs && node test-travel-delete.cjs"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "better-sqlite3": "^11.10.0",
+    "qrcode": "^1.5.4"
+  }
+}

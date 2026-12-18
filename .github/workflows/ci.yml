@@ -1,0 +1,94 @@
+name: CI
+
+on:
+  push:
+    branches: [main, 'codex/**']
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: app
+    env:
+      # CI 只做 typecheck/单测/脚本语法校验，不打包，跳过 Electron 二进制下载提速
+      ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - name: 安装依赖
+        run: npm ci
+
+      - name: 类型检查
+        run: npm run typecheck
+
+      - name: 单元测试（算钱路径）
+        run: npm test
+
+      - name: 注入脚本语法校验
+        run: npm run check:scripts
+
+  # 月结运行实际服务的隔离 SQLite 回归；两机同步仍通过 Electron 跑完整 harness。
+  # 同步依赖 Electron，保留单独的 Windows 流程验证。
+  # 跑 windows-latest 是因为生产只发 Windows 包，better-sqlite3 的 ABI 也按这条线走。
+  flows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - name: 安装依赖
+        run: npm ci
+
+      # npm ci 装出来的 better-sqlite3 是按当前 Node 的 ABI 编译的，而下面两条
+      # harness 是在 Electron 里 require 它，ABI 对不上会直接 ERR_DLOPEN_FAILED。
+      # 本地之所以不报，是因为 node_modules 里留着以前打包时重建过的 Electron 版。
+      - name: 重建原生模块到 Electron ABI
+        run: npx --no-install electron-builder install-app-deps
+
+      - name: Windows Electron 单元测试组
+        env:
+          GZ_UNIT_TEST_GROUP: electron
+          ELECTRON_RUN_AS_NODE: '1'
+        run: node -e "const { spawnSync } = require('node:child_process'); const r = spawnSync(require('electron'), ['node_modules/vitest/vitest.mjs', 'run', '--maxWorkers=2'], { stdio: 'inherit', env: process.env }); process.exit(r.status ?? 1)"
+
+      - name: 开发版 Chromium 网络隔离
+        run: node scripts/run-development-network-test.mjs
+
+      - name: 开发隔离真实 Electron 冒烟
+        run: node scripts/run-development-isolation-test.mjs
+
+      - name: 月结完整流程
+        run: npm run test:local-master-cycle
+
+      - name: 两机同步完整流程
+        run: npm run test:unified-sync-capture
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '7.0.x'
+
+      - name: 编译自动化辅助工具（.NET）
+        run: dotnet build ../tools/laojiu-automation-helper/laojiu-automation-helper.csproj -c Release
+
+      - name: 构建桌面产物
+        run: npm run build
+
+      - name: Electron 沙箱与后台解析
+        run: npm run test:electron-security

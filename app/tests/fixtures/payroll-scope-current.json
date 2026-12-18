@@ -1,0 +1,15 @@
+{
+  "period": "2026-10",
+  "items": [
+    ["pension-institution", 2, 20, 40],
+    ["annuity", 2, 10, 20],
+    ["pension-enterprise", 1, 5, 10],
+    ["medical-basic", 3, 9, 18],
+    ["medical-large", 3, 3, 3],
+    ["unemployment", 3, 3, 6],
+    ["injury", 3, 0, 3],
+    ["maternity", 3, 0, 3]
+  ],
+  "schoolPersonal": { "pension-enterprise": 5, "medical-basic": 3, "medical-large": 1, "unemployment": 1 },
+  "schoolEmployer": { "pension-enterprise": 10, "medical-basic": 6, "medical-large": 1, "unemployment": 2, "injury": 1, "maternity": 1 }
+}

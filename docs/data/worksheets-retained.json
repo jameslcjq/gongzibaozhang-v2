@@ -1,0 +1,3143 @@
+[
+  {
+    "name": "在职工资",
+    "worksheetId": "68d1363b4b3cd60c8a8cc89b",
+    "fieldCount": 50,
+    "fields": [
+      {
+        "fieldId": "670e3b3c391f693e985a0cbf",
+        "name": "单位编码",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本"
+      },
+      {
+        "fieldId": "670e3b3c391f693e985a0cc0",
+        "name": "单位名称",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本"
+      },
+      {
+        "fieldId": "67a81cfa8d1d42d0db2efed1",
+        "name": "工资类别编码",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本"
+      },
+      {
+        "fieldId": "67a81cfa8d1d42d0db2efed2",
+        "name": "工资类别名称",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本"
+      },
+      {
+        "fieldId": "67a81d9a8d1d42d0db2efedb",
+        "name": "业务年度",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double（666.66）"
+      },
+      {
+        "fieldId": "6652db461e574cbbbc9ace01",
+        "name": "月份",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double（666.66）"
+      },
+      {
+        "fieldId": "6652db461e574cbbbc9ace03",
+        "name": "姓名",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本"
+      },
+      {
+        "fieldId": "6652de35677544ef3658518a",
+        "name": "证件号码",
+        "type": "证件",
+        "controlType": 7,
+        "desc": "String 文本"
+      },
+      {
+        "fieldId": "67a81e1c8d1d42d0db2efee5",
+        "name": "工资批次编码",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本"
+      },
+      {
+        "fieldId": "67a81e2d8d1d42d0db2efee9",
+        "name": "工资批次名称",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本"
+      },
+      {
+        "fieldId": "67a81e5d8d1d42d0db2efeed",
+        "name": "内设部门编码",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本"
+      },
+      {
+        "fieldId": "6652db461e574cbbbc9ace00",
+        "name": "内设部门名称",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本"
+      },
+      {
+        "fieldId": "6652db461e574cbbbc9ace02",
+        "name": "部门内序号",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double（666.66）"
+      },
+      {
+        "fieldId": "6652db461e574cbbbc9ace05",
+        "name": "岗位工资",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double（666.66）"
+      },
+      {
+        "fieldId": "6652db461e574cbbbc9ace06",
+        "name": "薪级工资",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double（666.66）"
+      },
+      {
+        "fieldId": "6652db461e574cbbbc9ace07",
+        "name": "岗位津贴",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double（666.66）"
+      },
+      {
+        "fieldId": "6652db461e574cbbbc9ace08",
+        "name": "生活补贴",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double（666.66）"
+      },
+      {
+        "fieldId": "6652db461e574cbbbc9ace09",
+        "name": "绩效工资",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double（666.66）"
+      },
+      {
+        "fieldId": "6652db461e574cbbbc9ace0a",
+        "name": "工作性津贴",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double（666.66）"
+      },
+      {
+        "fieldId": "6652db461e574cbbbc9ace0b",
+        "name": "教（工）龄补贴",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double（666.66）"
+      },
+      {
+        "fieldId": "6652db461e574cbbbc9ace0c",
+        "name": "特岗性津补贴",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double（666.66）"
+      },
+      {
+        "fieldId": "6652db461e574cbbbc9ace0d",
+        "name": "交通费",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double（666.66）"
+      },
+      {
+        "fieldId": "6652db461e574cbbbc9ace0e",
+        "name": "公车补贴",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double（666.66）"
+      },
+      {
+        "fieldId": "6652db461e574cbbbc9ace0f",
+        "name": "住房补贴",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double（666.66）"
+      },
+      {
+        "fieldId": "6652db461e574cbbbc9ace10",
+        "name": "基础绩效奖",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double（666.66）"
+      },
+      {
+        "fieldId": "6652db461e574cbbbc9ace11",
+        "name": "补发工资",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double（666.66）"
+      },
+      {
+        "fieldId": "6652db461e574cbbbc9ace12",
+        "name": "补扣工资",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double（666.66）"
+      },
+      {
+        "fieldId": "6652db461e574cbbbc9ace13",
+        "name": "其他一",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double（666.66）"
+      },
+      {
+        "fieldId": "6652db461e574cbbbc9ace14",
+        "name": "其他二",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double（666.66）"
+      },
+      {
+        "fieldId": "6652db461e574cbbbc9ace15",
+        "name": "其他三",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double（666.66）"
+      },
+      {
+        "fieldId": "6652db461e574cbbbc9ace16",
+        "name": "当月个人所得税",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double（666.66）"
+      },
+      {
+        "fieldId": "6652db461e574cbbbc9ace17",
+        "name": "公积金",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double（666.66）"
+      },
+      {
+        "fieldId": "6652db461e574cbbbc9ace18",
+        "name": "养老保险缴费",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double（666.66）"
+      },
+      {
+        "fieldId": "6652db461e574cbbbc9ace19",
+        "name": "职业年金缴费",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double（666.66）"
+      },
+      {
+        "fieldId": "6652db461e574cbbbc9ace1a",
+        "name": "医疗保险",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double（666.66）"
+      },
+      {
+        "fieldId": "6652db461e574cbbbc9ace1b",
+        "name": "失业保险",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double（666.66）"
+      },
+      {
+        "fieldId": "6652db461e574cbbbc9ace1c",
+        "name": "支出一",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double（666.66）"
+      },
+      {
+        "fieldId": "6652db461e574cbbbc9ace1d",
+        "name": "支出二",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double（666.66）"
+      },
+      {
+        "fieldId": "6652db461e574cbbbc9ace1e",
+        "name": "支出三",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double（666.66）"
+      },
+      {
+        "fieldId": "6652db461e574cbbbc9ace1f",
+        "name": "代扣工资",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double（666.66）"
+      },
+      {
+        "fieldId": "6652db461e574cbbbc9ace20",
+        "name": "代扣合计",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double（666.66）"
+      },
+      {
+        "fieldId": "6652db461e574cbbbc9ace21",
+        "name": "实发合计",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double（666.66）"
+      },
+      {
+        "fieldId": "67a8201e8d1d42d0db2eff6a",
+        "name": "备注二",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本"
+      },
+      {
+        "fieldId": "67a8201e8d1d42d0db2eff6b",
+        "name": "备注三",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本"
+      },
+      {
+        "fieldId": "6652db461e574cbbbc9ace22",
+        "name": "备注一",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本"
+      },
+      {
+        "fieldId": "67a820898d1d42d0db2eff71",
+        "name": "备注",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本"
+      },
+      {
+        "fieldId": "6652db461e574cbbbc9ace23",
+        "name": "应发工资",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double（666.66）"
+      },
+      {
+        "fieldId": "67a820e88d1d42d0db2eff75",
+        "name": "支出一备注",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本"
+      },
+      {
+        "fieldId": "67a820e88d1d42d0db2eff76",
+        "name": "支出二备注",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本"
+      },
+      {
+        "fieldId": "67a820e88d1d42d0db2eff77",
+        "name": "支出三备注",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本"
+      }
+    ],
+    "systemFields": [
+      {
+        "fieldId": "rowid",
+        "alias": "(rowId)",
+        "name": "记录ID",
+        "type": "文本框",
+        "controlType": 2
+      },
+      {
+        "fieldId": "ownerid",
+        "alias": "(_owner)",
+        "name": "拥有者",
+        "type": "成员",
+        "controlType": 26
+      },
+      {
+        "fieldId": "caid",
+        "alias": "(_createdBy)",
+        "name": "创建人",
+        "type": "成员",
+        "controlType": 26
+      },
+      {
+        "fieldId": "ctime",
+        "alias": "(_createdAt)",
+        "name": "创建时间",
+        "type": "日期和时间",
+        "controlType": 16
+      },
+      {
+        "fieldId": "utime",
+        "alias": "(_updatedAt)",
+        "name": "最近修改时间",
+        "type": "日期和时间",
+        "controlType": 16
+      },
+      {
+        "fieldId": "uaid",
+        "alias": "(_updatedBy)",
+        "name": "最近修改人",
+        "type": "成员",
+        "controlType": 26
+      },
+      {
+        "fieldId": "wfname",
+        "alias": "(_processName)",
+        "name": "流程名称",
+        "type": "文本框",
+        "controlType": 2
+      },
+      {
+        "fieldId": "wfcuaids",
+        "alias": "(_nodeAssignees)",
+        "name": "节点负责人",
+        "type": "成员",
+        "controlType": 26
+      },
+      {
+        "fieldId": "wfcaid",
+        "alias": "(_initiatedBy)",
+        "name": "发起人",
+        "type": "成员",
+        "controlType": 26
+      },
+      {
+        "fieldId": "wfctime",
+        "alias": "(_initiatedAt)",
+        "name": "发起时间",
+        "type": "日期和时间",
+        "controlType": 16
+      },
+      {
+        "fieldId": "wfrtime",
+        "alias": "(_nodeStartedAt)",
+        "name": "节点开始时间",
+        "type": "日期和时间",
+        "controlType": 16
+      },
+      {
+        "fieldId": "wfcotime",
+        "alias": "(_approvalCompletedAt)",
+        "name": "审批完成时间",
+        "type": "日期和时间",
+        "controlType": 16
+      },
+      {
+        "fieldId": "wfdtime",
+        "alias": "(_dueAt)",
+        "name": "截止时间",
+        "type": "日期和时间",
+        "controlType": 16
+      },
+      {
+        "fieldId": "wfftime",
+        "alias": "(_remainingTime)",
+        "name": "剩余时间",
+        "type": "公式（日期）",
+        "controlType": 38
+      },
+      {
+        "fieldId": "wfstatus",
+        "alias": "(_processStatus)",
+        "name": "流程状态",
+        "type": "下拉",
+        "controlType": 11
+      }
+    ],
+    "views": [
+      {
+        "viewId": "68d1363b4b3cd60c8a8cc8ba",
+        "name": "全部",
+        "type": "表格"
+      }
+    ]
+  },
+  {
+    "name": "退休工资",
+    "worksheetId": "68d1363b4b3cd60c8a8cc89d",
+    "fieldCount": 20,
+    "fields": [
+      {
+        "fieldId": "670e3b02391f693e985a0cb8",
+        "name": "单位编码",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本"
+      },
+      {
+        "fieldId": "670e3b02391f693e985a0cb9",
+        "name": "单位名称",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本"
+      },
+      {
+        "fieldId": "68d1363b4b3cd60c8a8cc89d-new-工资类别编码",
+        "name": "工资类别编码",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本"
+      },
+      {
+        "fieldId": "68d1363b4b3cd60c8a8cc89d-new-工资类别名称",
+        "name": "工资类别名称",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本"
+      },
+      {
+        "fieldId": "68d1363b4b3cd60c8a8cc89d-new-业务年度",
+        "name": "业务年度",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double（666.66）"
+      },
+      {
+        "fieldId": "6652ca2a1e574cbbbc9acda2",
+        "name": "月份",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double（666.66）"
+      },
+      {
+        "fieldId": "6652ca2a1e574cbbbc9acda3",
+        "name": "姓名",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本"
+      },
+      {
+        "fieldId": "6652ca5e677544ef36584ecf",
+        "name": "证件号码",
+        "type": "证件",
+        "controlType": 7,
+        "desc": "String 文本"
+      },
+      {
+        "fieldId": "68d1363b4b3cd60c8a8cc89d-new-工资批次",
+        "name": "工资批次编码",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本"
+      },
+      {
+        "fieldId": "68d1363b4b3cd60c8a8cc89d-new-工资批次名称",
+        "name": "工资批次名称",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本"
+      },
+      {
+        "fieldId": "68d1363b4b3cd60c8a8cc89d-new-内设部门编码",
+        "name": "内设部门编码",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本"
+      },
+      {
+        "fieldId": "68d1363b4b3cd60c8a8cc89d-new-内设部门名称",
+        "name": "内设部门名称",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本"
+      },
+      {
+        "fieldId": "6652ca2a1e574cbbbc9acda5",
+        "name": "住房补贴",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double（666.66）"
+      },
+      {
+        "fieldId": "6652ca2a1e574cbbbc9acda6",
+        "name": "补发工资",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double（666.66）"
+      },
+      {
+        "fieldId": "6652ca2a1e574cbbbc9acda7",
+        "name": "其他一",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double（666.66）"
+      },
+      {
+        "fieldId": "6652ca2a1e574cbbbc9acda8",
+        "name": "应发工资小计",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double（666.66）"
+      },
+      {
+        "fieldId": "6652ca2a1e574cbbbc9acda9",
+        "name": "代扣工资",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double（666.66）"
+      },
+      {
+        "fieldId": "6652ca2a1e574cbbbc9acdaa",
+        "name": "实发合计",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double（666.66）"
+      },
+      {
+        "fieldId": "68d1363b4b3cd60c8a8cc89d-new-备注一",
+        "name": "备注一",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本"
+      },
+      {
+        "fieldId": "68d1363b4b3cd60c8a8cc89d-new-备注",
+        "name": "备注",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本"
+      }
+    ],
+    "systemFields": [
+      {
+        "fieldId": "rowid",
+        "alias": "(rowId)",
+        "name": "记录ID",
+        "type": "文本框",
+        "controlType": 2
+      },
+      {
+        "fieldId": "ownerid",
+        "alias": "(_owner)",
+        "name": "拥有者",
+        "type": "成员",
+        "controlType": 26
+      },
+      {
+        "fieldId": "caid",
+        "alias": "(_createdBy)",
+        "name": "创建人",
+        "type": "成员",
+        "controlType": 26
+      },
+      {
+        "fieldId": "ctime",
+        "alias": "(_createdAt)",
+        "name": "创建时间",
+        "type": "日期和时间",
+        "controlType": 16
+      },
+      {
+        "fieldId": "utime",
+        "alias": "(_updatedAt)",
+        "name": "最近修改时间",
+        "type": "日期和时间",
+        "controlType": 16
+      },
+      {
+        "fieldId": "uaid",
+        "alias": "(_updatedBy)",
+        "name": "最近修改人",
+        "type": "成员",
+        "controlType": 26
+      },
+      {
+        "fieldId": "wfname",
+        "alias": "(_processName)",
+        "name": "流程名称",
+        "type": "文本框",
+        "controlType": 2
+      },
+      {
+        "fieldId": "wfcuaids",
+        "alias": "(_nodeAssignees)",
+        "name": "节点负责人",
+        "type": "成员",
+        "controlType": 26
+      },
+      {
+        "fieldId": "wfcaid",
+        "alias": "(_initiatedBy)",
+        "name": "发起人",
+        "type": "成员",
+        "controlType": 26
+      },
+      {
+        "fieldId": "wfctime",
+        "alias": "(_initiatedAt)",
+        "name": "发起时间",
+        "type": "日期和时间",
+        "controlType": 16
+      },
+      {
+        "fieldId": "wfrtime",
+        "alias": "(_nodeStartedAt)",
+        "name": "节点开始时间",
+        "type": "日期和时间",
+        "controlType": 16
+      },
+      {
+        "fieldId": "wfcotime",
+        "alias": "(_approvalCompletedAt)",
+        "name": "审批完成时间",
+        "type": "日期和时间",
+        "controlType": 16
+      },
+      {
+        "fieldId": "wfdtime",
+        "alias": "(_dueAt)",
+        "name": "截止时间",
+        "type": "日期和时间",
+        "controlType": 16
+      },
+      {
+        "fieldId": "wfftime",
+        "alias": "(_remainingTime)",
+        "name": "剩余时间",
+        "type": "公式（日期）",
+        "controlType": 38
+      },
+      {
+        "fieldId": "wfstatus",
+        "alias": "(_processStatus)",
+        "name": "流程状态",
+        "type": "下拉",
+        "controlType": 11
+      }
+    ],
+    "views": [
+      {
+        "viewId": "68d1363b4b3cd60c8a8cc8b8",
+        "name": "全部",
+        "type": "表格"
+      }
+    ]
+  },
+  {
+    "name": "其他工资",
+    "worksheetId": "68d38e10a70778463f3eb9a8",
+    "fieldCount": 20,
+    "fields": [
+      {
+        "fieldId": "other-integrated-0",
+        "name": "单位编码",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本"
+      },
+      {
+        "fieldId": "other-integrated-1",
+        "name": "单位名称",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本"
+      },
+      {
+        "fieldId": "other-integrated-2",
+        "name": "工资类别编码",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本"
+      },
+      {
+        "fieldId": "other-integrated-3",
+        "name": "工资类别名称",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本"
+      },
+      {
+        "fieldId": "other-integrated-4",
+        "name": "业务年度",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double（666.66）"
+      },
+      {
+        "fieldId": "other-integrated-5",
+        "name": "月份",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double（666.66）"
+      },
+      {
+        "fieldId": "other-integrated-6",
+        "name": "姓名",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本"
+      },
+      {
+        "fieldId": "other-integrated-7",
+        "name": "证件号码",
+        "type": "证件",
+        "controlType": 7,
+        "desc": "String 文本"
+      },
+      {
+        "fieldId": "other-integrated-8",
+        "name": "工资批次编码",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本"
+      },
+      {
+        "fieldId": "other-integrated-9",
+        "name": "工资批次名称",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本"
+      },
+      {
+        "fieldId": "other-integrated-a",
+        "name": "内设部门编码",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本"
+      },
+      {
+        "fieldId": "other-integrated-b",
+        "name": "内设部门名称",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本"
+      },
+      {
+        "fieldId": "other-integrated-c",
+        "name": "住房补贴",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double（666.66）"
+      },
+      {
+        "fieldId": "other-integrated-d",
+        "name": "补发工资",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double（666.66）"
+      },
+      {
+        "fieldId": "other-integrated-e",
+        "name": "其他一",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double（666.66）"
+      },
+      {
+        "fieldId": "other-integrated-f",
+        "name": "应发工资小计",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double（666.66）"
+      },
+      {
+        "fieldId": "other-integrated-g",
+        "name": "代扣工资",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double（666.66）"
+      },
+      {
+        "fieldId": "other-integrated-h",
+        "name": "实发合计",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double（666.66）"
+      },
+      {
+        "fieldId": "other-integrated-i",
+        "name": "备注一",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本"
+      },
+      {
+        "fieldId": "other-integrated-j",
+        "name": "备注",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本"
+      },
+      {
+        "fieldId": "system_personnel_status_68d38e10a70778463f3eb9a8",
+        "name": "人员状态",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "系统自动字段：导入时按在职工资/退休工资比对生成",
+        "hidden": true,
+        "displayOrder": 20
+      }
+    ],
+    "systemFields": [
+      {
+        "fieldId": "rowid",
+        "alias": "(rowId)",
+        "name": "记录ID",
+        "type": "文本框",
+        "controlType": 2
+      },
+      {
+        "fieldId": "ownerid",
+        "alias": "(_owner)",
+        "name": "拥有者",
+        "type": "成员",
+        "controlType": 26
+      },
+      {
+        "fieldId": "caid",
+        "alias": "(_createdBy)",
+        "name": "创建人",
+        "type": "成员",
+        "controlType": 26
+      },
+      {
+        "fieldId": "ctime",
+        "alias": "(_createdAt)",
+        "name": "创建时间",
+        "type": "日期和时间",
+        "controlType": 16
+      },
+      {
+        "fieldId": "utime",
+        "alias": "(_updatedAt)",
+        "name": "最近修改时间",
+        "type": "日期和时间",
+        "controlType": 16
+      },
+      {
+        "fieldId": "uaid",
+        "alias": "(_updatedBy)",
+        "name": "最近修改人",
+        "type": "成员",
+        "controlType": 26
+      },
+      {
+        "fieldId": "wfname",
+        "alias": "(_processName)",
+        "name": "流程名称",
+        "type": "文本框",
+        "controlType": 2
+      },
+      {
+        "fieldId": "wfcuaids",
+        "alias": "(_nodeAssignees)",
+        "name": "节点负责人",
+        "type": "成员",
+        "controlType": 26
+      },
+      {
+        "fieldId": "wfcaid",
+        "alias": "(_initiatedBy)",
+        "name": "发起人",
+        "type": "成员",
+        "controlType": 26
+      },
+      {
+        "fieldId": "wfctime",
+        "alias": "(_initiatedAt)",
+        "name": "发起时间",
+        "type": "日期和时间",
+        "controlType": 16
+      },
+      {
+        "fieldId": "wfrtime",
+        "alias": "(_nodeStartedAt)",
+        "name": "节点开始时间",
+        "type": "日期和时间",
+        "controlType": 16
+      },
+      {
+        "fieldId": "wfcotime",
+        "alias": "(_approvalCompletedAt)",
+        "name": "审批完成时间",
+        "type": "日期和时间",
+        "controlType": 16
+      },
+      {
+        "fieldId": "wfdtime",
+        "alias": "(_dueAt)",
+        "name": "截止时间",
+        "type": "日期和时间",
+        "controlType": 16
+      },
+      {
+        "fieldId": "wfftime",
+        "alias": "(_remainingTime)",
+        "name": "剩余时间",
+        "type": "公式（日期）",
+        "controlType": 38
+      },
+      {
+        "fieldId": "wfstatus",
+        "alias": "(_processStatus)",
+        "name": "流程状态",
+        "type": "下拉",
+        "controlType": 11
+      }
+    ],
+    "views": [
+      {
+        "viewId": "68d38e10a70778463f3eb9a9",
+        "name": "全部",
+        "type": "表格"
+      }
+    ]
+  },
+  {
+    "name": "绩效工资",
+    "worksheetId": "68d1363b4b3cd60c8a8cc895",
+    "fieldCount": 10,
+    "fields": [
+      {
+        "fieldId": "67b410c5b60c15bf83b236d1",
+        "name": "序号",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double（666.66）"
+      },
+      {
+        "fieldId": "67b410c5b60c15bf83b236d2",
+        "name": "姓名",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本"
+      },
+      {
+        "fieldId": "67b411f98d1d42d0db2f122f",
+        "name": "身份证号",
+        "type": "证件",
+        "controlType": 7,
+        "desc": "String 文本"
+      },
+      {
+        "fieldId": "67b410c5b60c15bf83b236d3",
+        "name": "奖励性绩效工资",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double（666.66）"
+      },
+      {
+        "fieldId": "67b410c5b60c15bf83b236d4",
+        "name": "班主任津贴",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double（666.66）"
+      },
+      {
+        "fieldId": "67b410c5b60c15bf83b236d5",
+        "name": "合计",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double（666.66）"
+      },
+      {
+        "fieldId": "67b410c5b60c15bf83b236d6",
+        "name": "备注",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本"
+      },
+      {
+        "fieldId": "67b410c5b60c15bf83b236d7",
+        "name": "文本",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本"
+      },
+      {
+        "fieldId": "67b410c5b60c15bf83b236d8",
+        "name": "文本",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本"
+      },
+      {
+        "fieldId": "67b410c5b60c15bf83b236d9",
+        "name": "文本",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本"
+      },
+      {
+        "fieldId": "system_personnel_status_68d1363b4b3cd60c8a8cc895",
+        "name": "人员状态",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "系统自动字段：导入时按在职工资/退休工资比对生成",
+        "hidden": true,
+        "displayOrder": 10
+      }
+    ],
+    "systemFields": [
+      {
+        "fieldId": "rowid",
+        "alias": "(rowId)",
+        "name": "记录ID",
+        "type": "文本框",
+        "controlType": 2
+      },
+      {
+        "fieldId": "ownerid",
+        "alias": "(_owner)",
+        "name": "拥有者",
+        "type": "成员",
+        "controlType": 26
+      },
+      {
+        "fieldId": "caid",
+        "alias": "(_createdBy)",
+        "name": "创建人",
+        "type": "成员",
+        "controlType": 26
+      },
+      {
+        "fieldId": "ctime",
+        "alias": "(_createdAt)",
+        "name": "创建时间",
+        "type": "日期和时间",
+        "controlType": 16
+      },
+      {
+        "fieldId": "utime",
+        "alias": "(_updatedAt)",
+        "name": "最近修改时间",
+        "type": "日期和时间",
+        "controlType": 16
+      },
+      {
+        "fieldId": "uaid",
+        "alias": "(_updatedBy)",
+        "name": "最近修改人",
+        "type": "成员",
+        "controlType": 26
+      },
+      {
+        "fieldId": "wfname",
+        "alias": "(_processName)",
+        "name": "流程名称",
+        "type": "文本框",
+        "controlType": 2
+      },
+      {
+        "fieldId": "wfcuaids",
+        "alias": "(_nodeAssignees)",
+        "name": "节点负责人",
+        "type": "成员",
+        "controlType": 26
+      },
+      {
+        "fieldId": "wfcaid",
+        "alias": "(_initiatedBy)",
+        "name": "发起人",
+        "type": "成员",
+        "controlType": 26
+      },
+      {
+        "fieldId": "wfctime",
+        "alias": "(_initiatedAt)",
+        "name": "发起时间",
+        "type": "日期和时间",
+        "controlType": 16
+      },
+      {
+        "fieldId": "wfrtime",
+        "alias": "(_nodeStartedAt)",
+        "name": "节点开始时间",
+        "type": "日期和时间",
+        "controlType": 16
+      },
+      {
+        "fieldId": "wfcotime",
+        "alias": "(_approvalCompletedAt)",
+        "name": "审批完成时间",
+        "type": "日期和时间",
+        "controlType": 16
+      },
+      {
+        "fieldId": "wfdtime",
+        "alias": "(_dueAt)",
+        "name": "截止时间",
+        "type": "日期和时间",
+        "controlType": 16
+      },
+      {
+        "fieldId": "wfftime",
+        "alias": "(_remainingTime)",
+        "name": "剩余时间",
+        "type": "公式（日期）",
+        "controlType": 38
+      },
+      {
+        "fieldId": "wfstatus",
+        "alias": "(_processStatus)",
+        "name": "流程状态",
+        "type": "下拉",
+        "controlType": 11
+      }
+    ],
+    "views": [
+      {
+        "viewId": "68d1363b4b3cd60c8a8cc8c1",
+        "name": "全部",
+        "type": "表格"
+      }
+    ]
+  },
+  {
+    "name": "乡镇补贴",
+    "worksheetId": "68d1363b4b3cd60c8a8cc8a0",
+    "fieldCount": 13,
+    "fields": [
+      {
+        "fieldId": "township_subsidy_seq",
+        "name": "序号",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double number"
+      },
+      {
+        "fieldId": "township_subsidy_unit",
+        "name": "单位",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String text"
+      },
+      {
+        "fieldId": "township_subsidy_name",
+        "name": "姓名",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String text"
+      },
+      {
+        "fieldId": "township_subsidy_work_time",
+        "name": "工作时间",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String text"
+      },
+      {
+        "fieldId": "township_subsidy_leave_or_borrowed",
+        "name": "是否事（病）假或借调",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String text"
+      },
+      {
+        "fieldId": "township_subsidy_leave_duration",
+        "name": "离开乡镇工作岗位时长",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double number"
+      },
+      {
+        "fieldId": "township_subsidy_work_years",
+        "name": "工龄",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double number"
+      },
+      {
+        "fieldId": "township_subsidy_township_years",
+        "name": "乡镇工作年限",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double number"
+      },
+      {
+        "fieldId": "township_subsidy_new_standard",
+        "name": "新标准",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double number"
+      },
+      {
+        "fieldId": "township_subsidy_old_standard",
+        "name": "原标准",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double number"
+      },
+      {
+        "fieldId": "township_subsidy_effective_time",
+        "name": "执行时间",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String text"
+      },
+      {
+        "fieldId": "township_subsidy_id_card",
+        "name": "身份证号",
+        "type": "证件",
+        "controlType": 7,
+        "desc": "String text"
+      },
+      {
+        "fieldId": "township_subsidy_remark",
+        "name": "备注",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String text"
+      },
+      {
+        "fieldId": "system_personnel_status_68d1363b4b3cd60c8a8cc8a0",
+        "name": "人员状态",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "系统自动字段：导入时按在职工资/退休工资比对生成",
+        "hidden": true,
+        "displayOrder": 13
+      }
+    ],
+    "systemFields": [
+      {
+        "fieldId": "rowid",
+        "alias": "(rowId)",
+        "name": "记录ID",
+        "type": "文本框",
+        "controlType": 2
+      },
+      {
+        "fieldId": "ownerid",
+        "alias": "(_owner)",
+        "name": "拥有者",
+        "type": "成员",
+        "controlType": 26
+      },
+      {
+        "fieldId": "caid",
+        "alias": "(_createdBy)",
+        "name": "创建人",
+        "type": "成员",
+        "controlType": 26
+      },
+      {
+        "fieldId": "ctime",
+        "alias": "(_createdAt)",
+        "name": "创建时间",
+        "type": "日期和时间",
+        "controlType": 16
+      },
+      {
+        "fieldId": "utime",
+        "alias": "(_updatedAt)",
+        "name": "最近修改时间",
+        "type": "日期和时间",
+        "controlType": 16
+      },
+      {
+        "fieldId": "uaid",
+        "alias": "(_updatedBy)",
+        "name": "最近修改人",
+        "type": "成员",
+        "controlType": 26
+      },
+      {
+        "fieldId": "wfname",
+        "alias": "(_processName)",
+        "name": "流程名称",
+        "type": "文本框",
+        "controlType": 2
+      },
+      {
+        "fieldId": "wfcuaids",
+        "alias": "(_nodeAssignees)",
+        "name": "节点负责人",
+        "type": "成员",
+        "controlType": 26
+      },
+      {
+        "fieldId": "wfcaid",
+        "alias": "(_initiatedBy)",
+        "name": "发起人",
+        "type": "成员",
+        "controlType": 26
+      },
+      {
+        "fieldId": "wfctime",
+        "alias": "(_initiatedAt)",
+        "name": "发起时间",
+        "type": "日期和时间",
+        "controlType": 16
+      },
+      {
+        "fieldId": "wfrtime",
+        "alias": "(_nodeStartedAt)",
+        "name": "节点开始时间",
+        "type": "日期和时间",
+        "controlType": 16
+      },
+      {
+        "fieldId": "wfcotime",
+        "alias": "(_approvalCompletedAt)",
+        "name": "审批完成时间",
+        "type": "日期和时间",
+        "controlType": 16
+      },
+      {
+        "fieldId": "wfdtime",
+        "alias": "(_dueAt)",
+        "name": "截止时间",
+        "type": "日期和时间",
+        "controlType": 16
+      },
+      {
+        "fieldId": "wfftime",
+        "alias": "(_remainingTime)",
+        "name": "剩余时间",
+        "type": "公式（日期）",
+        "controlType": 38
+      },
+      {
+        "fieldId": "wfstatus",
+        "alias": "(_processStatus)",
+        "name": "流程状态",
+        "type": "下拉",
+        "controlType": 11
+      }
+    ],
+    "views": [
+      {
+        "viewId": "68d1363b4b3cd60c8a8cc8b3",
+        "name": "全部",
+        "type": "表格"
+      },
+      {
+        "viewId": "68d1363b4b3cd60c8a8cc8b4",
+        "name": "当年应调整",
+        "type": "表格"
+      },
+      {
+        "viewId": "68d1363b4b3cd60c8a8cc8b5",
+        "name": "全部-复制",
+        "type": "表格"
+      }
+    ]
+  },
+  {
+    "name": "乡镇工作年限对照",
+    "worksheetId": "68d1363b4b3cd60c8a8cc894",
+    "fieldCount": 2,
+    "fields": [
+      {
+        "fieldId": "67b441168d1d42d0db2f256c",
+        "name": "金额",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double（666.66）"
+      },
+      {
+        "fieldId": "67b441168d1d42d0db2f256d",
+        "name": "乡镇工作年限",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double（666.66）"
+      }
+    ],
+    "systemFields": [
+      {
+        "fieldId": "rowid",
+        "alias": "(rowId)",
+        "name": "记录ID",
+        "type": "文本框",
+        "controlType": 2
+      },
+      {
+        "fieldId": "ownerid",
+        "alias": "(_owner)",
+        "name": "拥有者",
+        "type": "成员",
+        "controlType": 26
+      },
+      {
+        "fieldId": "caid",
+        "alias": "(_createdBy)",
+        "name": "创建人",
+        "type": "成员",
+        "controlType": 26
+      },
+      {
+        "fieldId": "ctime",
+        "alias": "(_createdAt)",
+        "name": "创建时间",
+        "type": "日期和时间",
+        "controlType": 16
+      },
+      {
+        "fieldId": "utime",
+        "alias": "(_updatedAt)",
+        "name": "最近修改时间",
+        "type": "日期和时间",
+        "controlType": 16
+      },
+      {
+        "fieldId": "uaid",
+        "alias": "(_updatedBy)",
+        "name": "最近修改人",
+        "type": "成员",
+        "controlType": 26
+      },
+      {
+        "fieldId": "wfname",
+        "alias": "(_processName)",
+        "name": "流程名称",
+        "type": "文本框",
+        "controlType": 2
+      },
+      {
+        "fieldId": "wfcuaids",
+        "alias": "(_nodeAssignees)",
+        "name": "节点负责人",
+        "type": "成员",
+        "controlType": 26
+      },
+      {
+        "fieldId": "wfcaid",
+        "alias": "(_initiatedBy)",
+        "name": "发起人",
+        "type": "成员",
+        "controlType": 26
+      },
+      {
+        "fieldId": "wfctime",
+        "alias": "(_initiatedAt)",
+        "name": "发起时间",
+        "type": "日期和时间",
+        "controlType": 16
+      },
+      {
+        "fieldId": "wfrtime",
+        "alias": "(_nodeStartedAt)",
+        "name": "节点开始时间",
+        "type": "日期和时间",
+        "controlType": 16
+      },
+      {
+        "fieldId": "wfcotime",
+        "alias": "(_approvalCompletedAt)",
+        "name": "审批完成时间",
+        "type": "日期和时间",
+        "controlType": 16
+      },
+      {
+        "fieldId": "wfdtime",
+        "alias": "(_dueAt)",
+        "name": "截止时间",
+        "type": "日期和时间",
+        "controlType": 16
+      },
+      {
+        "fieldId": "wfftime",
+        "alias": "(_remainingTime)",
+        "name": "剩余时间",
+        "type": "公式（日期）",
+        "controlType": 38
+      },
+      {
+        "fieldId": "wfstatus",
+        "alias": "(_processStatus)",
+        "name": "流程状态",
+        "type": "下拉",
+        "controlType": 11
+      }
+    ],
+    "views": [
+      {
+        "viewId": "68d1363b4b3cd60c8a8cc8c2",
+        "name": "全部",
+        "type": "表格"
+      }
+    ]
+  },
+  {
+    "name": "学校对照表",
+    "worksheetId": "local-school-lookup",
+    "fieldCount": 5,
+    "fields": [
+      {
+        "fieldId": "local-school-lookup-budget-code",
+        "name": "单位预算编码",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本",
+        "hidden": false,
+        "displayOrder": 0
+      },
+      {
+        "fieldId": "local-school-lookup-unit-name",
+        "name": "单位名称",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本",
+        "hidden": false,
+        "displayOrder": 1
+      },
+      {
+        "fieldId": "local-school-lookup-stage",
+        "name": "学段",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本",
+        "hidden": false,
+        "displayOrder": 2
+      },
+      {
+        "fieldId": "local-school-lookup-agreement-no",
+        "name": "协议号",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本",
+        "hidden": false,
+        "displayOrder": 3
+      },
+      {
+        "fieldId": "local-school-lookup-function-code",
+        "name": "功能科目",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本",
+        "hidden": false,
+        "displayOrder": 4
+      }
+    ],
+    "views": [
+      {
+        "viewId": "local-school-lookup-all",
+        "name": "全部",
+        "type": "表格"
+      }
+    ]
+  },
+  {
+    "name": "人员明细导出",
+    "worksheetId": "68d1363b4b3cd60c8a8cc89a",
+    "fieldCount": 8,
+    "fields": [
+      {
+        "fieldId": "668ca310c6435af5ab266530",
+        "name": "姓名",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本"
+      },
+      {
+        "fieldId": "668ca3443d5be2e8b2b6d04d",
+        "name": "证件号码",
+        "type": "证件",
+        "controlType": 7,
+        "desc": "String 文本"
+      },
+      {
+        "fieldId": "668ca310c6435af5ab266532",
+        "name": "待遇类别",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本"
+      },
+      {
+        "fieldId": "668ca310c6435af5ab266533",
+        "name": "待遇标准",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double（666.66）"
+      },
+      {
+        "fieldId": "668ca310c6435af5ab266534",
+        "name": "费款所属期",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double（666.66）"
+      },
+      {
+        "fieldId": "668ca310c6435af5ab266535",
+        "name": "补(扣)发金额",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double（666.66）"
+      },
+      {
+        "fieldId": "668ca310c6435af5ab266536",
+        "name": "实发金额",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double（666.66）"
+      },
+      {
+        "fieldId": "668ca310c6435af5ab266537",
+        "name": "支付标志",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本"
+      },
+      {
+        "fieldId": "system_personnel_status_68d1363b4b3cd60c8a8cc89a",
+        "name": "人员状态",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "系统自动字段：导入时按在职工资/退休工资比对生成",
+        "hidden": true,
+        "displayOrder": 8
+      }
+    ],
+    "systemFields": [
+      {
+        "fieldId": "rowid",
+        "alias": "(rowId)",
+        "name": "记录ID",
+        "type": "文本框",
+        "controlType": 2
+      },
+      {
+        "fieldId": "ownerid",
+        "alias": "(_owner)",
+        "name": "拥有者",
+        "type": "成员",
+        "controlType": 26
+      },
+      {
+        "fieldId": "caid",
+        "alias": "(_createdBy)",
+        "name": "创建人",
+        "type": "成员",
+        "controlType": 26
+      },
+      {
+        "fieldId": "ctime",
+        "alias": "(_createdAt)",
+        "name": "创建时间",
+        "type": "日期和时间",
+        "controlType": 16
+      },
+      {
+        "fieldId": "utime",
+        "alias": "(_updatedAt)",
+        "name": "最近修改时间",
+        "type": "日期和时间",
+        "controlType": 16
+      },
+      {
+        "fieldId": "uaid",
+        "alias": "(_updatedBy)",
+        "name": "最近修改人",
+        "type": "成员",
+        "controlType": 26
+      },
+      {
+        "fieldId": "wfname",
+        "alias": "(_processName)",
+        "name": "流程名称",
+        "type": "文本框",
+        "controlType": 2
+      },
+      {
+        "fieldId": "wfcuaids",
+        "alias": "(_nodeAssignees)",
+        "name": "节点负责人",
+        "type": "成员",
+        "controlType": 26
+      },
+      {
+        "fieldId": "wfcaid",
+        "alias": "(_initiatedBy)",
+        "name": "发起人",
+        "type": "成员",
+        "controlType": 26
+      },
+      {
+        "fieldId": "wfctime",
+        "alias": "(_initiatedAt)",
+        "name": "发起时间",
+        "type": "日期和时间",
+        "controlType": 16
+      },
+      {
+        "fieldId": "wfrtime",
+        "alias": "(_nodeStartedAt)",
+        "name": "节点开始时间",
+        "type": "日期和时间",
+        "controlType": 16
+      },
+      {
+        "fieldId": "wfcotime",
+        "alias": "(_approvalCompletedAt)",
+        "name": "审批完成时间",
+        "type": "日期和时间",
+        "controlType": 16
+      },
+      {
+        "fieldId": "wfdtime",
+        "alias": "(_dueAt)",
+        "name": "截止时间",
+        "type": "日期和时间",
+        "controlType": 16
+      },
+      {
+        "fieldId": "wfftime",
+        "alias": "(_remainingTime)",
+        "name": "剩余时间",
+        "type": "公式（日期）",
+        "controlType": 38
+      },
+      {
+        "fieldId": "wfstatus",
+        "alias": "(_processStatus)",
+        "name": "流程状态",
+        "type": "下拉",
+        "controlType": 11
+      }
+    ],
+    "views": [
+      {
+        "viewId": "68d1363b4b3cd60c8a8cc8bb",
+        "name": "全部",
+        "type": "表格"
+      }
+    ]
+  },
+  {
+    "name": "新房补",
+    "worksheetId": "68d1363b4b3cd60c8a8cc898",
+    "fieldCount": 10,
+    "fields": [
+      {
+        "fieldId": "668bc6980e40e999feb9271f",
+        "name": "姓名",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本"
+      },
+      {
+        "fieldId": "668bc6eed207c95aa60a06cb",
+        "name": "证件号码",
+        "type": "证件",
+        "controlType": 7,
+        "desc": "String 文本"
+      },
+      {
+        "fieldId": "668bc6980e40e999feb92721",
+        "name": "退休提租补贴",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double（666.66）"
+      },
+      {
+        "fieldId": "new_housing_unit_name",
+        "name": "单位名称",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String text"
+      },
+      {
+        "fieldId": "new_housing_previous_december",
+        "name": "上年12月房补",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "年度核算基数：取上年12月历史工资里的住房补贴"
+      },
+      {
+        "fieldId": "new_housing_pension",
+        "name": "基本养老金",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "人员明细导出中待遇类别为基本养老金的待遇标准"
+      },
+      {
+        "fieldId": "new_housing_pension_period",
+        "name": "养老金所属期",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "基本养老金取数的费款所属期"
+      },
+      {
+        "fieldId": "new_housing_before",
+        "name": "调整前房补",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "核算时退休工资的当前住房补贴；执行时据此判断是否被改过"
+      },
+      {
+        "fieldId": "new_housing_difference",
+        "name": "月差额",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "退休提租补贴减调整前房补"
+      },
+      {
+        "fieldId": "new_housing_calc_period",
+        "name": "核算期间",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "核算时三张工资表所在月份（YYYY-MM）；执行时必须一致"
+      },
+      {
+        "fieldId": "system_personnel_status_68d1363b4b3cd60c8a8cc898",
+        "name": "人员状态",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "系统自动字段：导入时按在职工资/退休工资比对生成",
+        "hidden": true,
+        "displayOrder": 4
+      }
+    ],
+    "systemFields": [
+      {
+        "fieldId": "rowid",
+        "alias": "(rowId)",
+        "name": "记录ID",
+        "type": "文本框",
+        "controlType": 2
+      },
+      {
+        "fieldId": "ownerid",
+        "alias": "(_owner)",
+        "name": "拥有者",
+        "type": "成员",
+        "controlType": 26
+      },
+      {
+        "fieldId": "caid",
+        "alias": "(_createdBy)",
+        "name": "创建人",
+        "type": "成员",
+        "controlType": 26
+      },
+      {
+        "fieldId": "ctime",
+        "alias": "(_createdAt)",
+        "name": "创建时间",
+        "type": "日期和时间",
+        "controlType": 16
+      },
+      {
+        "fieldId": "utime",
+        "alias": "(_updatedAt)",
+        "name": "最近修改时间",
+        "type": "日期和时间",
+        "controlType": 16
+      },
+      {
+        "fieldId": "uaid",
+        "alias": "(_updatedBy)",
+        "name": "最近修改人",
+        "type": "成员",
+        "controlType": 26
+      },
+      {
+        "fieldId": "wfname",
+        "alias": "(_processName)",
+        "name": "流程名称",
+        "type": "文本框",
+        "controlType": 2
+      },
+      {
+        "fieldId": "wfcuaids",
+        "alias": "(_nodeAssignees)",
+        "name": "节点负责人",
+        "type": "成员",
+        "controlType": 26
+      },
+      {
+        "fieldId": "wfcaid",
+        "alias": "(_initiatedBy)",
+        "name": "发起人",
+        "type": "成员",
+        "controlType": 26
+      },
+      {
+        "fieldId": "wfctime",
+        "alias": "(_initiatedAt)",
+        "name": "发起时间",
+        "type": "日期和时间",
+        "controlType": 16
+      },
+      {
+        "fieldId": "wfrtime",
+        "alias": "(_nodeStartedAt)",
+        "name": "节点开始时间",
+        "type": "日期和时间",
+        "controlType": 16
+      },
+      {
+        "fieldId": "wfcotime",
+        "alias": "(_approvalCompletedAt)",
+        "name": "审批完成时间",
+        "type": "日期和时间",
+        "controlType": 16
+      },
+      {
+        "fieldId": "wfdtime",
+        "alias": "(_dueAt)",
+        "name": "截止时间",
+        "type": "日期和时间",
+        "controlType": 16
+      },
+      {
+        "fieldId": "wfftime",
+        "alias": "(_remainingTime)",
+        "name": "剩余时间",
+        "type": "公式（日期）",
+        "controlType": 38
+      },
+      {
+        "fieldId": "wfstatus",
+        "alias": "(_processStatus)",
+        "name": "流程状态",
+        "type": "下拉",
+        "controlType": 11
+      }
+    ],
+    "views": [
+      {
+        "viewId": "68d1363b4b3cd60c8a8cc8bd",
+        "name": "全部",
+        "type": "表格"
+      }
+    ]
+  },
+  {
+    "name": "社保明细",
+    "worksheetId": "local-social-detail-001",
+    "fieldCount": 22,
+    "fields": [
+      {
+        "fieldId": "local-detail-单位编号",
+        "name": "单位编号",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本",
+        "hidden": false,
+        "displayOrder": 0
+      },
+      {
+        "fieldId": "local-detail-费款所属期起",
+        "name": "费款所属期起",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本",
+        "hidden": false,
+        "displayOrder": 1
+      },
+      {
+        "fieldId": "local-detail-费款所属期止",
+        "name": "费款所属期止",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本",
+        "hidden": false,
+        "displayOrder": 2
+      },
+      {
+        "fieldId": "local-detail-缴费人数",
+        "name": "缴费人数",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double",
+        "hidden": false,
+        "displayOrder": 3
+      },
+      {
+        "fieldId": "local-detail-缴费工资合计",
+        "name": "缴费工资合计",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double",
+        "hidden": false,
+        "displayOrder": 4
+      },
+      {
+        "fieldId": "local-detail-缴费基数",
+        "name": "缴费基数",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double",
+        "hidden": false,
+        "displayOrder": 5
+      },
+      {
+        "fieldId": "local-detail-费率",
+        "name": "费率",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本",
+        "hidden": false,
+        "displayOrder": 6
+      },
+      {
+        "fieldId": "local-detail-应缴费额",
+        "name": "应缴费额",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double",
+        "hidden": false,
+        "displayOrder": 7
+      },
+      {
+        "fieldId": "local-detail-减免金额",
+        "name": "减免金额",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double",
+        "hidden": false,
+        "displayOrder": 8
+      },
+      {
+        "fieldId": "local-detail-应补退费额",
+        "name": "应补退费额",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double",
+        "hidden": false,
+        "displayOrder": 9
+      },
+      {
+        "fieldId": "local-detail-抵缴金额",
+        "name": "抵缴金额",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double",
+        "hidden": false,
+        "displayOrder": 10
+      },
+      {
+        "fieldId": "local-detail-实际应缴纳费额",
+        "name": "实际应缴纳费额",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double",
+        "hidden": false,
+        "displayOrder": 11
+      },
+      {
+        "fieldId": "local-detail-征收项目",
+        "name": "征收项目",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本",
+        "hidden": false,
+        "displayOrder": 12
+      },
+      {
+        "fieldId": "local-detail-征收品目",
+        "name": "征收品目",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本",
+        "hidden": false,
+        "displayOrder": 13
+      },
+      {
+        "fieldId": "local-detail-征收子目",
+        "name": "征收子目",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本",
+        "hidden": false,
+        "displayOrder": 14
+      },
+      {
+        "fieldId": "local-detail-数据来源",
+        "name": "数据来源",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本",
+        "hidden": false,
+        "displayOrder": 15
+      },
+      {
+        "fieldId": "local-detail-缴费类型",
+        "name": "缴费类型",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本",
+        "hidden": false,
+        "displayOrder": 16
+      },
+      {
+        "fieldId": "local-detail-主管税务机关",
+        "name": "主管税务机关",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本",
+        "hidden": false,
+        "displayOrder": 17
+      },
+      {
+        "fieldId": "local-detail-社保经办机构",
+        "name": "社保经办机构",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本",
+        "hidden": false,
+        "displayOrder": 18
+      },
+      {
+        "fieldId": "local-detail-社保流水号",
+        "name": "社保流水号",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本",
+        "hidden": false,
+        "displayOrder": 19
+      },
+      {
+        "fieldId": "local-detail-来源文件",
+        "name": "来源文件",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本",
+        "hidden": false,
+        "displayOrder": 20
+      },
+      {
+        "fieldId": "local-detail-导入时间",
+        "name": "导入时间",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本",
+        "hidden": false,
+        "displayOrder": 21
+      }
+    ],
+    "systemFields": [
+      {
+        "fieldId": "rowid",
+        "alias": "(rowId)",
+        "name": "记录ID",
+        "type": "文本框",
+        "controlType": 2
+      },
+      {
+        "fieldId": "ownerid",
+        "alias": "(_owner)",
+        "name": "拥有者",
+        "type": "成员",
+        "controlType": 26
+      },
+      {
+        "fieldId": "caid",
+        "alias": "(_createdBy)",
+        "name": "创建人",
+        "type": "成员",
+        "controlType": 26
+      },
+      {
+        "fieldId": "ctime",
+        "alias": "(_createdAt)",
+        "name": "创建时间",
+        "type": "日期和时间",
+        "controlType": 16
+      },
+      {
+        "fieldId": "utime",
+        "alias": "(_updatedAt)",
+        "name": "最近修改时间",
+        "type": "日期和时间",
+        "controlType": 16
+      },
+      {
+        "fieldId": "uaid",
+        "alias": "(_updatedBy)",
+        "name": "最近修改人",
+        "type": "成员",
+        "controlType": 26
+      },
+      {
+        "fieldId": "wfname",
+        "alias": "(_processName)",
+        "name": "流程名称",
+        "type": "文本框",
+        "controlType": 2
+      },
+      {
+        "fieldId": "wfcuaids",
+        "alias": "(_nodeAssignees)",
+        "name": "节点负责人",
+        "type": "成员",
+        "controlType": 26
+      },
+      {
+        "fieldId": "wfcaid",
+        "alias": "(_initiatedBy)",
+        "name": "发起人",
+        "type": "成员",
+        "controlType": 26
+      },
+      {
+        "fieldId": "wfctime",
+        "alias": "(_initiatedAt)",
+        "name": "发起时间",
+        "type": "日期和时间",
+        "controlType": 16
+      },
+      {
+        "fieldId": "wfrtime",
+        "alias": "(_nodeStartedAt)",
+        "name": "节点开始时间",
+        "type": "日期和时间",
+        "controlType": 16
+      },
+      {
+        "fieldId": "wfcotime",
+        "alias": "(_approvalCompletedAt)",
+        "name": "审批完成时间",
+        "type": "日期和时间",
+        "controlType": 16
+      },
+      {
+        "fieldId": "wfdtime",
+        "alias": "(_dueAt)",
+        "name": "截止时间",
+        "type": "日期和时间",
+        "controlType": 16
+      },
+      {
+        "fieldId": "wfftime",
+        "alias": "(_remainingTime)",
+        "name": "剩余时间",
+        "type": "公式（日期）",
+        "controlType": 38
+      },
+      {
+        "fieldId": "wfstatus",
+        "alias": "(_processStatus)",
+        "name": "流程状态",
+        "type": "下拉",
+        "controlType": 11
+      }
+    ],
+    "views": [
+      {
+        "viewId": "local-social-detail-001-view-all",
+        "name": "全部",
+        "type": "表格"
+      }
+    ]
+  },
+  {
+    "name": "个税明细",
+    "worksheetId": "local-tax-detail-001",
+    "fieldCount": 53,
+    "fields": [
+      {
+        "fieldId": "local-detail-工号",
+        "name": "工号",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本",
+        "hidden": false,
+        "displayOrder": 0
+      },
+      {
+        "fieldId": "local-detail-姓名",
+        "name": "姓名",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本",
+        "hidden": false,
+        "displayOrder": 1
+      },
+      {
+        "fieldId": "local-detail-证件类型",
+        "name": "证件类型",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本",
+        "hidden": false,
+        "displayOrder": 2
+      },
+      {
+        "fieldId": "local-detail-证件号码",
+        "name": "证件号码",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本",
+        "hidden": false,
+        "displayOrder": 3
+      },
+      {
+        "fieldId": "local-detail-税款所属期起",
+        "name": "税款所属期起",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本",
+        "hidden": false,
+        "displayOrder": 4
+      },
+      {
+        "fieldId": "local-detail-税款所属期止",
+        "name": "税款所属期止",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本",
+        "hidden": false,
+        "displayOrder": 5
+      },
+      {
+        "fieldId": "local-detail-所得项目",
+        "name": "所得项目",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本",
+        "hidden": false,
+        "displayOrder": 6
+      },
+      {
+        "fieldId": "local-detail-本期收入",
+        "name": "本期收入",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double",
+        "hidden": false,
+        "displayOrder": 7
+      },
+      {
+        "fieldId": "local-detail-本期费用",
+        "name": "本期费用",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double",
+        "hidden": false,
+        "displayOrder": 8
+      },
+      {
+        "fieldId": "local-detail-本期免税收入",
+        "name": "本期免税收入",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double",
+        "hidden": false,
+        "displayOrder": 9
+      },
+      {
+        "fieldId": "local-detail-本期基本养老保险费",
+        "name": "本期基本养老保险费",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double",
+        "hidden": false,
+        "displayOrder": 10
+      },
+      {
+        "fieldId": "local-detail-本期基本医疗保险费",
+        "name": "本期基本医疗保险费",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double",
+        "hidden": false,
+        "displayOrder": 11
+      },
+      {
+        "fieldId": "local-detail-本期失业保险费",
+        "name": "本期失业保险费",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double",
+        "hidden": false,
+        "displayOrder": 12
+      },
+      {
+        "fieldId": "local-detail-本期住房公积金",
+        "name": "本期住房公积金",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double",
+        "hidden": false,
+        "displayOrder": 13
+      },
+      {
+        "fieldId": "local-detail-本期企业职业年金",
+        "name": "本期企业职业年金",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double",
+        "hidden": false,
+        "displayOrder": 14
+      },
+      {
+        "fieldId": "local-detail-本期商业健康保险费",
+        "name": "本期商业健康保险费",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double",
+        "hidden": false,
+        "displayOrder": 15
+      },
+      {
+        "fieldId": "local-detail-本期税延养老保险费",
+        "name": "本期税延养老保险费",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double",
+        "hidden": false,
+        "displayOrder": 16
+      },
+      {
+        "fieldId": "local-detail-本期公务交通费用",
+        "name": "本期公务交通费用",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double",
+        "hidden": false,
+        "displayOrder": 17
+      },
+      {
+        "fieldId": "local-detail-本期通讯费用",
+        "name": "本期通讯费用",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double",
+        "hidden": false,
+        "displayOrder": 18
+      },
+      {
+        "fieldId": "local-detail-本期律师办案费用",
+        "name": "本期律师办案费用",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double",
+        "hidden": false,
+        "displayOrder": 19
+      },
+      {
+        "fieldId": "local-detail-本期西藏附加减除费用",
+        "name": "本期西藏附加减除费用",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double",
+        "hidden": false,
+        "displayOrder": 20
+      },
+      {
+        "fieldId": "local-detail-本期展业成本",
+        "name": "本期展业成本",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double",
+        "hidden": false,
+        "displayOrder": 21
+      },
+      {
+        "fieldId": "local-detail-本期其他扣除",
+        "name": "本期其他扣除",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double",
+        "hidden": false,
+        "displayOrder": 22
+      },
+      {
+        "fieldId": "local-detail-累计收入额",
+        "name": "累计收入额",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double",
+        "hidden": false,
+        "displayOrder": 23
+      },
+      {
+        "fieldId": "local-detail-累计免税收入",
+        "name": "累计免税收入",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double",
+        "hidden": false,
+        "displayOrder": 24
+      },
+      {
+        "fieldId": "local-detail-累计减除费用",
+        "name": "累计减除费用",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double",
+        "hidden": false,
+        "displayOrder": 25
+      },
+      {
+        "fieldId": "local-detail-累计专项扣除",
+        "name": "累计专项扣除",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double",
+        "hidden": false,
+        "displayOrder": 26
+      },
+      {
+        "fieldId": "local-detail-累计子女教育支出扣除",
+        "name": "累计子女教育支出扣除",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double",
+        "hidden": false,
+        "displayOrder": 27
+      },
+      {
+        "fieldId": "local-detail-累计继续教育支出扣除",
+        "name": "累计继续教育支出扣除",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double",
+        "hidden": false,
+        "displayOrder": 28
+      },
+      {
+        "fieldId": "local-detail-累计住房贷款利息支出扣除",
+        "name": "累计住房贷款利息支出扣除",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double",
+        "hidden": false,
+        "displayOrder": 29
+      },
+      {
+        "fieldId": "local-detail-累计住房租金支出扣除",
+        "name": "累计住房租金支出扣除",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double",
+        "hidden": false,
+        "displayOrder": 30
+      },
+      {
+        "fieldId": "local-detail-累计赡养老人支出扣除",
+        "name": "累计赡养老人支出扣除",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double",
+        "hidden": false,
+        "displayOrder": 31
+      },
+      {
+        "fieldId": "local-detail-累计3岁以下婴幼儿照护",
+        "name": "累计3岁以下婴幼儿照护",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double",
+        "hidden": false,
+        "displayOrder": 32
+      },
+      {
+        "fieldId": "local-detail-累计个人养老金",
+        "name": "累计个人养老金",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double",
+        "hidden": false,
+        "displayOrder": 33
+      },
+      {
+        "fieldId": "local-detail-累计其他扣除",
+        "name": "累计其他扣除",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double",
+        "hidden": false,
+        "displayOrder": 34
+      },
+      {
+        "fieldId": "local-detail-累计准予扣除的捐赠",
+        "name": "累计准予扣除的捐赠",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double",
+        "hidden": false,
+        "displayOrder": 35
+      },
+      {
+        "fieldId": "local-detail-其他单位累计收入",
+        "name": "其他单位累计收入",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double",
+        "hidden": false,
+        "displayOrder": 36
+      },
+      {
+        "fieldId": "local-detail-其他单位累计扣除",
+        "name": "其他单位累计扣除",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double",
+        "hidden": false,
+        "displayOrder": 37
+      },
+      {
+        "fieldId": "local-detail-其他单位累计减免税额",
+        "name": "其他单位累计减免税额",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double",
+        "hidden": false,
+        "displayOrder": 38
+      },
+      {
+        "fieldId": "local-detail-其他单位累计已缴税额",
+        "name": "其他单位累计已缴税额",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double",
+        "hidden": false,
+        "displayOrder": 39
+      },
+      {
+        "fieldId": "local-detail-累计应纳税所得额",
+        "name": "累计应纳税所得额",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double",
+        "hidden": false,
+        "displayOrder": 40
+      },
+      {
+        "fieldId": "local-detail-税率",
+        "name": "税率",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本",
+        "hidden": false,
+        "displayOrder": 41
+      },
+      {
+        "fieldId": "local-detail-速算扣除数",
+        "name": "速算扣除数",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double",
+        "hidden": false,
+        "displayOrder": 42
+      },
+      {
+        "fieldId": "local-detail-累计应纳税额",
+        "name": "累计应纳税额",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double",
+        "hidden": false,
+        "displayOrder": 43
+      },
+      {
+        "fieldId": "local-detail-累计减免税额",
+        "name": "累计减免税额",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double",
+        "hidden": false,
+        "displayOrder": 44
+      },
+      {
+        "fieldId": "local-detail-累计应扣缴税额",
+        "name": "累计应扣缴税额",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double",
+        "hidden": false,
+        "displayOrder": 45
+      },
+      {
+        "fieldId": "local-detail-已缴税额",
+        "name": "已缴税额",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double",
+        "hidden": false,
+        "displayOrder": 46
+      },
+      {
+        "fieldId": "local-detail-应补退税额",
+        "name": "应补退税额",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double",
+        "hidden": false,
+        "displayOrder": 47
+      },
+      {
+        "fieldId": "local-detail-备注",
+        "name": "备注",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本",
+        "hidden": false,
+        "displayOrder": 48
+      },
+      {
+        "fieldId": "local-detail-单位编码",
+        "name": "单位编码",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本",
+        "hidden": false,
+        "displayOrder": 49
+      },
+      {
+        "fieldId": "local-detail-单位名称",
+        "name": "单位名称",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本",
+        "hidden": false,
+        "displayOrder": 50
+      },
+      {
+        "fieldId": "local-detail-来源文件",
+        "name": "来源文件",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本",
+        "hidden": false,
+        "displayOrder": 51
+      },
+      {
+        "fieldId": "local-detail-导入时间",
+        "name": "导入时间",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本",
+        "hidden": false,
+        "displayOrder": 52
+      }
+    ],
+    "systemFields": [
+      {
+        "fieldId": "rowid",
+        "alias": "(rowId)",
+        "name": "记录ID",
+        "type": "文本框",
+        "controlType": 2
+      },
+      {
+        "fieldId": "ownerid",
+        "alias": "(_owner)",
+        "name": "拥有者",
+        "type": "成员",
+        "controlType": 26
+      },
+      {
+        "fieldId": "caid",
+        "alias": "(_createdBy)",
+        "name": "创建人",
+        "type": "成员",
+        "controlType": 26
+      },
+      {
+        "fieldId": "ctime",
+        "alias": "(_createdAt)",
+        "name": "创建时间",
+        "type": "日期和时间",
+        "controlType": 16
+      },
+      {
+        "fieldId": "utime",
+        "alias": "(_updatedAt)",
+        "name": "最近修改时间",
+        "type": "日期和时间",
+        "controlType": 16
+      },
+      {
+        "fieldId": "uaid",
+        "alias": "(_updatedBy)",
+        "name": "最近修改人",
+        "type": "成员",
+        "controlType": 26
+      },
+      {
+        "fieldId": "wfname",
+        "alias": "(_processName)",
+        "name": "流程名称",
+        "type": "文本框",
+        "controlType": 2
+      },
+      {
+        "fieldId": "wfcuaids",
+        "alias": "(_nodeAssignees)",
+        "name": "节点负责人",
+        "type": "成员",
+        "controlType": 26
+      },
+      {
+        "fieldId": "wfcaid",
+        "alias": "(_initiatedBy)",
+        "name": "发起人",
+        "type": "成员",
+        "controlType": 26
+      },
+      {
+        "fieldId": "wfctime",
+        "alias": "(_initiatedAt)",
+        "name": "发起时间",
+        "type": "日期和时间",
+        "controlType": 16
+      },
+      {
+        "fieldId": "wfrtime",
+        "alias": "(_nodeStartedAt)",
+        "name": "节点开始时间",
+        "type": "日期和时间",
+        "controlType": 16
+      },
+      {
+        "fieldId": "wfcotime",
+        "alias": "(_approvalCompletedAt)",
+        "name": "审批完成时间",
+        "type": "日期和时间",
+        "controlType": 16
+      },
+      {
+        "fieldId": "wfdtime",
+        "alias": "(_dueAt)",
+        "name": "截止时间",
+        "type": "日期和时间",
+        "controlType": 16
+      },
+      {
+        "fieldId": "wfftime",
+        "alias": "(_remainingTime)",
+        "name": "剩余时间",
+        "type": "公式（日期）",
+        "controlType": 38
+      },
+      {
+        "fieldId": "wfstatus",
+        "alias": "(_processStatus)",
+        "name": "流程状态",
+        "type": "下拉",
+        "controlType": 11
+      }
+    ],
+    "views": [
+      {
+        "viewId": "local-tax-detail-001-view-all",
+        "name": "全部",
+        "type": "表格"
+      }
+    ]
+  },
+  {
+    "name": "公积金明细",
+    "worksheetId": "local-housing-fund-detail-001",
+    "fieldCount": 10,
+    "fields": [
+      {
+        "fieldId": "local-detail-单位编码",
+        "name": "单位编码",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本",
+        "hidden": false,
+        "displayOrder": 0
+      },
+      {
+        "fieldId": "local-detail-单位名称",
+        "name": "单位名称",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本",
+        "hidden": false,
+        "displayOrder": 1
+      },
+      {
+        "fieldId": "local-detail-年",
+        "name": "年",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double",
+        "hidden": false,
+        "displayOrder": 2
+      },
+      {
+        "fieldId": "local-detail-月",
+        "name": "月",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double",
+        "hidden": false,
+        "displayOrder": 3
+      },
+      {
+        "fieldId": "local-detail-证件号码",
+        "name": "证件号码",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本",
+        "hidden": false,
+        "displayOrder": 4
+      },
+      {
+        "fieldId": "local-detail-姓名",
+        "name": "姓名",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本",
+        "hidden": false,
+        "displayOrder": 5
+      },
+      {
+        "fieldId": "local-detail-个人金额",
+        "name": "个人金额",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double",
+        "hidden": false,
+        "displayOrder": 6
+      },
+      {
+        "fieldId": "local-detail-单位金额",
+        "name": "单位金额",
+        "type": "数值",
+        "controlType": 6,
+        "desc": "Double",
+        "hidden": false,
+        "displayOrder": 7
+      },
+      {
+        "fieldId": "local-detail-来源文件",
+        "name": "来源文件",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本",
+        "hidden": false,
+        "displayOrder": 8
+      },
+      {
+        "fieldId": "local-detail-导入时间",
+        "name": "导入时间",
+        "type": "文本框",
+        "controlType": 2,
+        "desc": "String 文本",
+        "hidden": false,
+        "displayOrder": 9
+      }
+    ],
+    "systemFields": [
+      {
+        "fieldId": "rowid",
+        "alias": "(rowId)",
+        "name": "记录ID",
+        "type": "文本框",
+        "controlType": 2
+      },
+      {
+        "fieldId": "ownerid",
+        "alias": "(_owner)",
+        "name": "拥有者",
+        "type": "成员",
+        "controlType": 26
+      },
+      {
+        "fieldId": "caid",
+        "alias": "(_createdBy)",
+        "name": "创建人",
+        "type": "成员",
+        "controlType": 26
+      },
+      {
+        "fieldId": "ctime",
+        "alias": "(_createdAt)",
+        "name": "创建时间",
+        "type": "日期和时间",
+        "controlType": 16
+      },
+      {
+        "fieldId": "utime",
+        "alias": "(_updatedAt)",
+        "name": "最近修改时间",
+        "type": "日期和时间",
+        "controlType": 16
+      },
+      {
+        "fieldId": "uaid",
+        "alias": "(_updatedBy)",
+        "name": "最近修改人",
+        "type": "成员",
+        "controlType": 26
+      },
+      {
+        "fieldId": "wfname",
+        "alias": "(_processName)",
+        "name": "流程名称",
+        "type": "文本框",
+        "controlType": 2
+      },
+      {
+        "fieldId": "wfcuaids",
+        "alias": "(_nodeAssignees)",
+        "name": "节点负责人",
+        "type": "成员",
+        "controlType": 26
+      },
+      {
+        "fieldId": "wfcaid",
+        "alias": "(_initiatedBy)",
+        "name": "发起人",
+        "type": "成员",
+        "controlType": 26
+      },
+      {
+        "fieldId": "wfctime",
+        "alias": "(_initiatedAt)",
+        "name": "发起时间",
+        "type": "日期和时间",
+        "controlType": 16
+      },
+      {
+        "fieldId": "wfrtime",
+        "alias": "(_nodeStartedAt)",
+        "name": "节点开始时间",
+        "type": "日期和时间",
+        "controlType": 16
+      },
+      {
+        "fieldId": "wfcotime",
+        "alias": "(_approvalCompletedAt)",
+        "name": "审批完成时间",
+        "type": "日期和时间",
+        "controlType": 16
+      },
+      {
+        "fieldId": "wfdtime",
+        "alias": "(_dueAt)",
+        "name": "截止时间",
+        "type": "日期和时间",
+        "controlType": 16
+      },
+      {
+        "fieldId": "wfftime",
+        "alias": "(_remainingTime)",
+        "name": "剩余时间",
+        "type": "公式（日期）",
+        "controlType": 38
+      },
+      {
+        "fieldId": "wfstatus",
+        "alias": "(_processStatus)",
+        "name": "流程状态",
+        "type": "下拉",
+        "controlType": 11
+      }
+    ],
+    "views": [
+      {
+        "viewId": "local-housing-fund-detail-001-view-all",
+        "name": "全部",
+        "type": "表格"
+      }
+    ]
+  }
+]

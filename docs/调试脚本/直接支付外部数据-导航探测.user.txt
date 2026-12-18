@@ -1,0 +1,261 @@
+// ==UserScript==
+// @name         直接支付外部数据-导航探测（离线调试用）
+// @description  在浏览器里离线验证"集中支付→支付管理→直接支付外部数据"菜单导航，定位自动录入点不进去的假目标
+// @match        http://172.24.147.202/*
+// @noframes
+// @run-at       document-idle
+// ==/UserScript==
+
+/*
+ * 用法（推荐控制台粘贴，改起来快）：
+ *   1. 本机浏览器（Chrome/Edge）打开门户 http://172.24.147.202 登录 0101 账号。
+ *   2. 手动点"预算执行"，让它弹出老框架窗口（businessHome_JS.html，左侧有菜单树的那个）。
+ *   3. 在那个窗口按 F12 → Console，把本文件整段粘贴回车。
+ *   4. 依次跑：
+ *        __dp.probe()   看页面上所有匹配"直接支付外部数据"的节点（找出自动录入点的假目标）
+ *        __dp.nav()     模拟自动录入的导航：点集中支付→支付管理→直接支付外部数据，逐步打日志
+ *        __dp.check()   导航成功后验证 templateslist 页表格是否建好、有几行数据
+ *   5. 把控制台输出整体复制发回来，据此定稿 app 内的录制路径脚本。
+ *
+ * 本脚本只读页面 + 点菜单，不点"生成/保存"，不产生业务数据。
+ */
+
+;(function () {
+  'use strict'
+  var TARGET = '直接支付外部数据'
+  var TPL_RE = /pay-voucher-web\/record\/templateslist/i
+  var TAG = '[dp-nav]'
+
+  function norm(v) { return String(v == null ? '' : v).replace(/\s+/g, '') }
+  function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms) }) }
+
+  // ---- frame 遍历（全同源，从 top 往下走）----
+  function frames() {
+    var out = []
+    ;(function walk(win, depth, path) {
+      if (!win || depth > 6) return
+      var href = '(无法读取)'
+      try { href = String(win.location.href) } catch (e) {}
+      out.push({ win: win, href: href, path: path })
+      try {
+        for (var i = 0; i < win.frames.length; i++) walk(win.frames[i], depth + 1, path + '/' + i)
+      } catch (e) {}
+    })(window.top || window, 0, 'top')
+    return out
+  }
+
+  function visible(el) {
+    try {
+      var st = el.ownerDocument.defaultView.getComputedStyle(el)
+      if (st.display === 'none' || st.visibility === 'hidden') return false
+      var r = el.getBoundingClientRect()
+      return r.width > 0 && r.height > 0
+    } catch (e) { return false }
+  }
+
+  function describe(el, frameHref) {
+    var d = {
+      frame: String(frameHref || '').split('?')[0].slice(-60),
+      tag: el.tagName,
+      id: el.id || '',
+      cls: String(el.className || '').slice(0, 50),
+      text: norm(el.innerText || el.textContent).slice(0, 24),
+      visible: visible(el)
+    }
+    try {
+      var b = el.getBoundingClientRect()
+      d.rect = Math.round(b.left) + ',' + Math.round(b.top) + ' ' + Math.round(b.width) + 'x' + Math.round(b.height)
+    } catch (e) {}
+    try {
+      var tn = el.closest ? el.closest('.tree-node') : null
+      d.treeNode = tn ? (tn.id || norm(tn.className).slice(0, 30)) : ''
+    } catch (e) {}
+    try { d.html = String(el.outerHTML || '').replace(/\s+/g, ' ').slice(0, 130) } catch (e) {}
+    return d
+  }
+
+  function realClick(el) {
+    try { el.scrollIntoView({ block: 'center' }) } catch (e) {}
+    try {
+      var win = el.ownerDocument.defaultView || window
+      var opts = { bubbles: true, cancelable: true, view: win }
+      el.dispatchEvent(new MouseEvent('mousedown', opts))
+      el.dispatchEvent(new MouseEvent('mouseup', opts))
+    } catch (e) {}
+    try { el.click(); return true } catch (e) {}
+    try {
+      el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+      return true
+    } catch (e) { return false }
+  }
+
+  async function until(fn, timeoutMs, everyMs) {
+    var deadline = Date.now() + (timeoutMs || 10000)
+    while (Date.now() < deadline) {
+      var v = fn()
+      if (v) return v
+      await sleep(everyMs || 300)
+    }
+    return null
+  }
+
+  // ---- probe：晒出所有匹配目标文字的节点 + 菜单树清单 ----
+  function probe() {
+    var hits = []
+    frames().forEach(function (f) {
+      var doc
+      try { doc = f.win.document } catch (e) { return }
+      if (!doc || !doc.body) return
+      var nodes = doc.querySelectorAll('a,span,div,li,td,p,[title]')
+      for (var i = 0; i < nodes.length; i++) {
+        var el = nodes[i]
+        var own = norm(el.innerText || el.textContent || el.getAttribute('title') || '')
+        if (!own) continue
+        if (own.indexOf(TARGET) >= 0 && own.length <= TARGET.length + 20) {
+          hits.push(describe(el, f.href))
+        }
+      }
+    })
+    console.log(TAG, '匹配“' + TARGET + '”的节点共 ' + hits.length + ' 个：')
+    if (console.table) console.table(hits)
+    else console.log(hits)
+
+    // 菜单树清单：每个 frame 里可见的 tree-title
+    frames().forEach(function (f) {
+      var doc
+      try { doc = f.win.document } catch (e) { return }
+      if (!doc) return
+      var titles = Array.prototype.slice.call(doc.querySelectorAll('span.tree-title,.tree-title'))
+        .filter(visible)
+        .map(function (el) { return norm(el.innerText || el.textContent) })
+        .filter(Boolean)
+      if (titles.length) {
+        console.log(TAG, '菜单树 @', f.href.split('?')[0], '可见节点(' + titles.length + '):', titles.join(' | '))
+      }
+    })
+    console.log(TAG, '👉 重点看：visible=true 且不在菜单树(treeNode为空)的行，那就是自动录入点的假目标')
+    return hits
+  }
+
+  // ---- nav：严格按菜单树逐级点进去 ----
+  function findTreeDoc() {
+    var fs = frames()
+    for (var i = 0; i < fs.length; i++) {
+      var doc
+      try { doc = fs[i].win.document } catch (e) { continue }
+      if (!doc) continue
+      var titles = doc.querySelectorAll('span.tree-title,.tree-title')
+      for (var j = 0; j < titles.length; j++) {
+        if (norm(titles[j].innerText || titles[j].textContent) === '集中支付') {
+          return { doc: doc, href: fs[i].href }
+        }
+      }
+    }
+    return null
+  }
+
+  // 只在菜单树 doc 里找 tree-title 精确匹配且可见的节点
+  function findTreeTitle(doc, text) {
+    var titles = doc.querySelectorAll('span.tree-title,.tree-title')
+    for (var i = 0; i < titles.length; i++) {
+      if (norm(titles[i].innerText || titles[i].textContent) === norm(text) && visible(titles[i])) {
+        return titles[i]
+      }
+    }
+    return null
+  }
+
+  // 点树节点：先点标题；1.5s 没展开再点展开箭头(.tree-hit)
+  async function clickTreeNode(doc, text, expectFn) {
+    var title = findTreeTitle(doc, text)
+    if (!title) { console.warn(TAG, '❌ 菜单树里找不到可见节点：' + text); return false }
+    console.log(TAG, '点击树节点「' + text + '」→', describe(title, doc.location && doc.location.href))
+    realClick(title)
+    if (await until(expectFn, 1500, 250)) return true
+    // 没反应：试展开箭头
+    try {
+      var node = title.closest('.tree-node')
+      var hit = node && node.querySelector('.tree-hit')
+      if (hit) {
+        console.log(TAG, '标题点击无反应，改点展开箭头 .tree-hit')
+        realClick(hit)
+      }
+    } catch (e) {}
+    return !!(await until(expectFn, 6000, 300))
+  }
+
+  function templatesFrame() {
+    var fs = frames()
+    for (var i = 0; i < fs.length; i++) {
+      if (TPL_RE.test(fs[i].href)) return fs[i]
+    }
+    return null
+  }
+
+  async function nav() {
+    console.log(TAG, '==== 开始严格树内导航：集中支付 → 支付管理 → 直接支付外部数据 ====')
+    if (templatesFrame()) { console.log(TAG, '✅ 目标页已打开，无需导航'); return check() }
+
+    var tree = findTreeDoc()
+    if (!tree) {
+      console.warn(TAG, '❌ 没找到含「集中支付」的菜单树。请先手动进入“预算执行”老框架窗口（businessHome_JS.html），在那个窗口的控制台跑本脚本。')
+      return false
+    }
+    console.log(TAG, '菜单树所在 frame：', tree.href.split('?')[0])
+    var doc = tree.doc
+
+    // 第 1 跳：集中支付（成功标志：支付管理在树里可见）
+    if (!findTreeTitle(doc, '支付管理')) {
+      var ok1 = await clickTreeNode(doc, '集中支付', function () { return findTreeTitle(doc, '支付管理') })
+      if (!ok1) { console.warn(TAG, '❌ 点了「集中支付」但「支付管理」没出现。当前可见树节点：', dumpTree(doc)); return false }
+    }
+    console.log(TAG, '✅ 「支付管理」已可见')
+
+    // 第 2 跳：支付管理——必须真点、真展开（成功标志：目标在树里可见）
+    if (!findTreeTitle(doc, TARGET)) {
+      var ok2 = await clickTreeNode(doc, '支付管理', function () { return findTreeTitle(doc, TARGET) })
+      if (!ok2) { console.warn(TAG, '❌ 点了「支付管理」但「' + TARGET + '」没在树里出现。当前可见树节点：', dumpTree(doc)); return false }
+    }
+    console.log(TAG, '✅ 「' + TARGET + '」已在菜单树中可见')
+
+    // 第 3 跳：点目标叶子（成功标志：templateslist frame 出现）
+    var ok3 = await clickTreeNode(doc, TARGET, function () { return templatesFrame() })
+    if (!ok3) {
+      var t = findTreeTitle(doc, TARGET)
+      console.warn(TAG, '❌ 点了「' + TARGET + '」但 templateslist 没加载。刚才点的节点：', t ? describe(t, tree.href) : '(已消失)')
+      console.warn(TAG, '当前全部 frame：', frames().map(function (f) { return f.href.split('?')[0] }))
+      return false
+    }
+    console.log(TAG, '✅✅ templateslist 已打开：', templatesFrame().href)
+    await sleep(2500)
+    return check()
+  }
+
+  function dumpTree(doc) {
+    return Array.prototype.slice.call(doc.querySelectorAll('span.tree-title,.tree-title'))
+      .filter(visible)
+      .map(function (el) { return norm(el.innerText || el.textContent) })
+      .join(' | ')
+  }
+
+  // ---- check：验证 templateslist 表格是否真建好了 ----
+  function check() {
+    var f = templatesFrame()
+    if (!f) { console.warn(TAG, '❌ 没找到 templateslist frame'); return false }
+    var doc
+    try { doc = f.win.document } catch (e) { console.warn(TAG, '❌ 读不到 templateslist 文档：' + e.message); return false }
+    var view1 = !!doc.querySelector('.datagrid-view1')
+    var rows = doc.querySelectorAll('.datagrid-view2 .datagrid-btable tr[id*="datagrid-row"]').length
+    var firstRow = doc.querySelector('.datagrid-view2 .datagrid-btable tr[id*="datagrid-row"]')
+    var sample = firstRow ? norm(firstRow.innerText).slice(0, 80) : '(无)'
+    console.log(TAG, '表格诊断：datagrid已建=' + view1 + '，数据行=' + rows + '，首行样例=' + sample)
+    if (view1 && rows > 0) console.log(TAG, '✅✅✅ 页面完全就绪——这个状态下 app 的自动录入就能接手了')
+    else if (view1) console.log(TAG, '⚠️ 表格建好了但没有数据行（可能需要点一次“查询”，或数据已录完）')
+    else console.log(TAG, '❌ 表格没建起来（datagrid-view1 不存在）——把上面输出发回来')
+    return view1
+  }
+
+  window.__dp = { probe: probe, nav: nav, check: check, frames: function () { return frames().map(function (f) { return f.path + ' ' + f.href }) } }
+  console.log(TAG, '已就绪。可用命令：__dp.probe() / __dp.nav() / __dp.check() / __dp.frames()')
+  probe()
+})()

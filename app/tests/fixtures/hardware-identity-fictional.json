@@ -1,0 +1,6 @@
+{
+  "csProduct": { "UUID": "FICTIONAL-UUID-01", "IdentifyingNumber": "FICTIONAL-ASSET-01" },
+  "baseBoard": { "SerialNumber": "FICTIONAL-BOARD-01" },
+  "bios": { "SerialNumber": "FICTIONAL-BIOS-01" },
+  "cpu": { "ProcessorId": "FICTIONAL-CPU-01" }
+}

@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>差旅扫码填报</title>
+  <link rel="stylesheet" href="styles.css">
+  <style>
+    .travel-rule-summary{margin-top:12px;padding:12px 14px;border:1px solid #dbe4ee;border-radius:10px;background:#f8fafc;display:grid;gap:4px;font-size:13px;line-height:1.55}
+    /* 没有超标提示时整块不出现，页面上不留空框 */
+    .travel-rule-summary.rule-empty{display:none}
+    .travel-rule-summary strong{font-size:14px}
+    .travel-rule-summary.rule-ok{border-color:#b7dfc3;background:#f4fbf6}
+    .travel-rule-summary.rule-warning{border-color:#efc2c2;background:#fff7f7}
+    .check-field{display:flex!important;align-items:center;gap:8px;min-height:38px}
+    .check-field input{width:auto!important}
+  </style>
+</head>
+<body class="public-body">
+  <div id="publicApp"></div>
+  <script src="travel-policy.js"></script>
+  <script src="travel-locations.js"></script>
+  <script src="public-form.js"></script>
+  <script src="travel-form-enhance.js"></script>
+</body>
+</html>

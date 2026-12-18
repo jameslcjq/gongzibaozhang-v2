@@ -1,0 +1,101 @@
+# Dependencies
+node_modules/
+**/node_modules/
+
+# Build output
+dist/
+dist-electron/
+build/
+out/
+release/
+app/native/
+app/installer/resources/archive-ocr/*
+!app/installer/resources/archive-ocr/README.txt
+tools/**/bin/
+tools/**/obj/
+*.tsbuildinfo
+
+# Logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Local runtime data
+*.db
+*.sqlite
+*.sqlite3
+*.db-shm
+*.db-wal
+*.sqlite-shm
+*.sqlite-wal
+travel-web/data/
+travel-web/uploads/
+
+# Local environment
+.env
+.env.*
+!.env.example
+
+# Editors and OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Cache and temporary files
+.cache/
+.temp/
+.tmp/
+tmp/
+temp/
+.tmp-userscript-build/
+app/.codex-dev/
+*.bak
+*.backup
+*.swp
+~$*
+
+# Generated and private business data
+工资存档/
+*.xls
+*.xlsx
+*.xlsm
+*.csv
+# 设计文档类表格属功能资料，需随代码留档（业务数据表格仍被上面的规则挡住）
+!docs/数据金标分类清单.xlsx
+*.pdf
+*.doc
+*.docx
+*.zip
+*.rar
+*.7z
+!app/public/
+!app/public/templates/
+!app/public/templates/*.xls
+!app/public/templates/*.xlsx
+# 经费年报校验规则（公式文件属规则资料，随包下发，需留档）
+!app/public/rules/
+!app/public/rules/*.xlsx
+# 测试样本：解析回归要拿真实结构的工作簿比对，不进版本管理就等于本机能过、CI 必挂。
+!app/tests/fixtures/*.xls
+!app/tests/fixtures/*.xlsx
+
+# Optional local automation/worktree folders
+.claude/
+
+# 误建在项目内的空 git 仓库骨架（项目库根目录就是本目录）
+/gzbz/
+
+# 注入脚本语法校验器临时目录
+app/.tmp-script-check/
+app/.tmp-userscript-build/
+app/.codex-dev/
+
+# 本机工作目录：travel-web 的发布用 git worktree、一次性脚本与产物
+/.publish-travel-web/
+/.codex-doc-temp/
+/outputs/
+app/.sync-capture-test-*/

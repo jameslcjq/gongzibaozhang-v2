@@ -1,0 +1,185 @@
+"""Single-use worker. No database, paths or image output in the protocol."""
+import cv2 as cv
+import hashlib
+import io
+import json
+import numpy as np
+from pathlib import Path
+import re
+import sys
+from PIL import Image
+
+_ROSTER_KEYWORD_RE = re.compile(
+    r"(专技|管理|工勤|技术工|普通工|见习|试用|本科|大专|硕士|博士|中专|高中|小计|合计|男|女|\d{1,2}级|\d{1,2}年)"
+)
+_DOC_KEYWORD_RE = re.compile(
+    r"(工资|花名册|事业单位|工作人员|变动前|变动后|岗位|薪级|小计|合计|人员编号|姓名|单位|审批|审核|补发|起薪|调整|表)"
+)
+_YEAR_MONTH_RE = re.compile(r"(?:19|20)\d{2}[.\-/]\d{1,2}")
+_HAN_NAME_RE = re.compile(r"^[\u4e00-\u9fa5]{2,4}$")
+_HAN_CHAR_RE = re.compile(r"[\u4e00-\u9fa5]")
+_NON_NAME_WORDS = {
+    "小计", "合计", "本页小计", "总计", "姓名", "性别", "学历", "岗位", "薪级",
+    "本科", "大专", "硕士", "博士", "中专", "高中", "初中", "见习", "试用",
+    "专技", "管理", "工勤", "在职", "退休", "备注", "单位", "男", "女",
+}
+
+
+def _evaluate_roster_rows(xs, rows):
+    """Evaluate OCR quality; returns (is_good, rank_tuple) for orientation self-check."""
+    if not rows:
+        return False, (0, 0, 0, 0, 0)
+    has_grid = 1 if (xs and len(xs) >= 2) else 0
+    score = 0
+    named_rows = 0
+    han_chars = 0
+    for row in rows:
+        row_has_name = False
+        row_has_kw = False
+        row_has_ym = False
+        for idx, raw in enumerate(row):
+            cell = str(raw or "").strip()
+            if not cell:
+                continue
+            han_chars += len(_HAN_CHAR_RE.findall(cell))
+            if (
+                has_grid
+                and idx <= 3
+                and _HAN_NAME_RE.match(cell)
+                and cell not in _NON_NAME_WORDS
+                and not _ROSTER_KEYWORD_RE.search(cell)
+            ):
+                row_has_name = True
+            if _ROSTER_KEYWORD_RE.search(cell):
+                row_has_kw = True
+            if _YEAR_MONTH_RE.search(cell):
+                row_has_ym = True
+            if not has_grid and _DOC_KEYWORD_RE.search(cell):
+                score += 2
+        if row_has_name:
+            named_rows += 1
+            score += 4
+        if row_has_kw:
+            score += 2
+        if row_has_ym:
+            score += 2
+    if not has_grid:
+        score += min(han_chars // 4, 20)
+    is_good = bool(
+        has_grid
+        and len(rows) > 0
+        and score >= max(4, len(rows) * 2)
+        and (named_rows >= 1 or len(rows) <= 2)
+    )
+    return is_good, (1, has_grid, score, named_rows, len(rows))
+
+
+def _parse_forced_turn_arg(argv):
+    for arg in argv[2:]:
+        if arg.startswith("--turn="):
+            raw = arg.split("=", 1)[1].strip()
+            if raw in ("0", "1", "2", "3"):
+                return int(raw)
+            raise ValueError("invalid turn")
+    return None
+
+
+def _deskew_image(im, metadata=None):
+    h, w = im.shape[:2]
+    m = cv.resize(im[:, :, 2], (1800, round(h * 1800 / w)))
+    seg = cv.HoughLinesP(cv.Canny(m, 60, 160), 1, np.pi / 1800, 90, minLineLength=850, maxLineGap=15)
+    angle = 0.0
+    if seg is not None and seg.size:
+        x, y, u, v = seg.reshape(-1, 4).T
+        angle = float(np.median((np.degrees(np.arctan2(v - y, u - x)) + 45) % 90 - 45))
+    if abs(angle) > 3:
+        angle = 0.0
+    if metadata is not None:
+        metadata["deskew"] = angle if abs(angle) > 0.025 else 0.0
+    if abs(angle) > 0.025:
+        im = cv.warpAffine(im, cv.getRotationMatrix2D((w / 2, h / 2), angle, 1), (w, h), borderValue=(255,) * 3)
+    return im
+
+
+def _parse_at_turn(core_mod, data_bytes, target_turn):
+    orig_orient = core_mod.orient
+
+    def fixed_orient(im, metadata=None):
+        deskewed = _deskew_image(im, metadata)
+        pic = np.ascontiguousarray(np.rot90(deskewed, -target_turn))
+        candidate = core_mod.roster_grid(pic)
+        if candidate:
+            return pic, target_turn, candidate[0], candidate[1]
+        xs_c, bands_c = core_mod.grid(pic)
+        return pic, target_turn, xs_c, bands_c
+
+    meta_c = {}
+    core_mod.orient = fixed_orient
+    try:
+        im_c, turn_c, xs_c, bands_c, rows_c, notes_c = core_mod.parse(io.BytesIO(data_bytes), metadata=meta_c)
+    finally:
+        core_mod.orient = orig_orient
+    return im_c, turn_c, xs_c, bands_c, rows_c, notes_c, meta_c
+
+
+source = Path(__file__).with_name("core.py").read_bytes()
+digest = hashlib.sha256(source).hexdigest()
+if digest != "041cda8e4f2c40179aa47b48038473a0aca2d8a76a82afad7c5092ceb72fe083":
+    raise ValueError("M5 version mismatch")
+
+forced_turn = _parse_forced_turn_arg(sys.argv)
+
+sys.path.insert(0, str(Path(__file__).parent))
+import core
+data = sys.stdin.buffer.read(12 * 1024 * 1024 + 1)
+if len(data) > 12 * 1024 * 1024:
+    raise ValueError("too large")
+with Image.open(io.BytesIO(data)) as image:
+    w, h = image.size
+    if (image.format not in ("JPEG", "PNG") or getattr(image, "n_frames", 1) != 1
+            or w*h > 24000000 or min(w, h) < 64 or max(w, h) > 5*min(w, h)):
+        raise ValueError("unsupported")
+    image.verify()
+
+import grid_adapter
+changes = grid_adapter.attach(core)
+if forced_turn is not None:
+    im, turn, xs, bands, rows, notes, meta = _parse_at_turn(core, data, forced_turn)
+    if id(xs) in changes and rows:
+        notes = ["竖线重检，请复核列位 " + note for note in notes]
+else:
+    meta = {}
+    im, turn, xs, bands, rows, notes = core.parse(io.BytesIO(data), metadata=meta)
+    if id(xs) in changes and rows:
+        notes = ["竖线重检，请复核列位 " + note for note in notes]
+    best = (im, turn, xs, bands, rows, notes, meta)
+    best_good, best_rank = _evaluate_roster_rows(xs, rows)
+    if not best_good:
+        for delta in (2, 1, 3):
+            cand_turn = (int(turn) + delta) % 4
+            cand = _parse_at_turn(core, data, cand_turn)
+            c_im, c_turn, c_xs, c_bands, c_rows, c_notes, c_meta = cand
+            if id(c_xs) in changes and c_rows:
+                c_notes = ["竖线重检，请复核列位 " + note for note in c_notes]
+                cand = (c_im, c_turn, c_xs, c_bands, c_rows, c_notes, c_meta)
+            c_good, c_rank = _evaluate_roster_rows(c_xs, c_rows)
+            if c_rank > best_rank:
+                best = cand
+                best_rank = c_rank
+            if c_good:
+                break
+        im, turn, xs, bands, rows, notes, meta = best
+if not rows:
+    raise ValueError("no text")
+result = dict(v=1, job=sys.argv[1], sha=hashlib.sha256(data).hexdigest(),
+              engine=digest, turn=int(turn), angle=float(meta.get("deskew", 0)),
+              width=im.shape[1], height=im.shape[0], xs=list(map(int, xs)),
+              bands=[[int(a), int(b)] for a, b in bands],
+              headings=core.headers(len(xs)-1, xs) if xs else ["文本待核"],
+              rows=rows, warnings=[(note + " " + core.validate(row, xs)).strip()
+                                   if xs else note for row, note in zip(rows, notes)])
+sys.stdout.buffer.write(json.dumps(result, ensure_ascii=False, allow_nan=False).encode())
+
+
+
+

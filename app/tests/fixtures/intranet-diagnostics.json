@@ -1,0 +1,12 @@
+{
+  "unit": {"unitImportCode":"TEST001","unitFullName":"虚构甲学校"},
+  "otherAgency": {"agency_id":"fictional-b","agency_code":"TEST002","agency_name":"虚构乙学校"},
+  "progress": [
+    {"success":false,"progress_value":"50%","progress_text":"处理未完成，尚未成功"},
+    {"success":false,"progress_value":"100%","progress_text":"处理完成，全部失败"}
+  ],
+  "queryDenied": {"status_code":"9999","message":"虚构权限不足"},
+  "voucherZero": {"status_code":"200","data":{"successCount":0}},
+  "salary": {"idCard":"FICTIONAL-A","name":"虚构甲","baseline":100,"sent":150},
+  "capture": {"id":"fictional-capture","sync_state":"ack_failed"}
+}

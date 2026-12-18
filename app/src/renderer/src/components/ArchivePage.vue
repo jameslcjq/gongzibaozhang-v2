@@ -1,0 +1,3339 @@
+<script setup lang="ts">
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import type { PermissionId } from '@shared/permissions'
+import type { ExcelImportLog } from '@shared/types'
+import type {
+  ArchiveAuditSummary,
+  ArchiveBatchChangeType,
+  ArchiveBatchImportResult,
+  ArchiveBatchIssueItem,
+  ArchiveBatchIssueKind,
+  ArchiveBatchOcrResult,
+  ArchiveBatchPublishState,
+  ArchiveBatchSummary,
+  ArchiveDropImportItem,
+  ArchiveHubConnectionConfig,
+  ArchiveImportWatcherStatus,
+  ArchiveOcrEngineStatus,
+  ArchiveOriginalPreview,
+  ArchiveOverview,
+  ArchivePageDetail,
+  ArchivePageSummary,
+  ArchivePageWhitelistMaskLayout,
+  ArchivePersonHistoryMatchReport,
+  ArchiveRowDetail,
+  ArchiveRowMatchStatus,
+  ArchiveTeacherCandidate
+} from '@shared/archiveTypes'
+
+const props = defineProps<{
+  active: boolean
+  permissions: PermissionId[]
+}>()
+
+const emit = defineEmits<{
+  (e: 'disable-entry'): void
+  (e: 'archive-notices', notices: ExcelImportLog[]): void
+}>()
+
+const hasPerm = (perm: PermissionId): boolean =>
+  props.permissions.includes('system.admin') || props.permissions.includes(perm)
+
+const canCollect = computed(() => hasPerm('archive.collect'))
+const canViewOriginal = computed(() => hasPerm('archive.view_original'))
+const canReview = computed(() => hasPerm('archive.review'))
+const canExport = computed(() => hasPerm('archive.export'))
+
+const activeTab = ref<'workspace' | 'issues' | 'backup'>('workspace')
+const issueFilter = ref<'all' | 'duplicate_name' | 'suspected_void' | 'unmatched' | 'other'>('all')
+const batchDirtySincePublish = ref(false)
+const issueActionBusy = ref(false)
+const showNonMainRows = ref(false)
+const previewMode = ref<'mask' | 'original'>('original')
+const loading = ref(false)
+const overview = ref<ArchiveOverview | null>(null)
+const watcherStatus = ref<ArchiveImportWatcherStatus | null>(null)
+const watcherBusy = ref(false)
+const ocrStatus = ref<ArchiveOcrEngineStatus | null>(null)
+const hubStatus = ref<ArchiveHubConnectionConfig | null>(null)
+const ARCHIVE_AUTO_UPLOAD_STORAGE_KEY = 'archive.autoUploadAfterOcr'
+const ARCHIVE_AUTO_UPLOAD_EVENT = 'archive-auto-upload-changed'
+const autoUploadAfterOcr = ref(
+  typeof window !== 'undefined' ? window.localStorage.getItem(ARCHIVE_AUTO_UPLOAD_STORAGE_KEY) !== '0' : true
+)
+
+const batches = ref<ArchiveBatchSummary[]>([])
+const selectedYearFilter = ref<'all' | number>('all')
+const selectedBatchId = ref('')
+const completedExpanded = ref(false)
+const archiveRuntimeNotices = ref<ExcelImportLog[]>([])
+const batchMetaDialogVisible = ref(false)
+const batchMetaSaving = ref(false)
+const batchMetaForm = ref<{
+  batchId: string
+  archiveYear: number
+  changeType: ArchiveBatchChangeType | ''
+  title: string
+}>({
+  batchId: '',
+  archiveYear: new Date().getFullYear(),
+  changeType: '',
+  title: ''
+})
+
+const BATCH_CHANGE_TYPE_OPTIONS: Array<{ value: ArchiveBatchChangeType | ''; label: string; shortLabel: string }> = [
+  { value: '', label: '未分类', shortLabel: '' },
+  { value: 'salary_standard', label: '调整工资标准', shortLabel: '调标' },
+  { value: 'grade_promotion', label: '正常晋升薪级', shortLabel: '晋薪' },
+  { value: 'post_appointment', label: '岗位聘任变动', shortLabel: '聘任' },
+  { value: 'probation_regular', label: '转正定级', shortLabel: '转正' },
+  { value: 'other', label: '其他变动', shortLabel: '其他' }
+]
+
+function batchChangeTypeLabel(type?: ArchiveBatchChangeType | '', short = false): string {
+  if (!type) return ''
+  const item = BATCH_CHANGE_TYPE_OPTIONS.find((o) => o.value === type)
+  if (!item) return ''
+  return short ? item.shortLabel : item.label
+}
+
+function isBatchCompleted(batch: ArchiveBatchSummary): boolean {
+  return batch.pageCount > 0 && batch.recognizedPageCount >= batch.pageCount
+}
+
+const pendingBatches = computed<ArchiveBatchSummary[]>(() =>
+  batches.value.filter((b) => !isBatchCompleted(b))
+)
+
+const completedBatches = computed<ArchiveBatchSummary[]>(() =>
+  batches.value.filter((b) => isBatchCompleted(b))
+)
+
+const availableCompletedYears = computed<number[]>(() => {
+  const set = new Set<number>()
+  for (const b of completedBatches.value) {
+    if (b.archiveYear) set.add(b.archiveYear)
+  }
+  return Array.from(set).sort((a, b) => b - a)
+})
+
+const filteredCompletedBatches = computed<ArchiveBatchSummary[]>(() => {
+  if (selectedYearFilter.value === 'all') return completedBatches.value
+  return completedBatches.value.filter((b) => b.archiveYear === selectedYearFilter.value)
+})
+
+const currentBatchSummary = computed<ArchiveBatchSummary | null>(
+  () => batches.value.find((b) => b.batchId === selectedBatchId.value) ?? null
+)
+
+const currentBatchIsCompleted = computed<boolean>(() =>
+  Boolean(currentBatchSummary.value && isBatchCompleted(currentBatchSummary.value))
+)
+
+function clearSelectedBatch(): void {
+  selectedBatchId.value = ''
+  batchPublishState.value = null
+  batchDirtySincePublish.value = false
+  pages.value = []
+  selectedPageId.value = ''
+  pageDetail.value = null
+  maskLayout.value = null
+  originalPreview.value = null
+  orientedOriginalUrl.value = ''
+}
+
+const archiveStatusNotices = computed<ExcelImportLog[]>(() => {
+  const list: ExcelImportLog[] = []
+  const now = new Date().toISOString()
+  const hub = hubStatus.value
+  if (hub) {
+    if (!hub.loggedIn) {
+      list.push({
+        fileName: '工资档案 · 服务中台',
+        worksheetName: '工作流',
+        ok: false,
+        importedRows: 0,
+        message: '服务中台未连接，请检查本机授权及单位设置中的 6 位财政编码（可在「工资档案 → 原件备份」重连）',
+        createdAt: now
+      })
+    } else if (!hub.platformEnabled || !hub.schoolEnabled) {
+      list.push({
+        fileName: '工资档案 · 服务中台',
+        worksheetName: '工作流',
+        ok: false,
+        importedRows: 0,
+        message: `服务中台档案查验开关未开启（${hub.schoolName || hub.financeCode}），教师端暂无法查看脱敏图`,
+        createdAt: now
+      })
+    }
+  }
+  const watcher = watcherStatus.value
+  if (watcher) {
+    const failedWatchLog = watcher.recentLogs.find((l) => l.status === 'failed')
+    if (failedWatchLog) {
+      list.push({
+        fileName: `工资档案 · ${failedWatchLog.fileName || '自动监听'}`,
+        worksheetName: '工作流',
+        ok: false,
+        importedRows: 0,
+        message: `自动监听识别失败：${failedWatchLog.message || '请查看失败目录'}`,
+        createdAt: failedWatchLog.createdAt || now
+      })
+    }
+    if (!watcher.running) {
+      list.push({
+        fileName: '工资档案 · 自动监听',
+        worksheetName: '工作流',
+        ok: false,
+        importedRows: 0,
+        message: watcher.enabled
+          ? '工资档案自动监听服务未运行，请检查数据导入目录'
+          : '工资档案自动监听已暂停（可在「工资档案 → 原件备份」重新开启）',
+        createdAt: now
+      })
+    }
+  }
+  if (ocrStatus.value && !ocrStatus.value.available) {
+    list.push({
+      fileName: '工资档案 · 离线识别',
+      worksheetName: '工作流',
+      ok: false,
+      importedRows: 0,
+      message: ocrStatus.value.message || '离线 OCR 识别引擎未就绪，暂无法自动识别扫描件',
+      createdAt: now
+    })
+  }
+  return [...archiveRuntimeNotices.value, ...list]
+})
+
+function pushArchiveRuntimeWarning(fileName: string, message: string): void {
+  const entry: ExcelImportLog = {
+    fileName,
+    worksheetName: '工作流',
+    ok: false,
+    importedRows: 0,
+    message,
+    createdAt: new Date().toISOString()
+  }
+  archiveRuntimeNotices.value = [
+    entry,
+    ...archiveRuntimeNotices.value.filter((item) => item.fileName !== fileName)
+  ].slice(0, 6)
+}
+
+function clearArchiveRuntimeWarning(fileName: string): void {
+  archiveRuntimeNotices.value = archiveRuntimeNotices.value.filter((item) => item.fileName !== fileName)
+}
+
+function openBatchMetaDialog(): void {
+  const cur = currentBatchSummary.value
+  if (!cur) return
+  batchMetaForm.value = {
+    batchId: cur.batchId,
+    archiveYear: cur.archiveYear,
+    changeType: cur.changeType ?? '',
+    title: cur.title || cur.batchId
+  }
+  batchMetaDialogVisible.value = true
+}
+
+async function saveBatchMetaDialog(): Promise<void> {
+  if (!batchMetaForm.value.batchId) return
+  const year = Number(batchMetaForm.value.archiveYear)
+  if (!Number.isInteger(year) || year < 1990 || year > 2099) {
+    ElMessage.warning('请输入 1990 至 2099 之间的有效年度')
+    return
+  }
+  batchMetaSaving.value = true
+  try {
+    await window.salaryApi.payrollArchive.updateBatchMeta({
+      batchId: String(batchMetaForm.value.batchId),
+      archiveYear: year,
+      changeType: (batchMetaForm.value.changeType || '') as ArchiveBatchChangeType | '',
+      title: String(batchMetaForm.value.title ?? '').trim()
+    })
+    markEditedIfPublished()
+    batchMetaDialogVisible.value = false
+    if (selectedYearFilter.value !== 'all' && selectedYearFilter.value !== year) {
+      selectedYearFilter.value = year
+    }
+    ElMessage.success('批次年度与标题已更新')
+    await refreshAll()
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : String(error))
+  } finally {
+    batchMetaSaving.value = false
+  }
+}
+
+watch(selectedYearFilter, (year) => {
+  if (year === 'all') return
+  const list = filteredCompletedBatches.value
+  if (selectedBatchId.value && currentBatchIsCompleted.value && list.length > 0 && !list.some((b) => b.batchId === selectedBatchId.value)) {
+    void loadBatch(list[0].batchId)
+  }
+})
+const batchPublishState = ref<ArchiveBatchPublishState | null>(null)
+const pages = ref<ArchivePageSummary[]>([])
+const selectedPageId = ref('')
+const pageDetail = ref<ArchivePageDetail | null>(null)
+const maskLayout = ref<ArchivePageWhitelistMaskLayout | null>(null)
+const teachers = ref<ArchiveTeacherCandidate[]>([])
+
+const importBatchId = ref(`${new Date().toISOString().slice(0, 10)} 自动采集`)
+const isDraggingFiles = ref(false)
+const lastImportResult = ref<ArchiveBatchImportResult | null>(null)
+const batchOcrRunning = ref(false)
+const lastBatchOcrResult = ref<ArchiveBatchOcrResult | null>(null)
+const batchMatching = ref(false)
+const batchMatchProgress = ref('')
+const ocrRunning = ref(false)
+const publishBusy = ref(false)
+const hubSyncProgress = ref('')
+const autoUploading = ref(false)
+const hubDialogVisible = ref(false)
+const hubConnecting = ref(false)
+const hubFinanceCodeInput = ref('')
+
+watch(autoUploadAfterOcr, (val) => {
+  try {
+    window.localStorage.setItem(ARCHIVE_AUTO_UPLOAD_STORAGE_KEY, val ? '1' : '0')
+    window.dispatchEvent(new CustomEvent(ARCHIVE_AUTO_UPLOAD_EVENT, { detail: val }))
+  } catch {
+    // ignore storage errors
+  }
+})
+
+function onExternalAutoUploadSettingChanged(event: Event): void {
+  const custom = event as CustomEvent<boolean>
+  if (typeof custom.detail === 'boolean' && autoUploadAfterOcr.value !== custom.detail) {
+    autoUploadAfterOcr.value = custom.detail
+  }
+}
+
+const originalPreview = ref<ArchiveOriginalPreview | null>(null)
+const orientedOriginalUrl = ref('')
+const previewTurn = ref<0 | 1 | 2 | 3>(0)
+const rotatingPreview = ref(false)
+const originalLoading = ref(false)
+const originalZoomOpen = ref(false)
+const activeRowId = ref('')
+const maskCanvasRef = ref<HTMLCanvasElement | null>(null)
+const maskPreviewError = ref('')
+
+const baseTurn = computed<0 | 1 | 2 | 3>(() => {
+  const t = pageDetail.value?.layoutMeta?.turn
+  return t === 1 || t === 2 || t === 3 ? t : 0
+})
+const hasPendingRotation = computed(() => Boolean(originalPreview.value) && previewTurn.value !== baseTurn.value)
+
+// 改错字重配弹窗
+const fixDialogVisible = ref(false)
+const fixTargetRow = ref<ArchiveRowDetail | null>(null)
+const fixCells = ref<string[]>([])
+const fixSaving = ref(false)
+
+// 手工选人弹窗（查无此人 / 重名更换）
+const assignDialogVisible = ref(false)
+const assignTargetRow = ref<ArchiveRowDetail | null>(null)
+const assignKeyword = ref('')
+const assignSaving = ref(false)
+
+// 只读历史工资极简联查弹窗
+const historyDialogVisible = ref(false)
+const historyMatchLoading = ref(false)
+const historyMatchReport = ref<ArchivePersonHistoryMatchReport | null>(null)
+
+// Tab 2: 原件与离线备份
+const auditSummary = ref<ArchiveAuditSummary | null>(null)
+const backupBusy = ref(false)
+
+let pollTimer: number | null = null
+
+const latestRunId = computed(() => {
+  const runs = pageDetail.value?.runs ?? []
+  return runs.length ? runs[runs.length - 1].runId : ''
+})
+
+const currentRunRows = computed<ArchiveRowDetail[]>(() => {
+  const rows = pageDetail.value?.rows ?? []
+  if (!latestRunId.value) return rows
+  return rows.filter((r) => r.runId === latestRunId.value)
+})
+
+const visibleRunRows = computed<ArchiveRowDetail[]>(() => {
+  if (showNonMainRows.value) return currentRunRows.value
+  return currentRunRows.value.filter((r) => r.matchStatus !== 'non_main')
+})
+
+const hiddenNonMainCount = computed(() =>
+  currentRunRows.value.filter((r) => r.matchStatus === 'non_main').length
+)
+
+const currentPageNo = computed(() => pages.value.find((p) => p.pageId === selectedPageId.value)?.pageNo ?? null)
+
+function conciseRowNote(row: ArchiveRowDetail): string {
+  const rawNote = String(row.matchNote ?? '')
+  const inheritMatch = /^(姓名沿用[^·]+)/.exec(rawNote)
+  const inheritPrefix = inheritMatch ? `${inheritMatch[1].trim()} · ` : ''
+  switch (row.matchStatus) {
+    case 'ready':
+      return inheritMatch ? inheritMatch[1].trim() : ''
+    case 'unmatched':
+      return `${inheritPrefix}不在工资库（发布自动跳过）`
+    case 'suspected_void':
+      return `${inheritPrefix}疑似纸面划掉，请确认`
+    case 'duplicate_name':
+      return `${inheritPrefix}全校重名，请点选：`
+    case 'local_only':
+      return '已跳过（仅本地留档）'
+    case 'voided':
+      return row.voidReason || '已标作废'
+    default:
+      return rawNote
+  }
+}
+
+function handleBatchCommand(command: string): void {
+  if (command === 'batch-ocr') void runBatchOcr(true)
+  else if (command === 'batch-match') void autoMatchEntireBatch()
+  else if (command === 'export-pkg') void exportPublishPackage()
+  else if (command === 'recall') void recallCurrentBatch()
+}
+
+const unmatchedRowsOnPage = computed(() =>
+  currentRunRows.value.filter((r) => r.matchStatus === 'unmatched')
+)
+
+const batchIssues = computed<ArchiveBatchIssueItem[]>(() => batchPublishState.value?.issues ?? [])
+const batchOtherIssueCount = computed(
+  () => (batchPublishState.value?.unknownLayoutRowCount ?? 0) + (batchPublishState.value?.unprocessedPageCount ?? 0)
+)
+const filteredBatchIssues = computed<ArchiveBatchIssueItem[]>(() => {
+  const list = batchIssues.value
+  if (issueFilter.value === 'all') return list
+  if (issueFilter.value === 'other') {
+    return list.filter((item) => item.kind === 'unknown_layout' || item.kind === 'unprocessed_page')
+  }
+  return list.filter((item) => item.kind === issueFilter.value)
+})
+
+function issueKindBadge(kind: ArchiveBatchIssueKind): { label: string; type: 'danger' | 'warning' | 'info' } {
+  switch (kind) {
+    case 'duplicate_name':
+      return { label: '重名待选', type: 'danger' }
+    case 'suspected_void':
+      return { label: '疑似划掉', type: 'warning' }
+    case 'unmatched':
+      return { label: '查无此人(跳过)', type: 'info' }
+    case 'unknown_layout':
+      return { label: '未知版式', type: 'warning' }
+    case 'unprocessed_page':
+      return { label: '未识别页', type: 'warning' }
+  }
+}
+
+function markEditedIfPublished(): void {
+  if (batchPublishState.value?.status === 'published') {
+    batchDirtySincePublish.value = true
+  }
+}
+
+const activeRow = computed<ArchiveRowDetail | null>(() => {
+  if (!activeRowId.value) return currentRunRows.value.find((r) => r.matchStatus === 'ready') ?? currentRunRows.value[0] ?? null
+  return currentRunRows.value.find((r) => r.rowId === activeRowId.value) ?? null
+})
+
+const filteredTeachersForAssign = computed(() => {
+  const kw = assignKeyword.value.trim().toLowerCase()
+  const list = teachers.value
+  if (!kw) return list.slice(0, 60)
+  return list
+    .filter(
+      (t) =>
+        t.name.toLowerCase().includes(kw) ||
+        t.personnelNo.toLowerCase().includes(kw) ||
+        t.identityLast4.toLowerCase().includes(kw) ||
+        t.department.toLowerCase().includes(kw)
+    )
+    .slice(0, 60)
+})
+
+const publishStatusMeta = computed(() => {
+  const st = batchPublishState.value?.status ?? 'draft'
+  if (st === 'published') return { label: '已确认发布', type: 'success' as const }
+  if (st === 'recalled') return { label: '已撤回发布', type: 'warning' as const }
+  return { label: '待确认（草稿）', type: 'info' as const }
+})
+
+function matchStatusBadge(status?: ArchiveRowMatchStatus): { label: string; type: 'success' | 'danger' | 'warning' | 'info' } {
+  switch (status) {
+    case 'ready':
+      return { label: '就绪', type: 'success' }
+    case 'duplicate_name':
+      return { label: '重名', type: 'danger' }
+    case 'suspected_void':
+      return { label: '疑似划掉', type: 'warning' }
+    case 'unmatched':
+      return { label: '查无此人', type: 'info' }
+    case 'voided':
+      return { label: '已作废', type: 'info' }
+    case 'local_only':
+      return { label: '已跳过', type: 'info' }
+    default:
+      return { label: '表头/合计', type: 'info' }
+  }
+}
+
+function rowBoxColor(row: ArchiveRowDetail): { fill: string; stroke: string } {
+  if (row.rowId === activeRowId.value) {
+    return { fill: 'rgba(37, 99, 235, 0.22)', stroke: '#2563eb' }
+  }
+  switch (row.matchStatus) {
+    case 'ready':
+      return { fill: 'rgba(22, 163, 74, 0.14)', stroke: '#16a34a' }
+    case 'duplicate_name':
+      return { fill: 'rgba(220, 38, 38, 0.22)', stroke: '#dc2626' }
+    case 'suspected_void':
+      return { fill: 'rgba(217, 119, 6, 0.20)', stroke: '#d97706' }
+    case 'unmatched':
+      return { fill: 'rgba(107, 114, 128, 0.16)', stroke: '#6b7280' }
+    default:
+      return { fill: 'rgba(107, 114, 128, 0.14)', stroke: '#6b7280' }
+  }
+}
+
+const formatCents = (cents: number | null): string => (cents === null ? '-' : (cents / 100).toFixed(2))
+
+function loadImage(src: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image()
+    img.onload = () => resolve(img)
+    img.onerror = () => reject(new Error('原图解码失败'))
+    img.src = src
+  })
+}
+
+async function buildOrientedImageDataUrl(dataUrl: string, turn: 0 | 1 | 2 | 3): Promise<string> {
+  if (!turn) return dataUrl
+  const img = await loadImage(dataUrl)
+  const canvas = document.createElement('canvas')
+  const swap = turn === 1 || turn === 3
+  canvas.width = swap ? img.naturalHeight : img.naturalWidth
+  canvas.height = swap ? img.naturalWidth : img.naturalHeight
+  const ctx = canvas.getContext('2d')
+  if (!ctx) return dataUrl
+  ctx.translate(canvas.width / 2, canvas.height / 2)
+  ctx.rotate((turn * Math.PI) / 2)
+  ctx.drawImage(img, -img.naturalWidth / 2, -img.naturalHeight / 2)
+  return canvas.toDataURL('image/jpeg', 0.92)
+}
+
+/** 旋正并自适应压缩为 <= maxBytes（默认 500 KB）的 JPEG，返回真实压缩宽高用于精确换算中台遮罩坐标。 */
+async function renderOrientedCompressedJpeg(
+  dataUrl: string,
+  turn: 0 | 1 | 2 | 3,
+  maxBytes: number
+): Promise<{ jpegBase64: string; width: number; height: number }> {
+  const img = await loadImage(dataUrl)
+  const swap = turn === 1 || turn === 3
+  const baseW = swap ? img.naturalHeight : img.naturalWidth
+  const baseH = swap ? img.naturalWidth : img.naturalHeight
+  const targetMaxBytes = Math.max(64 * 1024, Math.min(maxBytes - 8192, 500 * 1024))
+  const canvas = document.createElement('canvas')
+  const ctx = canvas.getContext('2d')
+  if (!ctx) throw new Error('浏览器 Canvas 初始化失败')
+
+  const drawAtScale = (scale: number): { width: number; height: number } => {
+    const w = Math.max(400, Math.round(baseW * scale))
+    const h = Math.max(400, Math.round(baseH * scale))
+    canvas.width = w
+    canvas.height = h
+    ctx.fillStyle = '#ffffff'
+    ctx.fillRect(0, 0, w, h)
+    ctx.save()
+    ctx.translate(w / 2, h / 2)
+    ctx.rotate((turn * Math.PI) / 2)
+    const drawW = swap ? h : w
+    const drawH = swap ? w : h
+    ctx.drawImage(img, -drawW / 2, -drawH / 2, drawW, drawH)
+    ctx.restore()
+    return { width: w, height: h }
+  }
+
+  const estimateBytes = (b64: string): number => Math.floor((b64.length * 3) / 4)
+
+  let lastResult = { jpegBase64: '', width: baseW, height: baseH }
+  for (const scale of [1, 0.85, 0.72, 0.6, 0.48]) {
+    const { width, height } = drawAtScale(scale)
+    for (const quality of [0.84, 0.74, 0.64, 0.54, 0.44]) {
+      const encoded = canvas.toDataURL('image/jpeg', quality)
+      const b64 = encoded.replace(/^data:image\/jpeg;base64,/, '')
+      lastResult = { jpegBase64: b64, width, height }
+      if (estimateBytes(b64) <= targetMaxBytes) {
+        return lastResult
+      }
+    }
+  }
+  return lastResult
+}
+
+/** 渲染「教师手机视角白名单遮罩图」：只放行公共标题/红章/表头、底部盖章与当前选中老师本人行，其余同事与合计行全实色盖死并叠淡水印。 */
+async function renderWhitelistMaskCanvas(): Promise<void> {
+  maskPreviewError.value = ''
+  const canvas = maskCanvasRef.value
+  const srcUrl = orientedOriginalUrl.value
+  const layout = maskLayout.value
+  const row = activeRow.value
+  if (!canvas || !srcUrl || !layout) return
+
+  try {
+    const img = await loadImage(srcUrl)
+    const imgW = img.naturalWidth || layout.width
+    const imgH = img.naturalHeight || layout.height
+    if (imgW <= 0 || imgH <= 0) return
+
+    const scaleX = imgW / layout.width
+    const scaleY = imgH / layout.height
+    canvas.width = imgW
+    canvas.height = imgH
+    const ctx = canvas.getContext('2d')
+    if (!ctx) return
+
+    // 1. 全画布实色遮罩底色（默认全部遮死）
+    ctx.fillStyle = '#e5e7eb'
+    ctx.fillRect(0, 0, imgW, imgH)
+
+    const revealRect = (rect: [number, number, number, number]) => {
+      const [x0, y0, x1, y1] = rect
+      const sx = Math.max(0, Math.round(x0 * scaleX))
+      const sy = Math.max(0, Math.round(y0 * scaleY))
+      const sw = Math.max(0, Math.min(imgW - sx, Math.round((x1 - x0) * scaleX)))
+      const sh = Math.max(0, Math.min(imgH - sy, Math.round((y1 - y0) * scaleY)))
+      if (sw <= 0 || sh <= 0) return
+      ctx.drawImage(img, sx, sy, sw, sh, sx, sy, sw, sh)
+    }
+
+    // 2. 白名单放行：公共标题 + 审批意见 + 红章 + 表头
+    revealRect(layout.headerBox)
+
+    // 3. 白名单放行：表格底部单位盖章/签字日期
+    for (const footerRect of layout.footerStampBoxes) {
+      revealRect(footerRect)
+    }
+
+    // 4. 白名单放行：当前选中老师本人行（同页含续行时一并放行同一位老师的所有已就绪行，上下内缩 2px 防蹭邻行）
+    const rowsToReveal: ArchiveRowDetail[] = []
+    if (row && row.matchStatus !== 'voided' && row.matchStatus !== 'local_only') {
+      const targetPersonId = row.activeBinding?.personId
+      const targetTeacherKey = row.matchedTeacher?.key
+      if (targetPersonId || targetTeacherKey) {
+        for (const candidate of currentRunRows.value) {
+          if (candidate.matchStatus === 'voided' || candidate.matchStatus === 'local_only') continue
+          const samePerson =
+            (targetPersonId && candidate.activeBinding?.personId === targetPersonId) ||
+            (targetTeacherKey && candidate.matchedTeacher?.key === targetTeacherKey)
+          if (samePerson) rowsToReveal.push(candidate)
+        }
+      }
+      if (rowsToReveal.length === 0) rowsToReveal.push(row)
+    }
+    for (const revealRow of rowsToReveal) {
+      const box = layout.rowBoxes[revealRow.rowId]
+      if (!box) continue
+      revealRect(box)
+      const [x0, y0, x1, y1] = box
+      ctx.strokeStyle = '#16a34a'
+      ctx.lineWidth = Math.max(2, Math.round(imgW / 600))
+      ctx.strokeRect(
+        Math.round(x0 * scaleX),
+        Math.round(y0 * scaleY),
+        Math.round((x1 - x0) * scaleX),
+        Math.round((y1 - y0) * scaleY)
+      )
+    }
+
+    // 5. 遮罩区域提示文字 + 斜向本人防泄密淡水印
+    const teacherName = row?.matchedTeacher?.name || row?.structured?.name || '当前人员'
+    const last4 = row?.matchedTeacher?.identityLast4 || '****'
+    const watermarkText = `仅限本人核对 · ${teacherName}（${last4}）`
+
+    ctx.save()
+    ctx.fillStyle = 'rgba(30, 41, 59, 0.11)'
+    const fontSize = Math.max(16, Math.round(imgW / 44))
+    ctx.font = `600 ${fontSize}px "Microsoft YaHei", sans-serif`
+    ctx.rotate(-Math.PI / 8)
+    const stepX = Math.max(320, fontSize * 16)
+    const stepY = Math.max(150, fontSize * 6)
+    for (let y = -imgH; y < imgH * 2; y += stepY) {
+      for (let x = -imgW; x < imgW * 2; x += stepX) {
+        ctx.fillText(watermarkText, x, y)
+      }
+    }
+    ctx.restore()
+  } catch (error) {
+    maskPreviewError.value = error instanceof Error ? error.message : String(error)
+  }
+}
+
+async function refreshAll(): Promise<void> {
+  loading.value = true
+  try {
+    const [ov, batchList, wStatus, engineStatus, teacherList, hubInfo] = await Promise.all([
+      window.salaryApi.payrollArchive.getOverview(),
+      window.salaryApi.payrollArchive.listBatches(),
+      window.salaryApi.payrollArchive.getWatcherStatus(),
+      window.salaryApi.payrollArchive.getOcrStatus(),
+      window.salaryApi.payrollArchive.listTeachers(),
+      window.salaryApi.payrollArchive.getHubStatus(true).catch(() => null)
+    ])
+    overview.value = ov
+    batches.value = batchList
+    watcherStatus.value = wStatus
+    ocrStatus.value = engineStatus
+    teachers.value = teacherList
+    if (hubInfo) hubStatus.value = hubInfo
+
+    if (selectedBatchId.value && batchList.some((b) => b.batchId === selectedBatchId.value)) {
+      await loadBatch(selectedBatchId.value)
+    } else if (pendingBatches.value.length > 0) {
+      selectedBatchId.value = pendingBatches.value[0].batchId
+      await loadBatch(pendingBatches.value[0].batchId)
+    } else {
+      clearSelectedBatch()
+    }
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : String(error))
+  } finally {
+    loading.value = false
+  }
+}
+
+async function refreshWatcherOnly(): Promise<void> {
+  try {
+    const prevCount = overview.value?.stats.pages ?? 0
+    const prevRows = overview.value?.stats.rows ?? 0
+    const prevRecognizedIds = new Set(pages.value.filter((p) => p.runCount > 0).map((p) => p.pageId))
+    const prevBatchRecMap = new Map(batches.value.map((b) => [b.batchId, b.recognizedPageCount]))
+    const [wStatus, ov] = await Promise.all([
+      window.salaryApi.payrollArchive.getWatcherStatus(),
+      window.salaryApi.payrollArchive.getOverview()
+    ])
+    watcherStatus.value = wStatus
+    if (ov.stats.pages !== prevCount || ov.stats.rows !== prevRows) {
+      await refreshAll()
+      if (autoUploadAfterOcr.value && !publishBusy.value && !autoUploading.value) {
+        if (selectedBatchId.value) {
+          const newlyRecognizedIds = pages.value
+            .filter((p) => p.runCount > 0 && !prevRecognizedIds.has(p.pageId))
+            .map((p) => p.pageId)
+          if (newlyRecognizedIds.length > 0) {
+            void autoUploadRecognizedPages(newlyRecognizedIds, selectedBatchId.value)
+          }
+        } else {
+          for (const b of batches.value) {
+            const prevRec = prevBatchRecMap.get(b.batchId) ?? 0
+            if (b.recognizedPageCount > prevRec) {
+              const batchPages = await window.salaryApi.payrollArchive.listPages(b.batchId)
+              const readyIds = batchPages.filter((p) => p.runCount > 0).map((p) => p.pageId)
+              if (readyIds.length > 0) {
+                void autoUploadRecognizedPages(readyIds, b.batchId)
+              }
+            }
+          }
+        }
+      }
+    }
+  } catch {
+    // 后台轮询静默忽略
+  }
+}
+
+async function loadBatch(batchId: string): Promise<void> {
+  if (selectedBatchId.value !== batchId) {
+    batchDirtySincePublish.value = false
+  }
+  selectedBatchId.value = batchId
+  const [pageList, pubState] = await Promise.all([
+    window.salaryApi.payrollArchive.listPages(batchId),
+    window.salaryApi.payrollArchive.getBatchPublishState(batchId)
+  ])
+  pages.value = pageList
+  batchPublishState.value = pubState
+
+  if (selectedPageId.value && pageList.some((p) => p.pageId === selectedPageId.value)) {
+    await loadPageDetail(selectedPageId.value)
+  } else if (pageList.length > 0) {
+    await loadPageDetail(pageList[0].pageId)
+  } else {
+    selectedPageId.value = ''
+    pageDetail.value = null
+    maskLayout.value = null
+    originalPreview.value = null
+    orientedOriginalUrl.value = ''
+  }
+}
+
+async function loadPageDetail(pageId: string): Promise<void> {
+  selectedPageId.value = pageId
+  const [detail, layout] = await Promise.all([
+    window.salaryApi.payrollArchive.getPageDetail(pageId),
+    window.salaryApi.payrollArchive.getMaskLayout(pageId)
+  ])
+  pageDetail.value = detail
+  maskLayout.value = layout
+
+  const rows = currentRunRows.value
+  if (!rows.some((r) => r.rowId === activeRowId.value)) {
+    const preferred =
+      rows.find((r) => r.matchStatus === 'duplicate_name') ??
+      rows.find((r) => r.matchStatus === 'suspected_void') ??
+      rows.find((r) => r.matchStatus === 'ready') ??
+      rows[0]
+    activeRowId.value = preferred?.rowId ?? ''
+  }
+
+  const initialTurn = (detail.layoutMeta?.turn ?? 0) as 0 | 1 | 2 | 3
+  previewTurn.value = initialTurn
+
+  if (canViewOriginal.value && detail.page.fileId) {
+    await loadOriginalImage(detail.page.fileId, initialTurn)
+  } else {
+    originalPreview.value = null
+    orientedOriginalUrl.value = ''
+  }
+  await nextTick()
+  await renderWhitelistMaskCanvas()
+}
+
+async function loadOriginalImage(fileId: string, turn: 0 | 1 | 2 | 3): Promise<void> {
+  originalLoading.value = true
+  try {
+    const preview = await window.salaryApi.payrollArchive.viewOriginal(fileId)
+    originalPreview.value = preview
+    previewTurn.value = turn
+    orientedOriginalUrl.value = await buildOrientedImageDataUrl(preview.dataUrl, turn)
+  } catch (error) {
+    originalPreview.value = null
+    orientedOriginalUrl.value = ''
+    ElMessage.warning(error instanceof Error ? error.message : String(error))
+  } finally {
+    originalLoading.value = false
+  }
+}
+
+async function rotatePreview(delta: 1 | 3): Promise<void> {
+  if (!originalPreview.value || rotatingPreview.value) return
+  const nextTurn = ((previewTurn.value + delta) % 4) as 0 | 1 | 2 | 3
+  rotatingPreview.value = true
+  try {
+    previewTurn.value = nextTurn
+    if (previewMode.value === 'mask') {
+      previewMode.value = 'original'
+    }
+    orientedOriginalUrl.value = await buildOrientedImageDataUrl(originalPreview.value.dataUrl, nextTurn)
+  } catch (error) {
+    ElMessage.warning(error instanceof Error ? error.message : String(error))
+  } finally {
+    rotatingPreview.value = false
+  }
+}
+
+async function toggleWatcher(enabled: boolean): Promise<void> {
+  watcherBusy.value = true
+  try {
+    watcherStatus.value = await window.salaryApi.payrollArchive.setWatcherEnabled(enabled)
+    ElMessage.success(enabled ? '已开启自动目录监听' : '已暂停自动目录监听')
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : String(error))
+  } finally {
+    watcherBusy.value = false
+  }
+}
+
+async function scanWatchFolder(): Promise<void> {
+  watcherBusy.value = true
+  try {
+    const res = await window.salaryApi.payrollArchive.scanWatchFolderNow()
+    watcherStatus.value = res.status
+    ElMessage.success(res.queuedCount > 0 ? `发现 ${res.queuedCount} 张原图，已进入自动识别匹配队列` : '数据导入目录暂无新图片')
+    await refreshAll()
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : String(error))
+  } finally {
+    watcherBusy.value = false
+  }
+}
+
+async function openWatchFolder(): Promise<void> {
+  try {
+    await window.salaryApi.payrollArchive.openWatchFolder()
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : String(error))
+  }
+}
+
+async function pickAndImportFiles(): Promise<void> {
+  const batch = importBatchId.value.trim() || `${new Date().toISOString().slice(0, 10)} 自动采集`
+  try {
+    const res = await window.salaryApi.payrollArchive.pickAndImport(batch)
+    if ('cancelled' in res) return
+    lastImportResult.value = res
+    selectedBatchId.value = res.batchId
+    ElMessage.success(`已入库 ${res.importedCount} 页，自动去重 ${res.deduplicatedCount} 页`)
+    await refreshAll()
+    if (res.importedCount > 0 && ocrStatus.value?.available) {
+      await runBatchOcr(true)
+    }
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : String(error))
+  }
+}
+
+function readFileAsBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(String(reader.result ?? ''))
+    reader.onerror = () => reject(new Error(`读取文件失败：${file.name}`))
+    reader.readAsDataURL(file)
+  })
+}
+
+async function handleFileDrop(event: DragEvent): Promise<void> {
+  isDraggingFiles.value = false
+  if (!canCollect.value) return
+  const fileList = Array.from(event.dataTransfer?.files ?? []).filter((f) =>
+    /\.(jpe?g|png)$/i.test(f.name)
+  )
+  if (fileList.length === 0) {
+    ElMessage.warning('请拖入 JPEG 或 PNG 扫描图片')
+    return
+  }
+  const batch = importBatchId.value.trim() || `${new Date().toISOString().slice(0, 10)} 自动采集`
+  loading.value = true
+  try {
+    const items: ArchiveDropImportItem[] = []
+    for (const file of fileList) {
+      items.push({ fileName: file.name, base64: await readFileAsBase64(file) })
+    }
+    const res = await window.salaryApi.payrollArchive.dropImportImages({ batchId: batch, items })
+    lastImportResult.value = res
+    selectedBatchId.value = res.batchId
+    ElMessage.success(
+      `已入库 ${res.importedCount} 页（去重 ${res.deduplicatedCount} 页，失败 ${res.failedCount} 页），已自动排队识别与匹配`
+    )
+    await refreshAll()
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : String(error))
+  } finally {
+    loading.value = false
+  }
+}
+
+async function runPageOcrNow(explicitTurn?: 0 | 1 | 2 | 3): Promise<void> {
+  if (!selectedPageId.value) return
+  const targetPageId = selectedPageId.value
+  const wasUnprocessed = (pages.value.find((p) => p.pageId === targetPageId)?.runCount ?? 0) === 0
+  const forcedTurn = explicitTurn !== undefined ? explicitTurn : hasPendingRotation.value ? previewTurn.value : undefined
+  ocrRunning.value = true
+  try {
+    const res = await window.salaryApi.payrollArchive.runPageOcr(
+      targetPageId,
+      forcedTurn !== undefined ? { forcedTurn } : undefined
+    )
+    markEditedIfPublished()
+    ElMessage.success(
+      `识别完成：${res.rowCount} 行（${res.template}），已自动完成本校人员匹配`
+    )
+    await loadBatch(selectedBatchId.value)
+    // 首次识别完成后按开关决定是否自动上传中台；已识别页的手动旋转/重识修改则留待人工点「更新发布」手动上传
+    if (wasUnprocessed && autoUploadAfterOcr.value && forcedTurn === undefined) {
+      await autoUploadRecognizedPages([targetPageId])
+    }
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : String(error))
+  } finally {
+    ocrRunning.value = false
+  }
+}
+
+async function runBatchOcr(onlyUnprocessed = true): Promise<void> {
+  if (!selectedBatchId.value) return
+  batchOcrRunning.value = true
+  try {
+    const res = await window.salaryApi.payrollArchive.runBatchOcr({
+      batchId: selectedBatchId.value,
+      onlyUnprocessed
+    })
+    lastBatchOcrResult.value = res
+    ElMessage.success(
+      `批量识别完成：成功 ${res.succeededCount} 页，跳过 ${res.skippedCount} 页，失败 ${res.failedCount} 页`
+    )
+    await loadBatch(selectedBatchId.value)
+    if (autoUploadAfterOcr.value) {
+      const succeededIds = res.items.filter((it) => it.status === 'succeeded').map((it) => it.pageId)
+      if (succeededIds.length > 0) {
+        await autoUploadRecognizedPages(succeededIds)
+      }
+    }
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : String(error))
+  } finally {
+    batchOcrRunning.value = false
+  }
+}
+
+async function cancelBatchOcr(): Promise<void> {
+  if (!selectedBatchId.value) return
+  await window.salaryApi.payrollArchive.cancelBatchOcr(selectedBatchId.value)
+  ElMessage.info('已发出中止批量识别请求')
+}
+
+async function autoMatchCurrentPage(): Promise<void> {
+  if (!selectedPageId.value) return
+  try {
+    const sum = await window.salaryApi.payrollArchive.autoMatchPage(selectedPageId.value)
+    ElMessage.success(
+      `匹配完成：就绪 ${sum.readyCount} 行，重名待选 ${sum.duplicateCount} 行，疑似划掉 ${sum.suspectedVoidCount} 行，未匹配 ${sum.unmatchedCount} 行`
+    )
+    await loadBatch(selectedBatchId.value)
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : String(error))
+  }
+}
+
+async function autoMatchEntireBatch(): Promise<void> {
+  if (!selectedBatchId.value || batchMatching.value) return
+  const targets = [...pages.value]
+    .filter((p) => p.runCount > 0)
+    .sort((a, b) => a.pageNo - b.pageNo)
+  if (!targets.length) {
+    ElMessage.warning('当前批次暂无已识别页面，请先执行批量识别')
+    return
+  }
+  batchMatching.value = true
+  batchMatchProgress.value = `0/${targets.length}`
+  let totalReady = 0
+  let totalDuplicate = 0
+  let totalSuspected = 0
+  let totalUnmatched = 0
+  try {
+    for (let i = 0; i < targets.length; i += 1) {
+      batchMatchProgress.value = `${i + 1}/${targets.length}`
+      const sum = await window.salaryApi.payrollArchive.autoMatchPage(targets[i].pageId)
+      totalReady += sum.readyCount
+      totalDuplicate += sum.duplicateCount
+      totalSuspected += sum.suspectedVoidCount
+      totalUnmatched += sum.unmatchedCount
+    }
+    ElMessage.success(
+      `整批 ${targets.length} 页按页序重配完成：就绪 ${totalReady} 行，重名待选 ${totalDuplicate} 行，疑似划掉 ${totalSuspected} 行，查无此人(跳过) ${totalUnmatched} 行`
+    )
+    await loadBatch(selectedBatchId.value)
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : String(error))
+  } finally {
+    batchMatching.value = false
+    batchMatchProgress.value = ''
+  }
+}
+
+async function quickAssignTeacher(row: ArchiveRowDetail, teacherKey: string): Promise<void> {
+  if (!selectedPageId.value || !teacherKey) return
+  try {
+    pageDetail.value = await window.salaryApi.payrollArchive.assignRowTeacher({
+      pageId: selectedPageId.value,
+      rowId: row.rowId,
+      runId: row.runId,
+      teacherKey
+    })
+    batchPublishState.value = await window.salaryApi.payrollArchive.getBatchPublishState(selectedBatchId.value)
+    activeRowId.value = row.rowId
+    markEditedIfPublished()
+    ElMessage.success('已确认对应教师，该行已就绪')
+    await nextTick()
+    await renderWhitelistMaskCanvas()
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : String(error))
+  }
+}
+
+function openAssignDialog(row: ArchiveRowDetail): void {
+  assignTargetRow.value = row
+  assignKeyword.value = row.structured?.name || ''
+  assignDialogVisible.value = true
+}
+
+async function confirmAssignFromDialog(teacher: ArchiveTeacherCandidate): Promise<void> {
+  if (!assignTargetRow.value) return
+  assignSaving.value = true
+  try {
+    await quickAssignTeacher(assignTargetRow.value, teacher.key)
+    assignDialogVisible.value = false
+  } finally {
+    assignSaving.value = false
+  }
+}
+
+function openFixDialog(row: ArchiveRowDetail): void {
+  fixTargetRow.value = row
+  fixCells.value = [...(row.latestRevision?.reviewedCells ?? row.rawCells)]
+  fixDialogVisible.value = true
+}
+
+function fixIssueForCell(colIndex: number) {
+  return fixTargetRow.value?.calibration?.issues.find((item) => item.cellIndex === colIndex) ?? null
+}
+
+function applyCalibrationSuggestion(colIndex: number, suggestedValue: number): void {
+  fixCells.value[colIndex] = String(suggestedValue)
+}
+
+async function saveFixAndRematch(): Promise<void> {
+  if (!fixTargetRow.value || !selectedPageId.value) return
+  fixSaving.value = true
+  try {
+    pageDetail.value = await window.salaryApi.payrollArchive.fixRowAndRematch({
+      pageId: selectedPageId.value,
+      rowId: fixTargetRow.value.rowId,
+      runId: fixTargetRow.value.runId,
+      reviewedCells: fixCells.value.map((cell) => String(cell ?? ''))
+    })
+    batchPublishState.value = await window.salaryApi.payrollArchive.getBatchPublishState(selectedBatchId.value)
+    fixDialogVisible.value = false
+    markEditedIfPublished()
+    ElMessage.success('已保存修正内容并重新自动匹配')
+    await nextTick()
+    await renderWhitelistMaskCanvas()
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : String(error))
+  } finally {
+    fixSaving.value = false
+  }
+}
+
+async function markVoided(row: ArchiveRowDetail): Promise<void> {
+  if (!selectedPageId.value) return
+  try {
+    await window.salaryApi.payrollArchive.markRowVoided({
+      pageId: selectedPageId.value,
+      rowId: row.rowId,
+      runId: row.runId,
+      reason: '纸面划掉/作废'
+    })
+    ElMessage.success('已标记作废，不会向教师公开')
+    markEditedIfPublished()
+    await loadBatch(selectedBatchId.value)
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : String(error))
+  }
+}
+
+async function dismissSuspectedVoid(row: ArchiveRowDetail): Promise<void> {
+  if (!selectedPageId.value) return
+  try {
+    pageDetail.value = await window.salaryApi.payrollArchive.dismissSuspectedVoid({
+      pageId: selectedPageId.value,
+      rowId: row.rowId
+    })
+    batchPublishState.value = await window.salaryApi.payrollArchive.getBatchPublishState(selectedBatchId.value)
+    markEditedIfPublished()
+    ElMessage.success('已确认保留有效并重新匹配')
+    await nextTick()
+    await renderWhitelistMaskCanvas()
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : String(error))
+  }
+}
+
+async function toggleLocalOnly(row: ArchiveRowDetail, localOnly: boolean): Promise<void> {
+  if (!selectedPageId.value) return
+  try {
+    pageDetail.value = await window.salaryApi.payrollArchive.setRowLocalOnly({
+      pageId: selectedPageId.value,
+      rowId: row.rowId,
+      localOnly
+    })
+    batchPublishState.value = await window.salaryApi.payrollArchive.getBatchPublishState(selectedBatchId.value)
+    markEditedIfPublished()
+    ElMessage.success(localOnly ? '已跳过该行（仅本地留档，不对教师公开）' : '已恢复公开匹配')
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : String(error))
+  }
+}
+
+async function skipAllUnmatchedOnPage(): Promise<void> {
+  if (!selectedPageId.value || unmatchedRowsOnPage.value.length === 0) return
+  const targets = [...unmatchedRowsOnPage.value]
+  try {
+    for (const row of targets) {
+      pageDetail.value = await window.salaryApi.payrollArchive.setRowLocalOnly({
+        pageId: selectedPageId.value,
+        rowId: row.rowId,
+        localOnly: true
+      })
+    }
+    batchPublishState.value = await window.salaryApi.payrollArchive.getBatchPublishState(selectedBatchId.value)
+    ElMessage.success(`已一键跳过本页 ${targets.length} 条查无此人记录（仅本地留档）`)
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : String(error))
+  }
+}
+
+async function openHistoryLookup(row: ArchiveRowDetail): Promise<void> {
+  if (!row.activeBinding?.personId) return
+  historyDialogVisible.value = true
+  historyMatchLoading.value = true
+  historyMatchReport.value = null
+  try {
+    historyMatchReport.value = await window.salaryApi.payrollArchive.getPersonHistoryMatch(
+      row.activeBinding.personId
+    )
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : String(error))
+  } finally {
+    historyMatchLoading.value = false
+  }
+}
+
+async function openHubDialog(): Promise<void> {
+  hubDialogVisible.value = true
+  try {
+    const st = await window.salaryApi.payrollArchive.getHubStatus(true)
+    hubStatus.value = st
+    hubFinanceCodeInput.value = st.financeCode || ''
+  } catch (error) {
+    ElMessage.warning(error instanceof Error ? error.message : String(error))
+  }
+}
+
+async function connectHubByLicenseAction(): Promise<void> {
+  hubConnecting.value = true
+  try {
+    const st = await window.salaryApi.payrollArchive.connectHubByLicense(
+      String(hubFinanceCodeInput.value ?? '').trim() || undefined
+    )
+    hubStatus.value = st
+    hubFinanceCodeInput.value = st.financeCode || hubFinanceCodeInput.value
+    ElMessage.success(
+      st.schoolEnabled
+        ? `已通过本机授权自动连接：${st.schoolName}（${st.financeCode}）`
+        : `已连接 ${st.schoolName}，但本校尚未在服务中台开启「档案查验图」开关`
+    )
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : String(error))
+  } finally {
+    hubConnecting.value = false
+  }
+}
+
+async function syncCurrentBatchToHub(
+  onlyPageIds?: string[],
+  silentIfUnavailable = false,
+  explicitBatchId?: string
+): Promise<{
+  synced: boolean
+  created: number
+  updated: number
+  skipped: number
+  failed: number
+  unmappedNames: string[]
+  errors: string[]
+}> {
+  const batchId = explicitBatchId || selectedBatchId.value
+  if (!batchId) {
+    return { synced: false, created: 0, updated: 0, skipped: 0, failed: 0, unmappedNames: [], errors: [] }
+  }
+  const st = await window.salaryApi.payrollArchive.getHubStatus(true).catch(() => hubStatus.value)
+  if (st) hubStatus.value = st
+  if (!st || !st.loggedIn) {
+    return { synced: false, created: 0, updated: 0, skipped: 0, failed: 0, unmappedNames: [], errors: [] }
+  }
+  if (!st.platformEnabled || !st.schoolEnabled) {
+    if (!silentIfUnavailable) {
+      ElMessage.warning('已完成本地发布；服务中台尚未开启本校「档案查验图」开关，未推送至云端')
+    }
+    return { synced: false, created: 0, updated: 0, skipped: 0, failed: 0, unmappedNames: [], errors: [] }
+  }
+
+  const batchPages =
+    batchId === selectedBatchId.value
+      ? pages.value
+      : await window.salaryApi.payrollArchive.listPages(batchId)
+  const filterSet = onlyPageIds && onlyPageIds.length > 0 ? new Set(onlyPageIds) : null
+  const targetPages = [...batchPages]
+    .filter((p) => p.runCount > 0 && (!filterSet || filterSet.has(p.pageId)))
+    .sort((a, b) => a.pageNo - b.pageNo)
+  let created = 0
+  let updated = 0
+  let skipped = 0
+  let failed = 0
+  const unmappedSet = new Set<string>()
+  const errors: string[] = []
+
+  try {
+    for (let i = 0; i < targetPages.length; i += 1) {
+      const p = targetPages[i]
+      hubSyncProgress.value = `${i + 1}/${targetPages.length}`
+      try {
+        const detail = await window.salaryApi.payrollArchive.getPageDetail(p.pageId)
+        if (!detail.layoutMeta || detail.layoutMeta.bands.length === 0) {
+          skipped += 1
+          continue
+        }
+        const orig = await window.salaryApi.payrollArchive.viewOriginal(p.fileId)
+        const compressed = await renderOrientedCompressedJpeg(
+          orig.dataUrl,
+          detail.layoutMeta.turn,
+          st.maxBytes || 1_048_576
+        )
+        const res = await window.salaryApi.payrollArchive.publishPageToHub({
+          batchId,
+          pageId: p.pageId,
+          jpegBase64: compressed.jpegBase64,
+          width: compressed.width,
+          height: compressed.height
+        })
+        if (res.action === 'created') created += 1
+        else if (res.action === 'updated') updated += 1
+        else skipped += 1
+        for (const nm of res.unmappedNames) unmappedSet.add(nm)
+      } catch (err) {
+        failed += 1
+        errors.push(`第${p.pageNo}页：${err instanceof Error ? err.message : String(err)}`)
+      }
+    }
+  } finally {
+    hubSyncProgress.value = ''
+  }
+
+  return {
+    synced: true,
+    created,
+    updated,
+    skipped,
+    failed,
+    unmappedNames: Array.from(unmappedSet),
+    errors
+  }
+}
+
+/** 新识别完成后自动静默上传就绪页到服务中台（仅含已就绪行，后续修改由用户点「更新发布」手动上传）。 */
+async function autoUploadRecognizedPages(pageIds: string[], explicitBatchId?: string): Promise<void> {
+  const targetBatchId = explicitBatchId || selectedBatchId.value
+  if (!targetBatchId || pageIds.length === 0 || autoUploading.value || publishBusy.value) return
+  autoUploading.value = true
+  try {
+    const res = await syncCurrentBatchToHub(pageIds, true, targetBatchId)
+    if (!res.synced) return
+    if (res.created > 0 || res.updated > 0) {
+      const pubState = await window.salaryApi.payrollArchive.publishBatch(targetBatchId)
+      if (targetBatchId === selectedBatchId.value) {
+        batchPublishState.value = pubState
+        batchDirtySincePublish.value = false
+      }
+      clearArchiveRuntimeWarning('工资档案 · 中台上传')
+      ElMessage.success(
+        `已自动上传 ${res.created + res.updated} 页到服务中台（后续修改完成后请点「更新发布」手动同步）`
+      )
+    } else if (res.failed > 0) {
+      pushArchiveRuntimeWarning(
+        '工资档案 · 中台上传',
+        `自动上传中台有 ${res.failed} 页失败：${res.errors[0] || '请检查网络连接'}，可点「更新发布」重试`
+      )
+      ElMessage.warning(`自动上传中台有 ${res.failed} 页失败：${res.errors[0] || ''}，稍后可点「更新发布」重试`)
+    }
+  } catch (err) {
+    pushArchiveRuntimeWarning(
+      '工资档案 · 中台上传',
+      `自动上传服务中台失败：${err instanceof Error ? err.message : String(err)}`
+    )
+  } finally {
+    autoUploading.value = false
+  }
+}
+
+async function confirmPublishBatch(): Promise<void> {
+  if (!selectedBatchId.value || !batchPublishState.value) return
+  const st = batchPublishState.value
+  const isUpdate = st.status === 'published'
+  const skippedNotes: string[] = []
+  if (st.duplicateRowCount > 0) skippedNotes.push(`重名待选 ${st.duplicateRowCount} 条`)
+  if (st.suspectedVoidCount > 0) skippedNotes.push(`疑似划掉 ${st.suspectedVoidCount} 条`)
+  if (st.unmatchedRowCount > 0) skippedNotes.push(`查无此人 ${st.unmatchedRowCount} 条`)
+  if (st.unknownLayoutRowCount > 0) skippedNotes.push(`未知版式 ${st.unknownLayoutRowCount} 条`)
+  if (st.unprocessedPageCount > 0) skippedNotes.push(`未识别页 ${st.unprocessedPageCount} 页`)
+  if (st.voidedRowCount > 0) skippedNotes.push(`已作废 ${st.voidedRowCount} 条`)
+  if (st.localOnlyRowCount > 0) skippedNotes.push(`仅留档 ${st.localOnlyRowCount} 条`)
+
+  const hubReady = Boolean(hubStatus.value?.loggedIn && hubStatus.value?.schoolEnabled)
+  const targetDesc = hubReady
+    ? `并同步推送至服务中台（${hubStatus.value?.schoolName || '本校'}）与 R2`
+    : '（若本机已激活软件授权并配好财政编码，将自动连接服务中台同步推送）'
+  const summaryMsg = isUpdate
+    ? `确认更新发布批次「${st.title || selectedBatchId.value}」？本次将按最新核对结果更新 ${st.readyRowCount} 条就绪教师记录${targetDesc}。`
+    : `确认发布批次「${st.title || selectedBatchId.value}」？本次将发布 ${st.readyRowCount} 条已匹配就绪的教师记录${targetDesc}。`
+  const detailMsg = skippedNotes.length
+    ? `\n\n以下未确认/跳过项将暂不公开（严防错发，可随时在「问题汇总」修正后点「更新发布」）：${skippedNotes.join('、')}。`
+    : '\n\n当前批次无未处理异常。'
+
+  try {
+    await ElMessageBox.confirm(summaryMsg + detailMsg, isUpdate ? '更新发布批次' : '确认发布批次', {
+      type: skippedNotes.length ? 'warning' : 'info',
+      confirmButtonText: isUpdate ? '更新发布' : '确认发布',
+      cancelButtonText: '取消'
+    })
+  } catch {
+    return
+  }
+  publishBusy.value = true
+  try {
+    batchPublishState.value = await window.salaryApi.payrollArchive.publishBatch(selectedBatchId.value)
+    const hubRes = await syncCurrentBatchToHub()
+    if (!hubRes.synced) {
+      batchDirtySincePublish.value = false
+      ElMessage.success(
+        isUpdate
+          ? `本地批次已更新发布（就绪 ${batchPublishState.value.readyRowCount} 条）`
+          : `本地批次已确认发布（就绪 ${batchPublishState.value.readyRowCount} 条；确认已激活授权并配置 6 位财政编码后点「更新发布」即可同步云端）`
+      )
+    } else if (hubRes.failed > 0) {
+      pushArchiveRuntimeWarning(
+        '工资档案 · 中台上传',
+        `中台同步部分失败：失败 ${hubRes.failed} 页（${hubRes.errors[0] || ''}）`
+      )
+      ElMessage.warning(
+        `中台同步部分失败：新增 ${hubRes.created} 页、更新 ${hubRes.updated} 页、失败 ${hubRes.failed} 页（${hubRes.errors[0] || ''}）`
+      )
+    } else {
+      batchDirtySincePublish.value = false
+      clearArchiveRuntimeWarning('工资档案 · 中台上传')
+      const unmappedNote = hubRes.unmappedNames.length
+        ? `；另有 ${hubRes.unmappedNames.length} 人未在中台花名册匹配到（如 ${hubRes.unmappedNames.slice(0, 3).join('、')}）`
+        : ''
+      ElMessage.success(
+        `已发布并同步到服务中台：新增 ${hubRes.created} 页、更新 ${hubRes.updated} 页、跳过 ${hubRes.skipped} 页${unmappedNote}`
+      )
+    }
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : String(error))
+  } finally {
+    publishBusy.value = false
+  }
+}
+
+async function locateIssueInWorkspace(issue: ArchiveBatchIssueItem): Promise<void> {
+  activeTab.value = 'workspace'
+  if (issue.rowId) activeRowId.value = issue.rowId
+  previewMode.value = 'original'
+  await loadPageDetail(issue.pageId)
+  if (issue.rowId) {
+    activeRowId.value = issue.rowId
+  }
+}
+
+async function quickAssignIssueTeacher(issue: ArchiveBatchIssueItem, teacherKey: string): Promise<void> {
+  if (!issue.rowId || !issue.runId || !teacherKey) return
+  issueActionBusy.value = true
+  try {
+    await window.salaryApi.payrollArchive.assignRowTeacher({
+      pageId: issue.pageId,
+      rowId: issue.rowId,
+      runId: issue.runId,
+      teacherKey
+    })
+    markEditedIfPublished()
+    ElMessage.success('已确认对应教师，修改后请点「更新发布」同步结果')
+    await loadBatch(selectedBatchId.value)
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : String(error))
+  } finally {
+    issueActionBusy.value = false
+  }
+}
+
+async function markIssueVoided(issue: ArchiveBatchIssueItem): Promise<void> {
+  if (!issue.rowId || !issue.runId) return
+  issueActionBusy.value = true
+  try {
+    await window.salaryApi.payrollArchive.markRowVoided({
+      pageId: issue.pageId,
+      rowId: issue.rowId,
+      runId: issue.runId,
+      reason: '纸面划掉/作废'
+    })
+    markEditedIfPublished()
+    ElMessage.success('已标记作废')
+    await loadBatch(selectedBatchId.value)
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : String(error))
+  } finally {
+    issueActionBusy.value = false
+  }
+}
+
+async function dismissIssueSuspectedVoid(issue: ArchiveBatchIssueItem): Promise<void> {
+  if (!issue.rowId) return
+  issueActionBusy.value = true
+  try {
+    await window.salaryApi.payrollArchive.dismissSuspectedVoid({
+      pageId: issue.pageId,
+      rowId: issue.rowId
+    })
+    markEditedIfPublished()
+    ElMessage.success('已确认保留有效并自动重新匹配')
+    await loadBatch(selectedBatchId.value)
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : String(error))
+  } finally {
+    issueActionBusy.value = false
+  }
+}
+
+async function skipIssueUnmatched(issue: ArchiveBatchIssueItem): Promise<void> {
+  if (!issue.rowId) return
+  issueActionBusy.value = true
+  try {
+    await window.salaryApi.payrollArchive.setRowLocalOnly({
+      pageId: issue.pageId,
+      rowId: issue.rowId,
+      localOnly: true
+    })
+    markEditedIfPublished()
+    ElMessage.success('已跳过该行（仅本地留档）')
+    await loadBatch(selectedBatchId.value)
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : String(error))
+  } finally {
+    issueActionBusy.value = false
+  }
+}
+
+async function skipAllUnmatchedInBatch(): Promise<void> {
+  const targets = batchIssues.value.filter((item) => item.kind === 'unmatched' && item.rowId)
+  if (!targets.length) return
+  issueActionBusy.value = true
+  try {
+    for (const item of targets) {
+      await window.salaryApi.payrollArchive.setRowLocalOnly({
+        pageId: item.pageId,
+        rowId: item.rowId!,
+        localOnly: true
+      })
+    }
+    markEditedIfPublished()
+    ElMessage.success(`已一键跳过本批次全部 ${targets.length} 条查无此人记录`)
+    await loadBatch(selectedBatchId.value)
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : String(error))
+  } finally {
+    issueActionBusy.value = false
+  }
+}
+
+async function runOcrForIssuePage(issue: ArchiveBatchIssueItem): Promise<void> {
+  issueActionBusy.value = true
+  try {
+    const res = await window.salaryApi.payrollArchive.runPageOcr(issue.pageId)
+    markEditedIfPublished()
+    ElMessage.success(`第 ${issue.pageNo} 页识别完成：${res.rowCount} 行`)
+    await loadBatch(selectedBatchId.value)
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : String(error))
+  } finally {
+    issueActionBusy.value = false
+  }
+}
+
+async function recallCurrentBatch(): Promise<void> {
+  if (!selectedBatchId.value) return
+  try {
+    await ElMessageBox.confirm(
+      `确认撤回批次「${selectedBatchId.value}」的发布状态？撤回后可继续调整匹配或作废行。`,
+      '撤回发布',
+      { type: 'warning', confirmButtonText: '确认撤回', cancelButtonText: '取消' }
+    )
+  } catch {
+    return
+  }
+  publishBusy.value = true
+  try {
+    batchPublishState.value = await window.salaryApi.payrollArchive.recallBatch(selectedBatchId.value)
+    if (hubStatus.value?.loggedIn) {
+      const hubRecall = await window.salaryApi.payrollArchive.recallBatchFromHub(
+        selectedBatchId.value,
+        '经办人在桌面端撤回批次发布'
+      )
+      if (hubRecall.failedCount > 0) {
+        ElMessage.warning(
+          `本地已撤回；云端撤回 ${hubRecall.revokedCount} 页、失败 ${hubRecall.failedCount} 页`
+        )
+      } else if (hubRecall.revokedCount > 0) {
+        ElMessage.success(`已撤回本批次发布状态，并同步下架服务中台 ${hubRecall.revokedCount} 页`)
+      } else {
+        ElMessage.success('已撤回本批次发布状态')
+      }
+    } else {
+      ElMessage.success('已撤回本批次发布状态')
+    }
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : String(error))
+  } finally {
+    publishBusy.value = false
+  }
+}
+
+async function exportPublishPackage(): Promise<void> {
+  if (!selectedBatchId.value) return
+  publishBusy.value = true
+  try {
+    const res = await window.salaryApi.payrollArchive.exportPublishPackage(selectedBatchId.value)
+    ElMessage.success(
+      `已导出核验包：${res.pageCount} 页 / ${res.itemCount} 条（单页最大 ${Math.round(res.maxImageBytes / 1024)} KB）→ ${res.filePath}`
+    )
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : String(error))
+  } finally {
+    publishBusy.value = false
+  }
+}
+
+async function runAuditOriginals(): Promise<void> {
+  backupBusy.value = true
+  try {
+    auditSummary.value = await window.salaryApi.payrollArchive.auditOriginals()
+    ElMessage.success(auditSummary.value.healthy ? '原件校验全部通过' : '发现原件缺失或损坏，请查看明细')
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : String(error))
+  } finally {
+    backupBusy.value = false
+  }
+}
+
+async function exportOfflineBackup(): Promise<void> {
+  backupBusy.value = true
+  try {
+    const res = await window.salaryApi.payrollArchive.exportOfflineBackup()
+    if (res.cancelled) return
+    ElMessage.success(`已导出离线备份包（${res.originalCount ?? 0} 份原件）：${res.outputFilePath}`)
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : String(error))
+  } finally {
+    backupBusy.value = false
+  }
+}
+
+async function restoreOfflineBackup(mode: 'fresh-directory' | 'replace-archive-only'): Promise<void> {
+  try {
+    await ElMessageBox.confirm(
+      mode === 'fresh-directory'
+        ? '仅在目标目录为空时执行换机恢复，不覆盖现有工资表。是否继续？'
+        : '将用离线包覆盖当前档案索引与原件（工资表保持不动），是否继续？',
+      '恢复离线工资档案包',
+      { type: 'warning' }
+    )
+  } catch {
+    return
+  }
+  backupBusy.value = true
+  try {
+    const res = await window.salaryApi.payrollArchive.restoreOfflineBackup(mode)
+    if (res.cancelled) return
+    ElMessage.success(`已恢复 ${res.restoredOriginals ?? 0} 份原件（去重 ${res.deduplicatedOriginals ?? 0} 份）`)
+    await refreshAll()
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : String(error))
+  } finally {
+    backupBusy.value = false
+  }
+}
+
+function selectRow(row: ArchiveRowDetail): void {
+  activeRowId.value = row.rowId
+}
+
+function tableRowClassName({ row }: { row: ArchiveRowDetail }): string {
+  return row.rowId === activeRowId.value ? 'is-selected-row' : ''
+}
+
+function onWatcherSwitchChange(val: string | number | boolean): void {
+  void toggleWatcher(Boolean(val))
+}
+
+watch([activeRowId, previewMode, orientedOriginalUrl, maskLayout], async () => {
+  if (previewMode.value === 'mask') {
+    await nextTick()
+    await renderWhitelistMaskCanvas()
+  }
+})
+
+watch(
+  () => props.active,
+  (isActive) => {
+    if (isActive) {
+      void refreshAll()
+      if (!pollTimer) {
+        pollTimer = window.setInterval(() => {
+          if (props.active && activeTab.value === 'workspace') {
+            void refreshWatcherOnly()
+          }
+        }, 4000)
+      }
+    } else if (pollTimer) {
+      window.clearInterval(pollTimer)
+      pollTimer = null
+    }
+  },
+  { immediate: true }
+)
+
+watch(
+  archiveStatusNotices,
+  (notices) => {
+    emit('archive-notices', notices)
+  },
+  { immediate: true, deep: true }
+)
+
+onMounted(() => {
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener(ARCHIVE_AUTO_UPLOAD_EVENT, onExternalAutoUploadSettingChanged)
+  }
+  if (props.active) void refreshAll()
+})
+
+onBeforeUnmount(() => {
+  if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+    window.removeEventListener(ARCHIVE_AUTO_UPLOAD_EVENT, onExternalAutoUploadSettingChanged)
+  }
+  if (pollTimer) {
+    window.clearInterval(pollTimer)
+    pollTimer = null
+  }
+})
+</script>
+
+<template>
+  <div
+    class="archive-page"
+    :class="{ 'is-dragging': isDraggingFiles }"
+    @dragover.prevent="isDraggingFiles = true"
+    @dragleave.prevent="isDraggingFiles = false"
+    @drop.prevent="handleFileDrop"
+  >
+    <!-- 顶部单行导航与核心操作 -->
+    <header class="archive-topbar">
+      <div class="topbar-left">
+        <h2 class="topbar-title">工资档案</h2>
+        <div class="nav-pills">
+          <button
+            type="button"
+            class="nav-pill"
+            :class="{ active: activeTab === 'workspace' }"
+            @click="activeTab = 'workspace'"
+          >
+            核对发布
+          </button>
+          <button
+            type="button"
+            class="nav-pill"
+            :class="{ active: activeTab === 'issues' }"
+            @click="activeTab = 'issues'"
+          >
+            问题汇总
+            <span v-if="batchIssues.length > 0" class="pill-count">{{ batchIssues.length }}</span>
+          </button>
+          <button
+            type="button"
+            class="nav-pill"
+            :class="{ active: activeTab === 'backup' }"
+            @click="activeTab = 'backup'"
+          >
+            原件备份
+          </button>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <span v-if="watcherStatus && watcherStatus.processingCount > 0" class="watcher-busy">
+          正在识别 {{ watcherStatus.processingCount }} 项…
+        </span>
+        <span v-else-if="hubSyncProgress" class="watcher-busy">
+          同步中台 {{ hubSyncProgress }}…
+        </span>
+        <el-button v-if="canCollect" size="small" type="primary" @click="pickAndImportFiles">
+          导入图片
+        </el-button>
+        <el-button size="small" :loading="loading" @click="refreshAll">刷新</el-button>
+      </div>
+    </header>
+
+    <!-- 视图 1：核对与发布（主工作区） -->
+    <template v-if="activeTab === 'workspace'">
+      <section v-if="selectedBatchId && batchPublishState" class="publish-bar">
+        <div class="publish-summary">
+          <el-tag size="small" effect="plain" type="primary" :title="batchPublishState.yearInferred ? '系统按表内起薪年月自动推断，点右侧「编辑」可修改' : '已确认所属年度'">
+            {{ batchPublishState.archiveYear }}年
+          </el-tag>
+          <strong class="batch-title">{{ batchPublishState.title || selectedBatchId }}</strong>
+          <el-tag v-if="batchPublishState.changeType" size="small" effect="plain">
+            {{ batchChangeTypeLabel(batchPublishState.changeType, true) }}
+          </el-tag>
+          <el-button v-if="canReview" size="small" text type="primary" @click="openBatchMetaDialog">
+            编辑
+          </el-button>
+          <el-tag :type="publishStatusMeta.type" size="small">{{ publishStatusMeta.label }}</el-tag>
+          <el-tag v-if="batchDirtySincePublish" type="warning" size="small">已修改 · 待更新</el-tag>
+          <span class="stat-pill ok">就绪 {{ batchPublishState.readyRowCount }}</span>
+          <span
+            v-if="batchPublishState.duplicateRowCount"
+            class="stat-pill danger clickable"
+            @click="issueFilter = 'duplicate_name'; activeTab = 'issues'"
+          >
+            重名 {{ batchPublishState.duplicateRowCount }}
+          </span>
+          <span
+            v-if="batchPublishState.suspectedVoidCount"
+            class="stat-pill warn clickable"
+            @click="issueFilter = 'suspected_void'; activeTab = 'issues'"
+          >
+            疑似划掉 {{ batchPublishState.suspectedVoidCount }}
+          </span>
+          <span
+            v-if="batchPublishState.unmatchedRowCount"
+            class="stat-pill muted clickable"
+            @click="issueFilter = 'unmatched'; activeTab = 'issues'"
+          >
+            查无此人 {{ batchPublishState.unmatchedRowCount }}
+          </span>
+          <span v-if="batchPublishState.voidedRowCount || batchPublishState.localOnlyRowCount" class="stat-pill muted">
+            作废 {{ batchPublishState.voidedRowCount }} · 跳过 {{ batchPublishState.localOnlyRowCount }}
+          </span>
+        </div>
+
+        <div class="publish-actions">
+          <el-button v-if="batchOcrRunning" size="small" type="danger" @click="cancelBatchOcr">
+            中止识别
+          </el-button>
+          <span v-if="batchMatching" class="batch-progress">正在重配 {{ batchMatchProgress }}…</span>
+          <span v-if="hubSyncProgress" class="batch-progress">同步中台 {{ hubSyncProgress }}…</span>
+
+          <el-button
+            v-if="canReview && batchPublishState.status !== 'published'"
+            size="small"
+            type="success"
+            :loading="publishBusy"
+            @click="confirmPublishBatch"
+          >
+            确认发布
+          </el-button>
+          <el-button
+            v-if="canReview && batchPublishState.status === 'published'"
+            size="small"
+            type="primary"
+            :loading="publishBusy"
+            @click="confirmPublishBatch"
+          >
+            更新发布{{ batchDirtySincePublish ? ' *' : '' }}
+          </el-button>
+
+          <el-dropdown trigger="click" @command="handleBatchCommand">
+            <el-button size="small">更多 ▾</el-button>
+            <template #dropdown>
+              <el-dropdown-menu>
+                <el-dropdown-item
+                  v-if="canCollect"
+                  command="batch-ocr"
+                  :disabled="!ocrStatus?.available || batchOcrRunning"
+                >
+                  批量识别未处理页
+                </el-dropdown-item>
+                <el-dropdown-item
+                  v-if="canReview"
+                  command="batch-match"
+                  :disabled="batchOcrRunning || batchMatching || !pages.some((p) => p.runCount > 0)"
+                >
+                  批量重新自动匹配
+                </el-dropdown-item>
+                <el-dropdown-item
+                  v-if="canExport"
+                  command="export-pkg"
+                  :disabled="publishBusy || batchPublishState.readyRowCount === 0"
+                >
+                  导出核验包 (.json)
+                </el-dropdown-item>
+                <el-dropdown-item
+                  v-if="canReview && batchPublishState.status === 'published'"
+                  command="recall"
+                  divided
+                >
+                  撤回发布
+                </el-dropdown-item>
+              </el-dropdown-menu>
+            </template>
+          </el-dropdown>
+          <el-button
+            v-if="currentBatchIsCompleted"
+            size="small"
+            text
+            @click="clearSelectedBatch"
+          >
+            收起
+          </el-button>
+        </div>
+      </section>
+
+      <!-- 主体三栏：占满剩余高度 -->
+      <div class="workspace-grid" :class="{ 'is-empty-stage': !selectedBatchId }">
+        <aside class="sidebar-pane">
+          <div class="sidebar-main">
+            <template v-if="pendingBatches.length > 0">
+              <div class="pane-title">待处理（{{ pendingBatches.length }}）</div>
+              <div class="batch-list">
+                <div
+                  v-for="b in pendingBatches"
+                  :key="b.batchId"
+                  class="list-item"
+                  :class="{ active: b.batchId === selectedBatchId }"
+                  @click="loadBatch(b.batchId)"
+                >
+                  <div class="item-main">
+                    <span class="batch-year-badge">{{ b.archiveYear }}</span>
+                    <span class="batch-name-ellipsis">{{ b.title || b.batchId }}</span>
+                  </div>
+                  <div class="item-sub">
+                    {{ b.recognizedPageCount }}/{{ b.pageCount }} 页
+                  </div>
+                </div>
+              </div>
+            </template>
+
+            <template v-if="selectedBatchId && pages.length > 0">
+              <div class="pane-title" :style="pendingBatches.length > 0 ? 'margin-top: 10px' : ''">
+                页码（{{ pages.length }}）
+              </div>
+              <div class="page-list">
+                <div
+                  v-for="p in pages"
+                  :key="p.pageId"
+                  class="list-item page-item"
+                  :class="{ active: p.pageId === selectedPageId }"
+                  @click="loadPageDetail(p.pageId)"
+                >
+                  <span class="item-main">第 {{ p.pageNo }} 页</span>
+                  <span class="item-sub">{{ p.runCount > 0 ? `${p.boundRowCount}/${p.rowCount}` : '待识' }}</span>
+                </div>
+              </div>
+            </template>
+
+            <div v-else-if="pendingBatches.length === 0" class="sidebar-empty-hint">
+              暂无待处理批次
+            </div>
+          </div>
+
+          <div v-if="completedBatches.length > 0" class="completed-drawer">
+            <button
+              type="button"
+              class="completed-toggle"
+              @click="completedExpanded = !completedExpanded"
+            >
+              <span class="completed-arrow">{{ completedExpanded ? '▾' : '▸' }}</span>
+              <span class="completed-label">已完成</span>
+              <span class="completed-count">{{ completedBatches.length }}</span>
+            </button>
+            <div v-if="completedExpanded" class="completed-body">
+              <el-select
+                v-if="availableCompletedYears.length > 1"
+                v-model="selectedYearFilter"
+                size="small"
+                class="completed-year-select"
+              >
+                <el-option label="全部年份" value="all" />
+                <el-option v-for="y in availableCompletedYears" :key="y" :label="`${y}年`" :value="y" />
+              </el-select>
+              <div class="completed-list">
+                <div
+                  v-for="b in filteredCompletedBatches"
+                  :key="b.batchId"
+                  class="list-item"
+                  :class="{ active: b.batchId === selectedBatchId }"
+                  @click="loadBatch(b.batchId)"
+                >
+                  <div class="item-main">
+                    <span class="batch-year-badge">{{ b.archiveYear }}</span>
+                    <span class="batch-name-ellipsis">{{ b.title || b.batchId }}</span>
+                  </div>
+                  <div class="item-sub">
+                    {{ b.pageCount }} 页{{ b.changeType ? ` · ${batchChangeTypeLabel(b.changeType, true)}` : '' }}
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </aside>
+
+        <section v-if="!selectedBatchId" class="empty-stage-pane">
+          <div class="empty-stage-card">
+            <strong>拖入工资档案扫描件，或点击「导入图片」</strong>
+            <p>导入后将自动离线识别并匹配本校教师。</p>
+            <el-button v-if="canCollect" type="primary" @click="pickAndImportFiles">
+              导入图片
+            </el-button>
+            <span v-if="completedBatches.length > 0" class="empty-stage-foot">
+              已识别的 {{ completedBatches.length }} 个批次已收拢在左下角「已完成」中，点击即可展开查看或修改。
+            </span>
+          </div>
+        </section>
+
+        <template v-else>
+
+        <!-- 中间精简人员表 -->
+        <section class="rows-pane">
+          <div class="pane-toolbar">
+            <div class="pane-toolbar-left">
+              <span>{{ currentPageNo ? `第 ${currentPageNo} 页` : '识别明细' }}（{{ visibleRunRows.length }} 条）</span>
+              <el-checkbox v-if="hiddenNonMainCount > 0" v-model="showNonMainRows" size="small">
+                显示表头/合计 ({{ hiddenNonMainCount }})
+              </el-checkbox>
+            </div>
+            <div class="toolbar-btns">
+              <el-button
+                v-if="canCollect && selectedPageId"
+                size="small"
+                text
+                :loading="ocrRunning"
+                :disabled="!ocrStatus?.available"
+                @click="runPageOcrNow()"
+              >
+                重识本页
+              </el-button>
+              <el-button
+                v-if="canReview && selectedPageId && currentRunRows.length > 0"
+                size="small"
+                text
+                @click="autoMatchCurrentPage"
+              >
+                重配本页
+              </el-button>
+              <el-button
+                v-if="canReview && unmatchedRowsOnPage.length > 0"
+                size="small"
+                text
+                type="primary"
+                @click="skipAllUnmatchedOnPage"
+              >
+                跳过查无此人({{ unmatchedRowsOnPage.length }})
+              </el-button>
+            </div>
+          </div>
+
+          <div class="table-fill">
+            <el-table
+              :data="visibleRunRows"
+              size="small"
+              height="100%"
+              highlight-current-row
+              :row-class-name="tableRowClassName"
+              @row-click="selectRow"
+            >
+              <el-table-column label="#" width="38" align="center">
+                <template #default="{ row }">{{ row.rowIndex + 1 }}</template>
+              </el-table-column>
+              <el-table-column label="姓名" width="94">
+                <template #default="{ row }">
+                  <div class="name-main">{{ row.matchedTeacher?.name || row.structured?.name || '-' }}</div>
+                  <div v-if="row.matchedTeacher?.identityLast4" class="cell-sub">
+                    尾号 {{ row.matchedTeacher.identityLast4 }}
+                  </div>
+                </template>
+              </el-table-column>
+              <el-table-column label="状态与说明" min-width="200">
+                <template #default="{ row }">
+                  <div class="status-line">
+                    <el-tag :type="matchStatusBadge(row.matchStatus).type" size="small" effect="light">
+                      {{ matchStatusBadge(row.matchStatus).label }}
+                    </el-tag>
+                    <span class="cell-summary">{{ row.structured?.changeSummary || '' }}</span>
+                  </div>
+                  <div
+                    v-if="conciseRowNote(row)"
+                    class="cell-note"
+                    :class="{ 'is-danger': row.matchStatus === 'duplicate_name' }"
+                  >
+                    {{ conciseRowNote(row) }}
+                  </div>
+                  <div
+                    v-if="row.calibration?.status === 'mismatch' && row.calibration.issues.length > 0"
+                    class="cell-note is-calibration-warn"
+                  >
+                    标准校验：{{ row.calibration.issues[0].message }}
+                    <span v-if="row.calibration.issues.length > 1">（共 {{ row.calibration.issues.length }} 项）</span>
+                  </div>
+                  <div
+                    v-if="canReview && row.matchStatus === 'duplicate_name' && row.duplicateCandidates?.length"
+                    class="dup-candidates"
+                  >
+                    <el-button
+                      v-for="cand in row.duplicateCandidates"
+                      :key="cand.key"
+                      size="small"
+                      type="danger"
+                      plain
+                      @click.stop="quickAssignTeacher(row, cand.key)"
+                    >
+                      {{ cand.name }}（{{ cand.workStartMonth || cand.category }}{{ cand.identityLast4 ? ' · ' + cand.identityLast4 : '' }}）
+                    </el-button>
+                  </div>
+                </template>
+              </el-table-column>
+              <el-table-column label="操作" width="124" align="right" fixed="right">
+                <template #default="{ row }">
+                  <div class="row-actions" @click.stop>
+                    <template v-if="row.matchStatus === 'suspected_void' && canReview">
+                      <el-button size="small" type="danger" link @click="markVoided(row)">作废</el-button>
+                      <el-button size="small" type="success" link @click="dismissSuspectedVoid(row)">保留</el-button>
+                    </template>
+                    <template v-else-if="row.matchStatus === 'unmatched' && canReview">
+                      <el-button size="small" type="primary" link @click="openFixDialog(row)">改名</el-button>
+                      <el-button size="small" link @click="openAssignDialog(row)">手选</el-button>
+                      <el-button size="small" link @click="toggleLocalOnly(row, true)">跳过</el-button>
+                    </template>
+                    <template v-else-if="row.matchStatus === 'local_only' && canReview">
+                      <el-button size="small" type="primary" link @click="toggleLocalOnly(row, false)">恢复</el-button>
+                    </template>
+                    <template v-else-if="row.matchStatus === 'ready'">
+                      <el-button
+                        v-if="canReview && row.calibration?.status === 'mismatch'"
+                        size="small"
+                        type="warning"
+                        link
+                        @click="openFixDialog(row)"
+                      >
+                        校准
+                      </el-button>
+                      <el-button size="small" link @click="openHistoryLookup(row)">历史</el-button>
+                      <el-button v-if="canReview" size="small" type="danger" link @click="markVoided(row)">作废</el-button>
+                    </template>
+                    <template v-else-if="row.matchStatus === 'duplicate_name' && canReview">
+                      <el-button size="small" link @click="openFixDialog(row)">改名</el-button>
+                      <el-button size="small" type="danger" link @click="markVoided(row)">作废</el-button>
+                    </template>
+                  </div>
+                </template>
+              </el-table-column>
+            </el-table>
+          </div>
+        </section>
+
+        <!-- 右侧大画幅原图 / 遮罩预览 -->
+        <section class="preview-pane">
+          <div class="pane-toolbar">
+            <el-radio-group v-model="previewMode" size="small">
+              <el-radio-button value="original">原图对照</el-radio-button>
+              <el-radio-button value="mask" :disabled="hasPendingRotation">教师遮罩</el-radio-button>
+            </el-radio-group>
+            <div class="preview-actions" v-if="orientedOriginalUrl">
+              <el-button
+                size="small"
+                text
+                :disabled="rotatingPreview || ocrRunning"
+                @click="rotatePreview(3)"
+              >
+                ↺ 左旋90°
+              </el-button>
+              <el-button
+                size="small"
+                text
+                :disabled="rotatingPreview || ocrRunning"
+                @click="rotatePreview(1)"
+              >
+                ↻ 右旋90°
+              </el-button>
+              <el-button
+                v-if="canCollect && hasPendingRotation"
+                size="small"
+                type="primary"
+                :loading="ocrRunning"
+                :disabled="!ocrStatus?.available"
+                @click="runPageOcrNow(previewTurn)"
+              >
+                按当前方向重识
+              </el-button>
+              <el-button size="small" text @click="originalZoomOpen = true">放大</el-button>
+            </div>
+          </div>
+
+          <div v-if="hasPendingRotation" class="rotate-pending-bar">
+            <span>已手动调整画面方向（{{ previewTurn * 90 }}°），确认画面端正后请点击</span>
+            <el-button
+              v-if="canCollect"
+              size="small"
+              type="primary"
+              link
+              :loading="ocrRunning"
+              :disabled="!ocrStatus?.available"
+              @click="runPageOcrNow(previewTurn)"
+            >
+              按当前方向重新识别
+            </el-button>
+          </div>
+
+          <div class="preview-body" v-loading="originalLoading || rotatingPreview">
+            <template v-if="!canViewOriginal">
+              <div class="empty-hint">当前账号无原件查看权限</div>
+            </template>
+            <template v-else-if="!orientedOriginalUrl">
+              <div class="empty-hint">选择左侧页码查看扫描原件</div>
+            </template>
+            <template v-else-if="previewMode === 'mask'">
+              <div v-if="!maskLayout" class="empty-hint">本页尚未识别</div>
+              <div v-else class="mask-preview-box">
+                <div class="mask-caption">
+                  <strong>{{ activeRow?.matchedTeacher?.name || activeRow?.structured?.name || '未选中行' }}</strong>
+                  <span v-if="activeRow?.matchedTeacher?.identityLast4">（尾号 {{ activeRow.matchedTeacher.identityLast4 }}）</span>
+                  · 仅放行表头、红章与本人行
+                </div>
+                <div v-if="maskPreviewError" class="empty-hint">{{ maskPreviewError }}</div>
+                <canvas ref="maskCanvasRef" class="mask-canvas" />
+              </div>
+            </template>
+            <template v-else>
+              <div class="original-svg-wrap">
+                <img :src="orientedOriginalUrl" class="original-img" alt="工资档案原件" />
+                <svg
+                  v-if="!hasPendingRotation && pageDetail?.layoutMeta && pageDetail.layoutMeta.bands.length"
+                  class="original-overlay"
+                  :viewBox="`0 0 ${pageDetail.layoutMeta.width} ${pageDetail.layoutMeta.height}`"
+                  preserveAspectRatio="none"
+                >
+                  <g v-for="row in currentRunRows" :key="row.rowId">
+                    <rect
+                      v-if="pageDetail.layoutMeta.bands[row.rowIndex]"
+                      :x="pageDetail.layoutMeta.xs[0] ?? 0"
+                      :y="pageDetail.layoutMeta.bands[row.rowIndex][0]"
+                      :width="(pageDetail.layoutMeta.xs[pageDetail.layoutMeta.xs.length - 1] ?? pageDetail.layoutMeta.width) - (pageDetail.layoutMeta.xs[0] ?? 0)"
+                      :height="Math.max(4, pageDetail.layoutMeta.bands[row.rowIndex][1] - pageDetail.layoutMeta.bands[row.rowIndex][0])"
+                      :fill="rowBoxColor(row).fill"
+                      :stroke="rowBoxColor(row).stroke"
+                      stroke-width="2"
+                      style="cursor: pointer"
+                      @click="selectRow(row)"
+                    />
+                  </g>
+                </svg>
+              </div>
+            </template>
+          </div>
+        </section>
+        </template>
+      </div>
+    </template>
+
+    <!-- 视图 2：批次问题汇总 -->
+    <div v-else-if="activeTab === 'issues'" class="issues-panel" v-loading="issueActionBusy">
+      <div class="issues-toolbar">
+        <div class="issues-toolbar-left">
+          <el-select
+            v-if="batches.length > 0 && (!selectedBatchId || batches.length > 1)"
+            :model-value="selectedBatchId"
+            size="small"
+            placeholder="请选择要查看问题的批次"
+            style="width: 240px"
+            @change="(val: string) => loadBatch(val)"
+          >
+            <el-option
+              v-for="b in batches"
+              :key="b.batchId"
+              :label="`[${b.archiveYear}年] ${b.title || b.batchId} (${b.pageCount}页)`"
+              :value="b.batchId"
+            />
+          </el-select>
+          <strong v-else-if="selectedBatchId">
+            [{{ batchPublishState?.archiveYear ?? currentBatchSummary?.archiveYear }}年]
+            {{ batchPublishState?.title || selectedBatchId }}
+          </strong>
+          <span v-else class="issues-tip">暂无档案批次</span>
+          <el-tag v-if="batchPublishState" :type="publishStatusMeta.type" size="small">{{ publishStatusMeta.label }}</el-tag>
+          <el-tag v-if="batchDirtySincePublish" type="warning" size="small">已修改 · 待更新</el-tag>
+        </div>
+        <div class="issues-toolbar-right">
+          <el-button
+            v-if="canReview && (batchPublishState?.unmatchedRowCount ?? 0) > 0"
+            size="small"
+            @click="skipAllUnmatchedInBatch"
+          >
+            一键跳过查无此人 ({{ batchPublishState?.unmatchedRowCount }})
+          </el-button>
+          <el-button
+            v-if="canReview && batchPublishState && batchPublishState.status !== 'published'"
+            size="small"
+            type="success"
+            :loading="publishBusy"
+            @click="confirmPublishBatch"
+          >
+            确认发布
+          </el-button>
+          <el-button
+            v-if="canReview && batchPublishState && batchPublishState.status === 'published'"
+            size="small"
+            type="primary"
+            :loading="publishBusy"
+            @click="confirmPublishBatch"
+          >
+            更新发布{{ batchDirtySincePublish ? ' *' : '' }}
+          </el-button>
+        </div>
+      </div>
+
+      <div class="issues-filter-bar" v-if="batchPublishState">
+        <el-radio-group v-model="issueFilter" size="small">
+          <el-radio-button value="all">全部 ({{ batchIssues.length }})</el-radio-button>
+          <el-radio-button value="duplicate_name">重名 ({{ batchPublishState.duplicateRowCount }})</el-radio-button>
+          <el-radio-button value="suspected_void">疑似划掉 ({{ batchPublishState.suspectedVoidCount }})</el-radio-button>
+          <el-radio-button value="unmatched">查无此人 ({{ batchPublishState.unmatchedRowCount }})</el-radio-button>
+          <el-radio-button value="other">未识别/未知 ({{ batchOtherIssueCount }})</el-radio-button>
+        </el-radio-group>
+        <span class="issues-tip">未确认项发布时自动跳过，修完点「更新发布」即可补发。</span>
+      </div>
+
+      <div class="table-fill">
+        <el-table v-if="filteredBatchIssues.length > 0" :data="filteredBatchIssues" size="small" height="100%">
+          <el-table-column label="位置" width="108" align="center">
+            <template #default="{ row }">
+              第{{ row.pageNo }}页 {{ row.rowIndex !== undefined ? `· 第${row.rowIndex + 1}行` : '' }}
+            </template>
+          </el-table-column>
+          <el-table-column label="类型" width="96" align="center">
+            <template #default="{ row }">
+              <el-tag :type="issueKindBadge(row.kind).type" size="small">{{ issueKindBadge(row.kind).label }}</el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column label="姓名" width="96">
+            <template #default="{ row }"><strong>{{ row.name }}</strong></template>
+          </el-table-column>
+          <el-table-column label="说明" min-width="260">
+            <template #default="{ row }">
+              <div class="cell-note" :class="{ 'is-danger': row.kind === 'duplicate_name' }">{{ row.note }}</div>
+              <div
+                v-if="canReview && row.kind === 'duplicate_name' && row.duplicateCandidates?.length"
+                class="dup-candidates"
+              >
+                <el-button
+                  v-for="cand in row.duplicateCandidates"
+                  :key="cand.key"
+                  size="small"
+                  type="danger"
+                  plain
+                  @click="quickAssignIssueTeacher(row, cand.key)"
+                >
+                  {{ cand.name }}（{{ cand.workStartMonth || cand.category }}{{ cand.identityLast4 ? ' · ' + cand.identityLast4 : '' }}）
+                </el-button>
+              </div>
+            </template>
+          </el-table-column>
+          <el-table-column label="操作" width="186" align="right" fixed="right">
+            <template #default="{ row }">
+              <div class="row-actions">
+                <el-button size="small" type="primary" link @click="locateIssueInWorkspace(row)">定位原图</el-button>
+                <template v-if="canReview && row.kind === 'suspected_void'">
+                  <el-button size="small" type="danger" link @click="markIssueVoided(row)">作废</el-button>
+                  <el-button size="small" type="success" link @click="dismissIssueSuspectedVoid(row)">保留</el-button>
+                </template>
+                <template v-else-if="canReview && row.kind === 'unmatched'">
+                  <el-button size="small" link @click="skipIssueUnmatched(row)">跳过</el-button>
+                </template>
+                <template v-else-if="canCollect && row.kind === 'unprocessed_page'">
+                  <el-button size="small" type="primary" link :disabled="!ocrStatus?.available" @click="runOcrForIssuePage(row)">
+                    识别
+                  </el-button>
+                </template>
+              </div>
+            </template>
+          </el-table-column>
+        </el-table>
+
+        <div v-else class="issues-empty">
+          <strong>{{ batchIssues.length === 0 ? '当前批次无异常问题' : '该分类下暂无问题' }}</strong>
+          <span>可直接发布，或随时回来修改后点击「更新发布」。</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- 视图 3：原件与离线备份 -->
+    <div v-else class="backup-panel">
+      <div class="backup-actions">
+        <el-button v-if="canExport" type="primary" :loading="backupBusy" @click="runAuditOriginals">
+          校验原件完整性
+        </el-button>
+        <el-button v-if="canExport" type="success" :loading="backupBusy" @click="exportOfflineBackup">
+          导出离线备份 (.ljarchive)
+        </el-button>
+        <el-button v-if="canExport" :loading="backupBusy" @click="restoreOfflineBackup('fresh-directory')">
+          换机空目录恢复
+        </el-button>
+        <el-button v-if="canExport" type="warning" :loading="backupBusy" @click="restoreOfflineBackup('replace-archive-only')">
+          仅覆盖恢复档案
+        </el-button>
+      </div>
+
+      <el-descriptions v-if="overview" :column="4" border size="small" style="margin-top: 16px">
+        <el-descriptions-item label="归档单位">{{ overview.unit.unitKey }}</el-descriptions-item>
+        <el-descriptions-item label="批次数">{{ overview.stats.batches }}</el-descriptions-item>
+        <el-descriptions-item label="原件数">{{ overview.stats.files }} 份</el-descriptions-item>
+        <el-descriptions-item label="已匹配">{{ overview.stats.activeBindings }} 行</el-descriptions-item>
+      </el-descriptions>
+
+      <el-alert
+        v-if="auditSummary"
+        :type="auditSummary.healthy ? 'success' : 'error'"
+        show-icon
+        :closable="false"
+        style="margin-top: 16px"
+        :title="`核验完成（${auditSummary.checkedAt}）：总原件 ${auditSummary.totalDbFiles}，完整 ${auditSummary.verifiedCount}，缺失 ${auditSummary.missingCount}，损坏 ${auditSummary.corruptedCount}，孤立 ${auditSummary.orphanCount}`"
+      />
+
+      <div class="backup-settings-box">
+        <div class="backup-settings-title">采集监听与服务中台设置</div>
+        <div class="backup-settings-grid">
+          <div class="backup-setting-row">
+            <span>自动监听「数据导入」目录中的照片</span>
+            <div class="backup-setting-ctrl">
+              <el-switch
+                v-if="canCollect && watcherStatus"
+                :model-value="watcherStatus.enabled"
+                :loading="watcherBusy"
+                size="small"
+                @change="onWatcherSwitchChange"
+              />
+              <el-button v-if="canCollect" size="small" :loading="watcherBusy" @click="scanWatchFolder">立即扫描</el-button>
+              <el-button v-if="canCollect" size="small" @click="openWatchFolder">打开目录</el-button>
+            </div>
+          </div>
+          <div class="watch-pop-path" :title="watcherStatus?.folderPath">
+            {{ watcherStatus?.folderPath || '初始化中…' }}
+          </div>
+          <div class="backup-setting-row" v-if="canCollect">
+            <span>默认导入批次名</span>
+            <el-input v-model="importBatchId" size="small" style="width: 240px" placeholder="默认按日期命名" />
+          </div>
+          <div class="backup-setting-row">
+            <span>首次识别后自动上传服务中台</span>
+            <el-switch v-model="autoUploadAfterOcr" size="small" />
+          </div>
+          <div class="backup-setting-row" v-if="canReview">
+            <span>服务中台连接</span>
+            <div class="backup-setting-ctrl">
+              <el-tag
+                size="small"
+                :type="hubStatus?.loggedIn && hubStatus?.schoolEnabled ? 'success' : 'warning'"
+              >
+                {{
+                  hubStatus?.loggedIn && hubStatus?.schoolEnabled
+                    ? `已连接 · ${hubStatus.schoolName || hubStatus.financeCode}`
+                    : hubStatus?.loggedIn
+                      ? '本校档案查验开关未开'
+                      : '未连接'
+                }}
+              </el-tag>
+              <el-button size="small" @click="openHubDialog">检查 / 重连</el-button>
+            </div>
+          </div>
+          <div class="backup-setting-row">
+            <span>离线 OCR 识别引擎</span>
+            <div class="backup-setting-ctrl">
+              <el-tag v-if="ocrStatus" :type="ocrStatus.available ? 'success' : 'warning'" size="small">
+                {{ ocrStatus.available ? '已就绪' : '未就绪' }}
+              </el-tag>
+              <el-button size="small" text @click="emit('disable-entry')">隐藏工资档案入口</el-button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 拖入图片全屏提示层 -->
+    <div v-if="isDraggingFiles" class="drop-overlay">
+      <span>松开鼠标即可导入 JPG / PNG 扫描件</span>
+    </div>
+
+    <!-- 服务中台状态（财政编码 + 本机软件授权自动直连，免令牌免登录） -->
+    <el-dialog v-model="hubDialogVisible" title="服务中台连接状态（授权自动直连）" width="460px">
+      <div class="hub-section">
+        <el-form label-width="84px" size="small">
+          <el-form-item label="服务中台">
+            <span>https://jyj.yunbg.vip</span>
+          </el-form-item>
+          <el-form-item label="财政编码">
+            <el-input
+              v-model="hubFinanceCodeInput"
+              maxlength="6"
+              style="width: 160px"
+              placeholder="默认读取单位设置"
+            />
+            <span class="meta-hint">自动校验本机软件授权</span>
+          </el-form-item>
+          <el-form-item label="绑定学校" v-if="hubStatus?.schoolName">
+            <strong>{{ hubStatus.schoolName }}</strong>
+            <span class="meta-hint">（{{ hubStatus.financeCode }}）</span>
+          </el-form-item>
+          <el-form-item label="查验图开关" v-if="hubStatus?.loggedIn">
+            <div class="hub-cap-row" style="margin-bottom: 0">
+              <el-tag size="small" :type="hubStatus.platformEnabled ? 'success' : 'info'">
+                平台：{{ hubStatus.platformEnabled ? '开' : '关' }}
+              </el-tag>
+              <el-tag size="small" :type="hubStatus.schoolEnabled ? 'success' : 'warning'">
+                本校：{{ hubStatus.schoolEnabled ? '开' : '关' }}
+              </el-tag>
+              <el-tag size="small" :type="hubStatus.teacherSelfViewEnabled ? 'success' : 'info'">
+                教师看图：{{ hubStatus.teacherSelfViewEnabled ? '开' : '关' }}
+              </el-tag>
+            </div>
+          </el-form-item>
+          <el-form-item>
+            <el-button type="primary" :loading="hubConnecting" @click="connectHubByLicenseAction">
+              {{ hubStatus?.loggedIn ? '刷新连接状态' : '立即自动连接' }}
+            </el-button>
+          </el-form-item>
+        </el-form>
+      </div>
+    </el-dialog>
+
+    <!-- 编辑批次年度与标题弹窗 -->
+    <el-dialog v-model="batchMetaDialogVisible" title="编辑批次年度与名称" width="440px">
+      <el-form label-width="84px" size="small">
+        <el-form-item label="所属年度">
+          <el-input-number
+            v-model="batchMetaForm.archiveYear"
+            :min="1990"
+            :max="2099"
+            :step="1"
+            controls-position="right"
+            style="width: 150px"
+          />
+          <span class="meta-hint">按调资所属年度归类（非扫描日期）</span>
+        </el-form-item>
+        <el-form-item label="变动类别">
+          <el-select v-model="batchMetaForm.changeType" style="width: 100%" placeholder="可选">
+            <el-option
+              v-for="opt in BATCH_CHANGE_TYPE_OPTIONS"
+              :key="opt.value || 'none'"
+              :label="opt.label"
+              :value="opt.value"
+            />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="批次名称">
+          <el-input
+            v-model="batchMetaForm.title"
+            maxlength="80"
+            placeholder="例如：2024年调整工资标准 / 2025年7月岗位聘任"
+          />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="batchMetaDialogVisible = false">取消</el-button>
+        <el-button type="primary" :loading="batchMetaSaving" @click="saveBatchMetaDialog">保存</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 改 OCR 错字 / 标准表校准并自动重配弹窗 -->
+    <el-dialog v-model="fixDialogVisible" title="修正识别错字 / 工资标准校准" width="680px">
+      <div
+        v-if="fixTargetRow?.calibration?.status === 'mismatch' && fixTargetRow.calibration.issues.length > 0"
+        class="fix-cal-alert"
+      >
+        <div v-for="(issue, i) in fixTargetRow.calibration.issues" :key="i" class="fix-cal-line">
+          <span>· {{ issue.message }}</span>
+        </div>
+      </div>
+      <div class="fix-grid">
+        <div
+          v-for="(val, idx) in fixCells"
+          :key="idx"
+          class="fix-field"
+          :class="{ 'is-cal-error': Boolean(fixIssueForCell(idx)) }"
+        >
+          <label>{{ pageDetail?.layoutMeta?.headings[idx] || `列 ${idx + 1}` }}</label>
+          <el-input v-model="fixCells[idx]" size="small" />
+          <div
+            v-if="fixIssueForCell(idx)?.suggestedValues?.length"
+            class="fix-cal-suggest"
+          >
+            <el-button
+              v-for="cand in fixIssueForCell(idx)!.suggestedValues"
+              :key="cand"
+              size="small"
+              type="warning"
+              plain
+              @click="applyCalibrationSuggestion(idx, cand)"
+            >
+              改用标准值 {{ cand }}
+            </el-button>
+          </div>
+        </div>
+      </div>
+      <template #footer>
+        <el-button @click="fixDialogVisible = false">取消</el-button>
+        <el-button type="primary" :loading="fixSaving" @click="saveFixAndRematch">保存并重新匹配</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 手工选择本校老师弹窗 -->
+    <el-dialog v-model="assignDialogVisible" title="从本校工资库选择对应教师" width="660px">
+      <el-input
+        v-model="assignKeyword"
+        size="small"
+        clearable
+        placeholder="输入姓名 / 人员编号 / 身份证后4位 / 部门筛选"
+        style="margin-bottom: 10px"
+      />
+      <el-table :data="filteredTeachersForAssign" size="small" border max-height="360">
+        <el-table-column prop="name" label="姓名" width="90" />
+        <el-table-column prop="category" label="类别" width="76" />
+        <el-table-column prop="department" label="部门/工资类别" min-width="120" />
+        <el-table-column prop="workStartMonth" label="参加工作" width="90" />
+        <el-table-column prop="identityMask" label="身份证号(脱敏)" width="150" />
+        <el-table-column label="操作" width="76" align="center">
+          <template #default="{ row }">
+            <el-button size="small" type="primary" link :loading="assignSaving" @click="confirmAssignFromDialog(row)">
+              选择
+            </el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+    </el-dialog>
+
+    <!-- 只读历史工资极简联查弹窗 -->
+    <el-dialog v-model="historyDialogVisible" title="历史工资极简联查（只读）" width="760px">
+      <div v-loading="historyMatchLoading">
+        <template v-if="historyMatchReport">
+          <div style="margin-bottom: 10px">
+            <strong>{{ historyMatchReport.latestName }}</strong>
+            <el-tag size="small" style="margin-left: 8px" :type="historyMatchReport.hasConfirmedIdentityHash ? 'success' : 'warning'">
+              {{ historyMatchReport.hasConfirmedIdentityHash ? '已按身份证哈希精确关联' : '按姓名候选联查' }}
+            </el-tag>
+          </div>
+          <el-table :data="historyMatchReport.items" size="small" border max-height="380">
+            <el-table-column prop="period" label="年月" width="84" />
+            <el-table-column prop="category" label="类别" width="80" />
+            <el-table-column prop="batchName" label="批次" min-width="110" />
+            <el-table-column v-if="historyMatchReport.amountsVisible" label="岗位工资" width="90" align="right">
+              <template #default="{ row }">{{ formatCents(row.postSalaryCents) }}</template>
+            </el-table-column>
+            <el-table-column v-if="historyMatchReport.amountsVisible" label="薪级工资" width="90" align="right">
+              <template #default="{ row }">{{ formatCents(row.gradeSalaryCents) }}</template>
+            </el-table-column>
+            <el-table-column v-if="historyMatchReport.amountsVisible" label="实发合计" width="96" align="right">
+              <template #default="{ row }">{{ formatCents(row.netPayCents) }}</template>
+            </el-table-column>
+          </el-table>
+        </template>
+        <div v-else-if="!historyMatchLoading" class="empty-hint">暂无历史工资记录</div>
+      </div>
+    </el-dialog>
+
+    <!-- 原图放大预览弹窗 -->
+    <el-dialog v-model="originalZoomOpen" title="扫描原件高清预览" width="90%" top="3vh">
+      <div class="zoom-toolbar" v-if="orientedOriginalUrl">
+        <el-button size="small" :disabled="rotatingPreview || ocrRunning" @click="rotatePreview(3)">↺ 左旋90°</el-button>
+        <el-button size="small" :disabled="rotatingPreview || ocrRunning" @click="rotatePreview(1)">↻ 右旋90°</el-button>
+        <el-button
+          v-if="canCollect && hasPendingRotation"
+          size="small"
+          type="primary"
+          :loading="ocrRunning"
+          :disabled="!ocrStatus?.available"
+          @click="runPageOcrNow(previewTurn)"
+        >
+          按当前方向重新识别
+        </el-button>
+      </div>
+      <div class="zoom-wrap">
+        <img v-if="orientedOriginalUrl" :src="orientedOriginalUrl" class="zoom-img" alt="工资档案原件放大" />
+      </div>
+    </el-dialog>
+  </div>
+</template>
+
+<style scoped>
+.archive-page {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  padding: 10px 14px;
+  gap: 8px;
+  overflow: hidden;
+  box-sizing: border-box;
+}
+.archive-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-shrink: 0;
+}
+.topbar-left,
+.topbar-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.topbar-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+}
+.nav-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  background: var(--gray-soft, #f1f5f9);
+  border-radius: 6px;
+}
+.nav-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 12px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.nav-pill.active {
+  background: var(--surface, #fff);
+  color: var(--primary);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+}
+.pill-count {
+  padding: 0 5px;
+  border-radius: 999px;
+  background: #fee2e2;
+  color: #dc2626;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 16px;
+}
+.watch-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--text-2);
+  font-size: 12px;
+  cursor: pointer;
+}
+.watch-trigger:hover {
+  border-color: var(--primary);
+  color: var(--primary);
+}
+.watch-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #9ca3af;
+}
+.watch-trigger.running .watch-dot {
+  background: #16a34a;
+}
+.watch-popover {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  font-size: 12.5px;
+}
+.watch-pop-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.watch-pop-path {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--text-2);
+  background: var(--gray-soft);
+  padding: 5px 8px;
+  border-radius: 4px;
+  word-break: break-all;
+}
+.watch-pop-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+.watcher-busy,
+.batch-progress {
+  color: var(--primary);
+  font-size: 12px;
+  font-weight: 600;
+}
+.publish-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 12px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  flex-shrink: 0;
+}
+.publish-summary,
+.publish-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.batch-title {
+  font-size: 13px;
+}
+.stat-pill {
+  font-size: 12px;
+  padding: 1px 8px;
+  border-radius: 999px;
+}
+.stat-pill.ok {
+  background: var(--success-soft);
+  color: var(--success);
+}
+.stat-pill.danger {
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-weight: 600;
+}
+.stat-pill.warn {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+.stat-pill.muted {
+  background: var(--gray-soft);
+  color: var(--text-3);
+}
+.stat-pill.clickable {
+  cursor: pointer;
+}
+.stat-pill.clickable:hover {
+  opacity: 0.82;
+}
+.workspace-grid {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: 168px minmax(380px, 1fr) minmax(420px, 1.25fr);
+  gap: 10px;
+}
+.workspace-grid.is-empty-stage {
+  grid-template-columns: 168px minmax(0, 1fr);
+}
+.sidebar-pane,
+.rows-pane,
+.preview-pane,
+.empty-stage-pane {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 8px 10px;
+}
+.sidebar-main {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.sidebar-empty-hint {
+  color: var(--text-3);
+  font-size: 12px;
+  padding: 12px 4px;
+}
+.completed-drawer {
+  margin-top: auto;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.completed-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 6px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  text-align: left;
+}
+.completed-toggle:hover {
+  background: var(--surface-2);
+  color: var(--text-1);
+}
+.completed-arrow {
+  font-size: 11px;
+  width: 12px;
+  text-align: center;
+}
+.completed-count {
+  margin-left: auto;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--gray-soft, #f1f5f9);
+  color: var(--text-3);
+  font-size: 11px;
+  font-weight: 500;
+}
+.completed-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.completed-year-select {
+  width: 100%;
+}
+.completed-list {
+  max-height: 200px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.empty-stage-pane {
+  align-items: center;
+  justify-content: center;
+}
+.empty-stage-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  max-width: 440px;
+  padding: 36px 28px;
+  border: 1.5px dashed var(--border);
+  border-radius: 10px;
+  text-align: center;
+}
+.empty-stage-card strong {
+  font-size: 15px;
+  color: var(--text-1);
+}
+.empty-stage-card p {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--text-2);
+}
+.empty-stage-foot {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--text-3);
+}
+.pane-title {
+  font-weight: 600;
+  font-size: 12px;
+  color: var(--text-2);
+  margin-bottom: 6px;
+  flex-shrink: 0;
+}
+.batch-list {
+  max-height: 120px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  flex-shrink: 0;
+}
+.page-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.list-item {
+  padding: 5px 8px;
+  border-radius: 4px;
+  cursor: pointer;
+  border: 1px solid transparent;
+}
+.page-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+}
+.list-item:hover {
+  background: var(--surface-2);
+}
+.list-item.active {
+  background: var(--primary-soft);
+  border-color: var(--primary);
+}
+.item-main {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  font-weight: 600;
+  font-size: 12px;
+}
+.item-sub {
+  font-size: 11px;
+  color: var(--text-3);
+}
+.pane-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+  font-weight: 600;
+  font-size: 12.5px;
+  flex-shrink: 0;
+}
+.pane-toolbar-left,
+.toolbar-btns {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.table-fill {
+  flex: 1;
+  min-height: 0;
+}
+.name-main {
+  font-weight: 600;
+  font-size: 13px;
+  line-height: 1.3;
+}
+.cell-sub {
+  font-size: 11px;
+  color: var(--text-3);
+}
+.status-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.cell-summary {
+  font-size: 12px;
+  color: var(--text-2);
+}
+.cell-note {
+  font-size: 11.5px;
+  color: var(--text-3);
+  margin-top: 2px;
+}
+.cell-note.is-danger {
+  color: var(--danger);
+  font-weight: 600;
+}
+.dup-candidates {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 4px;
+}
+.row-actions {
+  display: flex;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 2px;
+}
+.preview-body {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  background: var(--surface-2);
+  border-radius: 4px;
+  padding: 6px;
+}
+.mask-preview-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.mask-caption {
+  font-size: 12px;
+  color: var(--text-2);
+  background: #fff;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 5px 8px;
+}
+.mask-canvas,
+.original-img {
+  width: 100%;
+  height: auto;
+  display: block;
+}
+.original-svg-wrap {
+  position: relative;
+  width: 100%;
+}
+.original-overlay {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+.empty-hint {
+  color: var(--text-3);
+  text-align: center;
+  padding: 28px 12px;
+  font-size: 12px;
+}
+.issues-panel {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 12px 14px;
+}
+.issues-toolbar,
+.issues-filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.issues-toolbar-left,
+.issues-toolbar-right {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.issues-tip {
+  font-size: 12px;
+  color: var(--text-3);
+}
+.issues-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 56px 16px;
+  border: 1px dashed var(--border);
+  border-radius: var(--radius);
+  color: var(--text-2);
+}
+.issues-empty strong {
+  color: #15803d;
+  font-size: 14px;
+}
+.backup-panel {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 16px;
+  overflow-y: auto;
+}
+.backup-settings-box {
+  margin-top: 18px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+  max-width: 680px;
+}
+.backup-settings-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-1);
+  margin-bottom: 10px;
+}
+.backup-settings-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  font-size: 12.5px;
+}
+.backup-setting-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.backup-setting-ctrl {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.backup-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.drop-overlay {
+  position: absolute;
+  inset: 8px;
+  z-index: 40;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 2px dashed var(--primary);
+  border-radius: 10px;
+  background: rgba(239, 246, 255, 0.9);
+  color: var(--primary);
+  font-size: 16px;
+  font-weight: 600;
+  pointer-events: none;
+}
+.fix-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 10px;
+  max-height: 440px;
+  overflow-y: auto;
+}
+.fix-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.fix-field label {
+  font-size: 12px;
+  color: var(--text-2);
+}
+.fix-field.is-cal-error {
+  padding: 6px;
+  border-radius: 6px;
+  border: 1px solid #fdba74;
+  background: #fff7ed;
+}
+.fix-cal-alert {
+  margin-bottom: 10px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid #fdba74;
+  background: #fff7ed;
+  color: #c2410c;
+  font-size: 12px;
+  display: grid;
+  gap: 3px;
+}
+.fix-cal-suggest {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 2px;
+}
+.cell-note.is-calibration-warn {
+  color: #c2410c;
+  font-weight: 500;
+}
+.preview-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-wrap: wrap;
+}
+.pane-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  margin-bottom: 4px;
+}
+.pane-title-row .pane-title {
+  margin-bottom: 0;
+}
+.year-filter-select {
+  width: 82px;
+}
+.batch-year-badge {
+  display: inline-block;
+  margin-right: 4px;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: #dbeafe;
+  color: #1d4ed8;
+  font-size: 11px;
+  font-weight: 600;
+}
+.batch-name-ellipsis {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.meta-hint {
+  margin-left: 8px;
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+.hub-section-title {
+  margin-bottom: 10px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-1);
+}
+.hub-cap-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+.hub-logged-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 12px;
+  border-radius: 6px;
+  background: #f0fdf4;
+  border: 1px solid #bbf7d0;
+}
+.rotate-pending-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 10px;
+  background: #eff6ff;
+  border-bottom: 1px solid #bfdbfe;
+  color: #1d4ed8;
+  font-size: 12px;
+  flex-shrink: 0;
+}
+.zoom-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.zoom-wrap {
+  max-height: 82vh;
+  overflow: auto;
+  text-align: center;
+}
+.zoom-img {
+  max-width: 100%;
+  height: auto;
+}
+</style>

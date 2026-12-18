@@ -1,0 +1,1054 @@
+import { DatabaseSync } from 'node:sqlite'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import * as XLSX from 'xlsx'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+
+import { parseSalaryBrief } from '../../src/shared/salaryBrief'
+import { parseSalaryRoster } from '../../src/shared/salaryRosterParser'
+import {
+  calculateAnnualAdjustmentBackpay,
+  enumerateMonthsInclusive,
+  type BackpayActivePerson,
+  type HistoryPersonMonthRecord,
+  type HistorySalaryRangeData
+} from '../../src/shared/salaryAdjustmentBackpay'
+
+// ---------------------------------------------------------------------------
+// 集成测试 Mock（用于 T9/T10 端到端 SQLite 落账、防陈旧、撤销与双导出验证）
+// ---------------------------------------------------------------------------
+
+const state = vi.hoisted(() => ({
+  db: undefined as DatabaseSync | undefined,
+  root: '',
+  mode: 'integrated' as 'integrated' | 'salary-workbook'
+}))
+
+vi.mock('../../src/main/db/connection', () => ({
+  getDatabase: async () => state.db,
+  all: async (_db: unknown, sql: string, params: unknown[] = []) => state.db!.prepare(sql).all(...(params as any[])),
+  get: async (_db: unknown, sql: string, params: unknown[] = []) => state.db!.prepare(sql).get(...(params as any[])),
+  run: async (_db: unknown, sql: string, params: unknown[] = []) => {
+    if (/^\s*(BEGIN|COMMIT|ROLLBACK)/.test(sql)) return
+    state.db!.prepare(sql).run(...(params as any[]))
+  },
+  runWithLastId: async (_db: unknown, sql: string, params: unknown[] = []) => {
+    const result = state.db!.prepare(sql).run(...(params as any[]))
+    return { lastId: Number(result.lastInsertRowid), changes: result.changes }
+  }
+}))
+
+vi.mock('../../src/main/db/schema', () => ({
+  quoteIdentifier: (name: string) => `"${name}"`,
+  getWorksheetLocalColumns: () => ['业务年度', '月份'].map((name) => ({ columnName: name, field: { name } }))
+}))
+
+vi.mock('../../src/main/services/worksheetTable', () => ({
+  getWorksheetByName: (name: string) => ({ name }),
+  tableNameOf: (sheet: { name: string }) => `"${sheet.name}"`,
+  findColumnByName: (_sheet: unknown, name: string) => name,
+  tryFindColumnByName: (_sheet: unknown, name: string) => {
+    if (name === '基本补发') return undefined // 模拟真实 worksheets-retained.json 使用「补发工资」列
+    const allowed = new Set(['工资类别名称', '补发工资', '教护津贴'])
+    return allowed.has(name) ? name : undefined
+  }
+}))
+
+vi.mock('../../src/main/config/paths', () => ({
+  getUniqueDataOutputPath: (fileName: string) => join(state.root, fileName)
+}))
+
+vi.mock('../../src/main/services/readExternalWorkbook', async () => {
+  const XLSXModule = await import('xlsx')
+  const fs = await import('node:fs')
+  return {
+    readExternalWorkbook: async (filePath: string, options: XLSX.ParsingOptions) =>
+      XLSXModule.read(fs.readFileSync(filePath), options)
+  }
+})
+
+vi.mock('../../src/main/services/monthly-payroll/monthlyPayrollSettings', () => ({
+  readMonthlyPayrollSettings: async () => ({ dataSourceMode: state.mode })
+}))
+
+vi.mock('../../src/main/services/localSalaryCycle', () => ({
+  resolveCurrentSalaryPeriod: async () => ({ year: 2027, month: 1 })
+}))
+
+vi.mock('../../src/main/services/unitSettings', () => ({
+  readUnitSettings: async () => ({ unitImportCode: 'U001', unitFullName: '测试学校' })
+}))
+
+import {
+  applySalaryBriefWithBackpay,
+  previewSalaryBriefWithBackpay,
+  revertLastSalaryBrief
+} from '../../src/main/services/salaryBrief/salaryBriefAdjustment'
+import {
+  FISCAL_COL_POST_SALARY,
+  FISCAL_COL_SCALE_SALARY,
+  buildChangeDetailWorkbook,
+  exportFiscalBackpayWorkbook,
+  exportSalaryAdjustmentChangeDetail
+} from '../../src/main/services/salaryBrief/salaryAdjustmentExport'
+
+// ---------------------------------------------------------------------------
+// 测试数据构造器
+// ---------------------------------------------------------------------------
+
+const BRIEF_HEADER = [
+  '序号',
+  '单位名称',
+  '人员\n编号',
+  '姓名',
+  '工作\n时间',
+  '工资\n职级',
+  '任职\n时间',
+  '级别\n档次',
+  '工资\n总额',
+  '职务\n工资',
+  '级别\n工资',
+  '义教\n津贴',
+  '义教\n补贴',
+  '提高10%',
+  '教护\n津贴',
+  '备注'
+]
+
+function makeBriefRow(opts: {
+  no: number
+  code: string
+  name: string
+  workStart?: string
+  rank?: string
+  appointment?: string
+  levelGrade?: string
+  post: number
+  scale: number
+  allowance: number
+  subsidy: number
+  raiseTen?: number
+  teaching?: number
+  remark?: string
+}): unknown[] {
+  const total = opts.post + opts.scale + opts.allowance + opts.subsidy + (opts.raiseTen ?? 0) + (opts.teaching ?? 0)
+  return [
+    opts.no,
+    '测试学校',
+    opts.code,
+    opts.name,
+    opts.workStart ?? '2016.09',
+    opts.rank ?? '专技10级',
+    opts.appointment ?? '2024.12',
+    opts.levelGrade ?? '15级',
+    total,
+    opts.post,
+    opts.scale,
+    opts.allowance,
+    opts.subsidy,
+    opts.raiseTen ?? 0,
+    opts.teaching ?? 0,
+    opts.remark ?? ''
+  ]
+}
+
+/** 构造 26 列年度晋级花名册（含分页外壳、教护津贴、静态补发列与审批意见）。 */
+function makeAnnualPromotionRosterAoa(
+  entries: Array<{
+    seq: number
+    code: string
+    name: string
+    workStart: string
+    before: [number, number, number, number, number] // post, scale, teaching, allowance, subsidy
+    after: [number, number, number, number, number]
+    effectiveYm: string
+    staticMonths?: number
+    staticAmount?: number
+  }>,
+  overrideApproval?: { count: number; total: number }
+): unknown[][] {
+  const totalDelta = entries.reduce((acc, e) => {
+    const b = e.before.reduce((s, v) => s + v, 0)
+    const a = e.after.reduce((s, v) => s + v, 0)
+    return acc + (a - b)
+  }, 0)
+  const appCount = overrideApproval?.count ?? entries.length
+  const appTotal = overrideApproval?.total ?? totalDelta
+
+  const header1 = [
+    '序号', '人员编号', '姓名', '工作时间', '工作年限', '性别',
+    '变动前', '', '', '', '', '', '',
+    '变动后', '', '', '', '', '', '',
+    '月增资额', '起薪年月', '补发月数', '补发金额', '备注', ''
+  ]
+  const header2 = [
+    '', '', '', '', '', '',
+    '小计', '岗位工资', '薪级', '薪级工资', '教护津贴', '义教津贴', '义教补贴',
+    '小计', '岗位工资', '薪级', '薪级工资', '教护津贴', '义教津贴', '义教补贴',
+    '', '', '', '', '', ''
+  ]
+
+  const rows: unknown[][] = [
+    ['江苏省事业单位工作人员每年一次晋级花名册', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', `审批机关意见：同意表中 ${appCount} 人工资变动，月增资 ${appTotal.toFixed(2)} 元`],
+    header1,
+    header2
+  ]
+
+  entries.forEach((e, idx) => {
+    const bSub = e.before.reduce((s, v) => s + v, 0)
+    const aSub = e.after.reduce((s, v) => s + v, 0)
+    const delta = aSub - bSub
+    rows.push([
+      e.seq, e.code, e.name, e.workStart, 10, '男',
+      bSub, e.before[0], '15级', e.before[1], e.before[2], e.before[3], e.before[4],
+      aSub, e.after[0], '16级', e.after[1], e.after[2], e.after[3], e.after[4],
+      delta, e.effectiveYm, e.staticMonths ?? 11, e.staticAmount ?? delta * (e.staticMonths ?? 11), '', ''
+    ])
+    // 模拟分页打印外壳（每页插入本页小计、签字栏、重复表头）
+    if (idx === 0 && entries.length > 1) {
+      rows.push(['', '', '本页小计', '', '', '', bSub, '', '', '', '', '', '', aSub, '', '', '', '', '', '', delta, '', '', '', '', ''])
+      rows.push(['', '', '单位负责人：张三  经办人：李四', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', ''])
+      rows.push(header1)
+      rows.push(header2)
+    }
+  })
+
+  // 末页空白序号占位行 + 合计行
+  rows.push([entries.length + 1, '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', ''])
+  rows.push(['', '', '合计', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', totalDelta, '', '', '', '', ''])
+  return rows
+}
+
+/** 构造 26 列职称等级变动花名册。 */
+function makeTitleChangeRosterAoa(
+  entries: Array<{
+    seq: number
+    code: string
+    name: string
+    workStart: string
+    before: [number, number, number, number] // post, scale, allowance, subsidy
+    after: [number, number, number, number]
+    effectiveYm: string
+  }>
+): unknown[][] {
+  const totalDelta = entries.reduce((acc, e) => {
+    const b = e.before.reduce((s, v) => s + v, 0)
+    const a = e.after.reduce((s, v) => s + v, 0)
+    return acc + (a - b)
+  }, 0)
+  const header1 = [
+    '序号', '人员编号', '姓名', '工作时间', '工作年限', '性别',
+    '变动前', '', '', '', '', '', '',
+    '变动后', '', '', '', '', '', '',
+    '月增资额', '起薪年月', '补发月数', '补发金额', '备注', ''
+  ]
+  const header2 = [
+    '', '', '', '', '', '',
+    '小计', '岗位', '岗位工资', '薪级', '薪级工资', '义教津贴', '义教补贴',
+    '小计', '岗位', '岗位工资', '薪级', '薪级工资', '义教津贴', '义教补贴',
+    '', '', '', '', '', ''
+  ]
+  const rows: unknown[][] = [
+    ['江苏省事业单位工作人员职称等级变动花名册', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', `同意表中${entries.length}人工资变动，月增资${totalDelta}元`],
+    header1,
+    header2
+  ]
+  for (const e of entries) {
+    const bSub = e.before.reduce((s, v) => s + v, 0)
+    const aSub = e.after.reduce((s, v) => s + v, 0)
+    const delta = aSub - bSub
+    rows.push([
+      e.seq, e.code, e.name, e.workStart, 8, '男',
+      bSub, '专技10级', e.before[0], '15级', e.before[1], e.before[2], e.before[3],
+      aSub, '专技9级', e.after[0], '15级', e.after[1], e.after[2], e.after[3],
+      delta, e.effectiveYm, 10, delta * 10, '', ''
+    ])
+  }
+  return rows
+}
+
+/** 构造 25 列新参加工作人员工资定级花名册（无工作年限列）。 */
+function makeNewHireGradeRosterAoa(
+  entries: Array<{
+    seq: number
+    code: string
+    name: string
+    workStart: string
+    before: [number, number, number, number]
+    after: [number, number, number, number]
+    effectiveYm: string
+  }>
+): unknown[][] {
+  const totalDelta = entries.reduce((acc, e) => {
+    const b = e.before.reduce((s, v) => s + v, 0)
+    const a = e.after.reduce((s, v) => s + v, 0)
+    return acc + (a - b)
+  }, 0)
+  const header1 = [
+    '序号', '人员编号', '姓名', '工作时间', '性别',
+    '变动前', '', '', '', '', '', '',
+    '变动后', '', '', '', '', '', '',
+    '月增资额', '起薪年月', '补发月数', '补发金额', '备注', ''
+  ]
+  const header2 = [
+    '', '', '', '', '',
+    '小计', '岗位', '岗位工资', '薪级', '薪级工资', '义教津贴', '义教补贴',
+    '小计', '岗位', '岗位工资', '薪级', '薪级工资', '义教津贴', '义教补贴',
+    '', '', '', '', '', ''
+  ]
+  const rows: unknown[][] = [
+    ['新参加工作人员工资定级花名册', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', `同意表中${entries.length}人工资变动，月增资${totalDelta}元`],
+    header1,
+    header2
+  ]
+  for (const e of entries) {
+    const bSub = e.before.reduce((s, v) => s + v, 0)
+    const aSub = e.after.reduce((s, v) => s + v, 0)
+    const delta = aSub - bSub
+    rows.push([
+      e.seq, e.code, e.name, e.workStart, '女',
+      bSub, '见习', e.before[0], '见习', e.before[1], e.before[2], e.before[3],
+      aSub, '专技12级', e.after[0], '7级', e.after[1], e.after[2], e.after[3],
+      delta, e.effectiveYm, 3, delta * 3, '', ''
+    ])
+  }
+  return rows
+}
+
+function makeHistoryRange(
+  startYm: string,
+  endYm: string,
+  availableMonths: string[],
+  generator: (ym: string) => HistoryPersonMonthRecord[]
+): HistorySalaryRangeData {
+  const allMonths = enumerateMonthsInclusive(startYm, endYm)
+  const availSet = new Set(availableMonths)
+  const recordsByMonth: Record<string, HistoryPersonMonthRecord[]> = {}
+  for (const ym of availableMonths) {
+    recordsByMonth[ym] = generator(ym)
+  }
+  return {
+    startYm,
+    endYm,
+    availableMonths,
+    missingMonths: allMonths.filter((m) => !availSet.has(m)),
+    recordsByMonth
+  }
+}
+
+function makeActive(
+  idCard: string,
+  name: string,
+  amounts: Record<string, number>,
+  deptOrder = 1,
+  salaryType = '事业'
+): BackpayActivePerson {
+  return { idCard, name, amounts, deptOrder, salaryType, basicBackpay: 0, rowId: deptOrder }
+}
+
+// ---------------------------------------------------------------------------
+// 纯函数验收测试矩阵 T1 ~ T8
+// ---------------------------------------------------------------------------
+
+describe('年度调资补发测算引擎（T1~T8 矩阵）', () => {
+  it('T1 & T2：次年 1 月跨年兑现补 12 个月、当年 12 月兑现补 11 个月，并彻底忽略花名册静态补发列', () => {
+    const brief = parseSalaryBrief([
+      ['测试学校（截止：2026.12）'],
+      BRIEF_HEADER,
+      makeBriefRow({ no: 1, code: 'P001', name: '张明', post: 2404, scale: 1296, allowance: 882, subsidy: 985 })
+    ])
+    const roster = parseSalaryRoster(
+      makeAnnualPromotionRosterAoa([
+        {
+          seq: 1,
+          code: 'P001',
+          name: '张明',
+          workStart: '2016.09',
+          before: [2404, 1196, 0, 882, 985],
+          after: [2404, 1296, 0, 882, 985],
+          effectiveYm: '2026.01',
+          staticMonths: 11, // 人社按 12 月制表写死的 11 个月
+          staticAmount: 1100
+        }
+      ]),
+      { sourceFileName: '2026晋级花名册.xls' }
+    )
+
+    // 强制断言：解析结果对象不含任何静态补发月数/补发金额字段
+    expect(roster.approvalCheck.passed).toBe(true)
+    expect('backpayMonths' in roster.entries[0]).toBe(false)
+    expect('backpayAmount' in roster.entries[0]).toBe(false)
+
+    const months12 = enumerateMonthsInclusive('2026-01', '2026-12')
+    const history12 = makeHistoryRange('2026-01', '2026-12', months12, (ym) => [
+      { ym, idCard: 'ID-ZM', name: '张明', amounts: { 岗位工资: 2404, 薪级工资: 1196, 岗位津贴: 882, 生活补贴: 985 } }
+    ])
+
+    // T1: T = 2027-01 → 追溯 2026-01..2026-12 共 12 个月（100 * 12 = 1200）
+    const resT1 = calculateAnnualAdjustmentBackpay({
+      adjustmentYear: 2026,
+      cashOutYm: '2027-01',
+      enginePreference: 'auto',
+      briefRecords: brief.records,
+      activePeople: [makeActive('ID-ZM', '张明', { 岗位工资: 2404, 薪级工资: 1196, 岗位津贴: 882, 生活补贴: 985 })],
+      rosters: [roster],
+      historyRange: history12
+    })
+    expect(resT1.activeItems).toHaveLength(1)
+    expect(resT1.activeItems[0].rosterVerified).toBe(true)
+    expect(resT1.activeItems[0].segments[0].monthsCount).toBe(12)
+    expect(resT1.activeItems[0].totalBackpay).toBe(1200)
+
+    // T2: T = 2026-12 → 追溯 2026-01..2026-11 共 11 个月（100 * 11 = 1100）
+    const months11 = enumerateMonthsInclusive('2026-01', '2026-11')
+    const history11 = makeHistoryRange('2026-01', '2026-11', months11, (ym) => [
+      { ym, idCard: 'ID-ZM', name: '张明', amounts: { 岗位工资: 2404, 薪级工资: 1196, 岗位津贴: 882, 生活补贴: 985 } }
+    ])
+    const resT2 = calculateAnnualAdjustmentBackpay({
+      adjustmentYear: 2026,
+      cashOutYm: '2026-12',
+      enginePreference: 'auto',
+      briefRecords: brief.records,
+      activePeople: [makeActive('ID-ZM', '张明', { 岗位工资: 2404, 薪级工资: 1196, 岗位津贴: 882, 生活补贴: 985 })],
+      rosters: [roster],
+      historyRange: history11
+    })
+    expect(resT2.activeItems[0].segments[0].monthsCount).toBe(11)
+    expect(resT2.activeItems[0].totalBackpay).toBe(1100)
+  })
+
+  it('T3：3 类花名册混传（26列职称、26列晋级含教护津贴、25列定级）自动识别、去分页外壳与审批闭环自检', () => {
+    const promoAoa = makeAnnualPromotionRosterAoa([
+      {
+        seq: 1,
+        code: 'P01',
+        name: '甲教师',
+        workStart: '2015.09',
+        before: [2404, 1100, 10, 882, 985],
+        after: [2404, 1200, 15, 972, 985],
+        effectiveYm: '2026.01'
+      },
+      {
+        seq: 2,
+        code: 'P02',
+        name: '乙教师',
+        workStart: '2018.09',
+        before: [2404, 900, 0, 882, 985],
+        after: [2404, 980, 0, 882, 985],
+        effectiveYm: '2026.01'
+      }
+    ])
+    const titleAoa = makeTitleChangeRosterAoa([
+      {
+        seq: 1,
+        code: 'P01',
+        name: '甲教师',
+        workStart: '2015.09',
+        before: [2404, 1200, 972, 985],
+        after: [2607, 1200, 1024, 985],
+        effectiveYm: '2026.03'
+      }
+    ])
+    const hireAoa = makeNewHireGradeRosterAoa([
+      {
+        seq: 1,
+        code: 'P03',
+        name: '丙见习',
+        workStart: '2025.09',
+        before: [2398, 0, 578, 985],
+        after: [2166, 513, 882, 985],
+        effectiveYm: '2026.09'
+      }
+    ])
+
+    const rPromo = parseSalaryRoster(promoAoa, { sourceFileName: '2026晋级.xls' })
+    const rTitle = parseSalaryRoster(titleAoa, { sourceFileName: '2026职称.xls' })
+    const rHire = parseSalaryRoster(hireAoa, { sourceFileName: '2026定级.xls' })
+
+    expect(rPromo.rosterType).toBe('annual_promotion')
+    expect(rPromo.entries).toHaveLength(2)
+    expect(rPromo.entries[0].after['教护津贴']).toBe(15)
+    expect(rPromo.approvalCheck.passed).toBe(true)
+
+    expect(rTitle.rosterType).toBe('title_change')
+    expect(rTitle.entries).toHaveLength(1)
+    expect(rTitle.approvalCheck.passed).toBe(true)
+
+    expect(rHire.rosterType).toBe('new_hire_grade')
+    expect(rHire.entries).toHaveLength(1)
+    expect(rHire.approvalCheck.passed).toBe(true)
+
+    // 审批意见闭环篡改拦截验证
+    const tampered = parseSalaryRoster(
+      makeAnnualPromotionRosterAoa(
+        [
+          {
+            seq: 1,
+            code: 'P01',
+            name: '甲教师',
+            workStart: '2015.09',
+            before: [2404, 1100, 0, 882, 985],
+            after: [2404, 1200, 0, 882, 985],
+            effectiveYm: '2026.01'
+          }
+        ],
+        { count: 2, total: 250 }
+      ),
+      { sourceFileName: '异常花名册.xls' }
+    )
+    expect(tampered.approvalCheck.passed).toBe(false)
+    expect(tampered.approvalCheck.warnings.join(' ')).toContain('人数闭环核对失败')
+    expect(tampered.approvalCheck.warnings.join(' ')).toContain('月增资额闭环核对失败')
+  })
+
+  it('T4：双重津贴自动拆段（周东舰 2026-01 津贴+90 与 2026-03 津贴+52，1-2月不误含+52）且导出多段公式', () => {
+    const brief = parseSalaryBrief([
+      ['测试学校（截止：2026.12）'],
+      BRIEF_HEADER,
+      makeBriefRow({ no: 1, code: 'ZD01', name: '周东舰', post: 2607, scale: 1296, allowance: 1024, subsidy: 985 })
+    ])
+    const rPromo = parseSalaryRoster(
+      makeAnnualPromotionRosterAoa([
+        {
+          seq: 1,
+          code: 'ZD01',
+          name: '周东舰',
+          workStart: '2012.09',
+          before: [2404, 1196, 0, 882, 985],
+          after: [2404, 1296, 0, 972, 985],
+          effectiveYm: '2026.01'
+        }
+      ]),
+      { sourceFileName: '晋级.xls' }
+    )
+    const rTitle = parseSalaryRoster(
+      makeTitleChangeRosterAoa([
+        {
+          seq: 1,
+          code: 'ZD01',
+          name: '周东舰',
+          workStart: '2012.09',
+          before: [2404, 1296, 972, 985],
+          after: [2607, 1296, 1024, 985],
+          effectiveYm: '2026.03'
+        }
+      ]),
+      { sourceFileName: '职称.xls' }
+    )
+
+    const months12 = enumerateMonthsInclusive('2026-01', '2026-12')
+    const history12 = makeHistoryRange('2026-01', '2026-12', months12, (ym) => [
+      { ym, idCard: 'ID-ZDJ', name: '周东舰', amounts: { 岗位工资: 2404, 薪级工资: 1196, 岗位津贴: 882, 生活补贴: 985 } }
+    ])
+
+    const res = calculateAnnualAdjustmentBackpay({
+      adjustmentYear: 2026,
+      cashOutYm: '2027-01',
+      enginePreference: 'auto',
+      briefRecords: brief.records,
+      activePeople: [makeActive('ID-ZDJ', '周东舰', { 岗位工资: 2404, 薪级工资: 1196, 岗位津贴: 882, 生活补贴: 985 })],
+      rosters: [rPromo, rTitle],
+      historyRange: history12
+    })
+
+    const zdj = res.activeItems[0]
+    expect(zdj.rosterVerified).toBe(true)
+    const allowanceSegs = zdj.segments.filter((s) => s.field === '岗位津贴')
+    expect(allowanceSegs).toHaveLength(2)
+    expect(allowanceSegs[0]).toMatchObject({ effectiveYm: '2026-01', monthlyDelta: 90, monthsCount: 12, backpayAmount: 1080 })
+    expect(allowanceSegs[1]).toMatchObject({ effectiveYm: '2026-03', monthlyDelta: 52, monthsCount: 10, backpayAmount: 520 })
+
+    // 核对 1-2 月目标津贴为 972（不含+52），3-12 月目标津贴为 1024
+    const feb = zdj.monthlyBreakdown.find((m) => m.ym === '2026-02')!
+    const mar = zdj.monthlyBreakdown.find((m) => m.ym === '2026-03')!
+    expect(feb.target['岗位津贴']).toBe(972)
+    expect(mar.target['岗位津贴']).toBe(1024)
+    // 总补发 = 薪级(100*12) + 岗位(203*10) + 津贴(90*12 + 52*10) = 1200 + 2030 + 1600 = 4830
+    expect(zdj.totalBackpay).toBe(4830)
+
+    // 验证 20 列公式表多段津贴公式
+    const wb = buildChangeDetailWorkbook({
+      filePath: 'brief.xls',
+      fileName: 'brief.xls',
+      title: brief.title,
+      cutoff: brief.cutoff,
+      mode: 'integrated',
+      period: { year: 2027, month: 1 },
+      briefCount: 1,
+      matchedCount: 1,
+      matchedByName: 1,
+      snapshotHash: 'test',
+      rosters: [rPromo, rTitle],
+      calculation: res,
+      warnings: []
+    })
+    const sheet = wb.Sheets['在职人员变动明细']
+    expect(sheet['Q4'].f).toBe('ROUND((90*12)+(52*10),2)')
+    expect(sheet['Q4'].v).toBe(1600)
+    expect(sheet['S4'].f).toBe('ROUND(I4+N4+Q4+R4,2)')
+    expect(sheet['S4'].v).toBe(4830)
+  })
+
+  it('T5：无花名册降级路径（简表推定 + 双重津贴标黄 + 手动拆段重算）', () => {
+    const brief = parseSalaryBrief([
+      ['测试学校（截止：2026.12）'],
+      BRIEF_HEADER,
+      makeBriefRow({
+        no: 1,
+        code: 'NR01',
+        name: '王老师',
+        appointment: '2026.02',
+        post: 2607,
+        scale: 1296,
+        allowance: 1024,
+        subsidy: 985
+      })
+    ])
+    const months12 = enumerateMonthsInclusive('2026-01', '2026-12')
+    const history12 = makeHistoryRange('2026-01', '2026-12', months12, (ym) => [
+      { ym, idCard: 'ID-W', name: '王老师', amounts: { 岗位工资: 2404, 薪级工资: 1196, 岗位津贴: 882, 生活补贴: 985 } }
+    ])
+
+    const initial = calculateAnnualAdjustmentBackpay({
+      adjustmentYear: 2026,
+      cashOutYm: '2027-01',
+      enginePreference: 'auto',
+      briefRecords: brief.records,
+      activePeople: [makeActive('ID-W', '王老师', { 岗位工资: 2404, 薪级工资: 1196, 岗位津贴: 882, 生活补贴: 985 })],
+      historyRange: history12
+    })
+    expect(initial.activeItems[0].hasDualAllowanceWarning).toBe(true)
+    expect(initial.activeItems[0].segments.find((s) => s.field === '岗位工资')?.effectiveYm).toBe('2026-03')
+    expect(initial.activeItems[0].segments.find((s) => s.field === '薪级工资')?.effectiveYm).toBe('2026-01')
+
+    // 页面手动拆段重算
+    const split = calculateAnnualAdjustmentBackpay({
+      adjustmentYear: 2026,
+      cashOutYm: '2027-01',
+      enginePreference: 'auto',
+      briefRecords: brief.records,
+      activePeople: [makeActive('ID-W', '王老师', { 岗位工资: 2404, 薪级工资: 1196, 岗位津贴: 882, 生活补贴: 985 })],
+      historyRange: history12,
+      overrides: [
+        {
+          personKey: 'ID-W',
+          segments: [
+            { field: '岗位工资', effectiveYm: '2026-03', monthlyDelta: 203 },
+            { field: '薪级工资', effectiveYm: '2026-01', monthlyDelta: 100 },
+            { field: '岗位津贴', effectiveYm: '2026-01', monthlyDelta: 90 },
+            { field: '岗位津贴', effectiveYm: '2026-03', monthlyDelta: 52 }
+          ]
+        }
+      ]
+    })
+    expect(split.activeItems[0].manualAdjusted).toBe(true)
+    expect(split.activeItems[0].totalBackpay).toBe(4830)
+  })
+
+  it('T6：历史工资缺 1-8 月降级估算（9-12 月实算、1-8 月估算并显式标记 [降级估算·缺8个月]）', () => {
+    const brief = parseSalaryBrief([
+      ['测试学校（截止：2026.12）'],
+      BRIEF_HEADER,
+      makeBriefRow({ no: 1, code: 'M01', name: '赵老师', post: 2404, scale: 1296, allowance: 882, subsidy: 985 })
+    ])
+    const historyPartial = makeHistoryRange('2026-01', '2026-12', ['2026-09', '2026-10', '2026-11', '2026-12'], (ym) => [
+      { ym, idCard: 'ID-Z', name: '赵老师', amounts: { 岗位工资: 2404, 薪级工资: 1196, 岗位津贴: 882, 生活补贴: 985 } }
+    ])
+
+    const res = calculateAnnualAdjustmentBackpay({
+      adjustmentYear: 2026,
+      cashOutYm: '2027-01',
+      enginePreference: 'auto',
+      briefRecords: brief.records,
+      activePeople: [makeActive('ID-Z', '赵老师', { 岗位工资: 2404, 薪级工资: 1196, 岗位津贴: 882, 生活补贴: 985 })],
+      historyRange: historyPartial
+    })
+
+    const item = res.activeItems[0]
+    expect(item.calcMode).toBe('mixed_fallback')
+    expect(item.missingHistoryMonths).toHaveLength(8)
+    expect(item.warnings.join(' ')).toContain('[降级估算·缺8个月]')
+    expect(item.totalBackpay).toBe(1200)
+    expect(item.monthlyBreakdown.filter((m) => m.source === 'history')).toHaveLength(4)
+    expect(item.monthlyBreakdown.filter((m) => m.source === 'estimated')).toHaveLength(8)
+  })
+
+  it('T7：任职次月等于兑现月（2026.12 任职 → 2027-01 起薪，T=2027-01）补 0 月、补发 0 元', () => {
+    const brief = parseSalaryBrief([
+      ['测试学校（截止：2026.12）'],
+      BRIEF_HEADER,
+      makeBriefRow({
+        no: 1,
+        code: 'Z01',
+        name: '孙老师',
+        appointment: '2026.12',
+        post: 2607,
+        scale: 1196,
+        allowance: 934,
+        subsidy: 985
+      })
+    ])
+    const months12 = enumerateMonthsInclusive('2026-01', '2026-12')
+    const history12 = makeHistoryRange('2026-01', '2026-12', months12, (ym) => [
+      { ym, idCard: 'ID-S', name: '孙老师', amounts: { 岗位工资: 2404, 薪级工资: 1196, 岗位津贴: 882, 生活补贴: 985 } }
+    ])
+
+    const res = calculateAnnualAdjustmentBackpay({
+      adjustmentYear: 2026,
+      cashOutYm: '2027-01',
+      enginePreference: 'auto',
+      briefRecords: brief.records,
+      activePeople: [makeActive('ID-S', '孙老师', { 岗位工资: 2404, 薪级工资: 1196, 岗位津贴: 882, 生活补贴: 985 })],
+      historyRange: history12
+    })
+
+    const item = res.activeItems[0]
+    expect(item.standardDiff['岗位工资']?.delta).toBe(203)
+    expect(item.segments.every((s) => s.monthsCount === 0)).toBe(true)
+    expect(item.totalBackpay).toBe(0)
+  })
+
+  it('T8：见习转正联动（岗位降、薪级升）且 9 月新入职，1-8 月无历史记录自动跳过不补发', () => {
+    const brief = parseSalaryBrief([
+      ['测试学校（截止：2026.12）'],
+      BRIEF_HEADER,
+      makeBriefRow({
+        no: 1,
+        code: 'H01',
+        name: '周新师',
+        workStart: '2026.09',
+        appointment: '2026.09',
+        post: 2166,
+        scale: 513,
+        allowance: 882,
+        subsidy: 985
+      })
+    ])
+    const months12 = enumerateMonthsInclusive('2026-01', '2026-12')
+    // 1-8 月历史库无周新师记录，9-12 月开始发放见习标准
+    const history12 = makeHistoryRange('2026-01', '2026-12', months12, (ym) =>
+      ym >= '2026-09'
+        ? [{ ym, idCard: 'ID-ZX', name: '周新师', amounts: { 岗位工资: 2398, 薪级工资: 0, 岗位津贴: 578, 生活补贴: 985 } }]
+        : [{ ym, idCard: 'ID-OTHER', name: '其他教师', amounts: { 岗位工资: 2404, 薪级工资: 1196, 岗位津贴: 882, 生活补贴: 985 } }]
+    )
+
+    const res = calculateAnnualAdjustmentBackpay({
+      adjustmentYear: 2026,
+      cashOutYm: '2027-01',
+      enginePreference: 'auto',
+      briefRecords: brief.records,
+      activePeople: [makeActive('ID-ZX', '周新师', { 岗位工资: 2398, 薪级工资: 0, 岗位津贴: 578, 生活补贴: 985 })],
+      historyRange: history12
+    })
+
+    const item = res.activeItems[0]
+    expect(item.isProbationConversion).toBe(true)
+    // 净月增资 = (-232) + 513 + 304 = +585，仅 9-12 共 4 个月 = 2340
+    expect(item.segments.every((s) => s.linkedGroupId === 'probation:ID-ZX')).toBe(true)
+    expect(item.segments.every((s) => s.monthsCount === 4)).toBe(true)
+    expect(item.totalBackpay).toBe(2340)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// 端到端 SQLite 集成测试：T9（跨学段与个税隔离）& T10（双模式落账、防陈旧、导出与撤销）
+// ---------------------------------------------------------------------------
+
+describe('年度调资补发落账与双导出集成（T9 & T10）', () => {
+  beforeEach(() => {
+    state.root = mkdtempSync(join(tmpdir(), 'gzbz-phase3-'))
+    state.mode = 'integrated'
+    state.db = new DatabaseSync(':memory:')
+    state.db.exec(`
+      CREATE TABLE "在职工资" (
+        id INTEGER PRIMARY KEY,
+        "姓名" TEXT,
+        "证件号码" TEXT,
+        "工资批次编码" TEXT,
+        "工资类别名称" TEXT DEFAULT '事业',
+        "业务年度" TEXT DEFAULT '2027',
+        "月份" TEXT DEFAULT '01',
+        "岗位工资" REAL,
+        "薪级工资" REAL,
+        "岗位津贴" REAL,
+        "生活补贴" REAL,
+        "教护津贴" REAL DEFAULT 0,
+        "补发工资" REAL DEFAULT 0,
+        "补扣工资" REAL DEFAULT 0,
+        "公积金" REAL DEFAULT 0,
+        "养老保险缴费" REAL DEFAULT 0,
+        md_updated_at TEXT,
+        sync_uid TEXT
+      );
+      CREATE TRIGGER "uid_在职工资" AFTER INSERT ON "在职工资" BEGIN
+        UPDATE "在职工资" SET sync_uid='test-'||NEW.id WHERE id=NEW.id;
+      END;
+      CREATE TABLE operation_batches (
+        id INTEGER PRIMARY KEY, sync_uid TEXT, kind TEXT, target_type TEXT, target_name TEXT,
+        reason TEXT, meta_json TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE TRIGGER batch_uid AFTER INSERT ON operation_batches WHEN NEW.sync_uid IS NULL BEGIN
+        UPDATE operation_batches SET sync_uid='test-batch-'||NEW.id WHERE id=NEW.id;
+      END;
+      CREATE TABLE record_change_logs (
+        id INTEGER PRIMARY KEY, batch_id INTEGER, table_name TEXT, worksheet_name TEXT,
+        record_id INTEGER, action TEXT, before_values TEXT, after_values TEXT
+      );
+      CREATE TABLE monthly_payroll_runs (
+        id INTEGER PRIMARY KEY, year INTEGER, month INTEGER, archived_at TEXT,
+        is_outdated INTEGER DEFAULT 0, outdated_at TEXT, outdated_reason TEXT,
+        salary_push_status TEXT DEFAULT 'success', insurance_push_status TEXT DEFAULT 'success', voucher_push_status TEXT DEFAULT 'success'
+      );
+      CREATE TABLE history_salary_periods (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        unit_key TEXT NOT NULL,
+        year INTEGER NOT NULL,
+        month INTEGER NOT NULL,
+        row_count INTEGER NOT NULL DEFAULT 0,
+        valid_row_count INTEGER NOT NULL DEFAULT 0,
+        raw_complete INTEGER NOT NULL DEFAULT 0,
+        salary_categories TEXT NOT NULL DEFAULT '[]',
+        field_configs_json TEXT NOT NULL DEFAULT '[]',
+        synced_at TEXT NOT NULL DEFAULT '',
+        snapshot_source TEXT NOT NULL DEFAULT 'local',
+        sealed INTEGER NOT NULL DEFAULT 1
+      );
+      CREATE TABLE history_salary_records (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        period_id INTEGER NOT NULL,
+        salary_type_id TEXT NOT NULL DEFAULT 'local-active',
+        salary_category TEXT NOT NULL DEFAULT '事业',
+        batch_id TEXT NOT NULL DEFAULT '001',
+        batch_name TEXT NOT NULL DEFAULT '基本工资',
+        unit_code TEXT NOT NULL DEFAULT 'U001',
+        unit_name TEXT NOT NULL DEFAULT '测试学校',
+        name TEXT NOT NULL,
+        id_card TEXT NOT NULL,
+        values_json TEXT NOT NULL,
+        raw_json TEXT NOT NULL DEFAULT '{}'
+      );
+      INSERT INTO monthly_payroll_runs(id, year, month) VALUES(1, 2027, 1);
+    `)
+
+    // 写入在职工资（含小数个税补扣工资 43.27、公积金 850、养老 420，验证绝不触碰）
+    state.db
+      .prepare(
+        `INSERT INTO "在职工资" ("姓名","证件号码","工资批次编码","工资类别名称","岗位工资","薪级工资","岗位津贴","生活补贴","教护津贴","补发工资","补扣工资","公积金","养老保险缴费")
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`
+      )
+      .run('学府甲', '320101199001010011', '001', '事业', 2404, 1100, 882, 985, 10, 0, 43.27, 850, 420)
+    state.db
+      .prepare(
+        `INSERT INTO "在职工资" ("姓名","证件号码","工资批次编码","工资类别名称","岗位工资","薪级工资","岗位津贴","生活补贴","教护津贴","补发工资","补扣工资","公积金","养老保险缴费")
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`
+      )
+      .run('多发乙', '320101199001010022', '001', '参公', 2600, 1100, 882, 985, 0, 0, 12.5, 900, 450)
+
+    // 写入 2026-01..2026-12 历史工资（含已离校人员「已调出丙」，验证隔离且只读）
+    for (let m = 1; m <= 12; m += 1) {
+      const pRes = state.db
+        .prepare(
+          `INSERT INTO history_salary_periods (unit_key, year, month, row_count, valid_row_count, sealed) VALUES (?,?,?,?,?,1)`
+        )
+        .run('U001|测试学校', 2026, m, 3, 3)
+      const periodId = Number(pRes.lastInsertRowid)
+      const insRec = state.db.prepare(
+        `INSERT INTO history_salary_records (period_id, salary_type_id, salary_category, batch_id, name, id_card, values_json)
+         VALUES (?, 'local-active', '事业', '001', ?, ?, ?)`
+      )
+      insRec.run(
+        periodId,
+        '学府甲',
+        '320101199001010011',
+        JSON.stringify({ 岗位工资: 2404, 薪级工资: 1100, 岗位津贴: 882, 生活补贴: 985, 教护津贴: 10 })
+      )
+      insRec.run(
+        periodId,
+        '多发乙',
+        '320101199001010022',
+        JSON.stringify({ 岗位工资: 2600, 薪级工资: 1100, 岗位津贴: 882, 生活补贴: 985, 教护津贴: 0 })
+      )
+      if (m <= 6) {
+        insRec.run(
+          periodId,
+          '已调出丙',
+          '320101198801010033',
+          JSON.stringify({ 岗位工资: 2404, 薪级工资: 1100, 岗位津贴: 882, 生活补贴: 985, 教护津贴: 0 })
+        )
+      }
+    }
+  })
+
+  afterEach(() => {
+    state.db?.close()
+    rmSync(state.root, { recursive: true, force: true })
+  })
+
+  function writeExcel(aoa: unknown[][], name: string): string {
+    const wb = XLSX.utils.book_new()
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(aoa), 'Sheet1')
+    const fp = join(state.root, name)
+    XLSX.writeFile(wb, fp, { bookType: 'xls' })
+    return fp
+  }
+
+  it('T9 & T10：小学跨学段兼容、防陈旧、非在职隔离、单事务落账/撤销与 20 列公式/财政 6.3 导出', async () => {
+    const briefPath = writeExcel(
+      [
+        ['学府路小学（截止：2026.12）'],
+        BRIEF_HEADER,
+        makeBriefRow({
+          no: 1,
+          code: 'XF01',
+          name: '学府甲',
+          post: 2404,
+          scale: 1200,
+          allowance: 882,
+          subsidy: 985,
+          raiseTen: 360.4,
+          teaching: 15
+        }),
+        makeBriefRow({
+          no: 2,
+          code: 'XF02',
+          name: '多发乙',
+          post: 2500, // 降 100（负数补扣）
+          scale: 1100,
+          allowance: 882,
+          subsidy: 985
+        }),
+        makeBriefRow({
+          no: 3,
+          code: 'XF03',
+          name: '已调出丙',
+          post: 2404,
+          scale: 1200,
+          allowance: 882,
+          subsidy: 985
+        })
+      ],
+      '学府简表.xls'
+    )
+
+    const preview = await previewSalaryBriefWithBackpay({
+      filePath: briefPath,
+      adjustmentYear: 2026,
+      cashOutYm: '2027-01',
+      enginePreference: 'auto'
+    })
+
+    // 1. 非在职隔离校验：已调出丙归入 isolatedItems，禁止进入 activeItems
+    expect(preview.calculation.activeItems.map((i) => i.name)).toEqual(['学府甲', '多发乙'])
+    expect(preview.calculation.isolatedItems.some((i) => i.name === '已调出丙' && i.status === 'departed_or_inactive')).toBe(true)
+
+    const jia = preview.calculation.activeItems.find((i) => i.name === '学府甲')!
+    const yi = preview.calculation.activeItems.find((i) => i.name === '多发乙')!
+    // 学府甲：薪级 +100*12 + 教护津贴 +5*12 = 1260
+    expect(jia.totalBackpay).toBe(1260)
+    // 多发乙：岗位 -100*12 = -1200
+    expect(yi.totalBackpay).toBe(-1200)
+
+    // 2. 防陈旧落账校验：错 hash 必须拦截
+    await expect(
+      applySalaryBriefWithBackpay({
+        filePath: briefPath,
+        adjustmentYear: 2026,
+        cashOutYm: '2027-01',
+        snapshotHash: 'stale-hash-000',
+        applyStandards: true,
+        applyBasicBackpay: true,
+        basicBackpayMode: 'overwrite',
+        selectedPersonKeys: [jia.personKey, yi.personKey]
+      })
+    ).rejects.toThrow('重新预览')
+
+    // 3. 单事务原子落账（同时写标准 + 补发工资，传入已调出丙 key 也会被严格忽略）
+    const applied = await applySalaryBriefWithBackpay({
+      filePath: briefPath,
+      adjustmentYear: 2026,
+      cashOutYm: '2027-01',
+      snapshotHash: preview.snapshotHash,
+      applyStandards: true,
+      applyBasicBackpay: true,
+      basicBackpayMode: 'overwrite',
+      selectedPersonKeys: [jia.personKey, yi.personKey, 'brief-unmatched:XF03']
+    })
+    expect(applied.updatedRows).toBe(2)
+
+    const rowJiaAfter = state.db!
+      .prepare(`SELECT * FROM "在职工资" WHERE "证件号码" = ?`)
+      .get('320101199001010011') as Record<string, number>
+    expect(rowJiaAfter['薪级工资']).toBe(1200)
+    expect(rowJiaAfter['教护津贴']).toBe(15)
+    expect(rowJiaAfter['补发工资']).toBe(1260)
+    // 个税(补扣工资)、公积金、养老保险零改动！
+    expect(rowJiaAfter['补扣工资']).toBe(43.27)
+    expect(rowJiaAfter['公积金']).toBe(850)
+    expect(rowJiaAfter['养老保险缴费']).toBe(420)
+
+    const rowYiAfter = state.db!
+      .prepare(`SELECT * FROM "在职工资" WHERE "证件号码" = ?`)
+      .get('320101199001010022') as Record<string, number>
+    expect(rowYiAfter['岗位工资']).toBe(2500)
+    expect(rowYiAfter['补发工资']).toBe(-1200)
+    expect(rowYiAfter['补扣工资']).toBe(12.5)
+
+    // 4. 一键撤销：四项标准 + 教护津贴 + 补发工资 100% 原子还原
+    const reverted = await revertLastSalaryBrief()
+    expect(reverted.restoredRows).toBe(2)
+    const rowJiaReverted = state.db!
+      .prepare(`SELECT * FROM "在职工资" WHERE "证件号码" = ?`)
+      .get('320101199001010011') as Record<string, number>
+    expect(rowJiaReverted['薪级工资']).toBe(1100)
+    expect(rowJiaReverted['教护津贴']).toBe(10)
+    expect(rowJiaReverted['补发工资']).toBe(0)
+    expect(rowJiaReverted['补扣工资']).toBe(43.27)
+
+    // 5. 导出 20 列纯公式版明细表 + 财政导入版补发工资.xls（按方案 6.3）
+    state.mode = 'salary-workbook'
+    const detailExport = await exportSalaryAdjustmentChangeDetail({
+      filePath: briefPath,
+      adjustmentYear: 2026,
+      cashOutYm: '2027-01'
+    })
+    const detailWb = XLSX.readFile(detailExport.filePath, { cellFormula: true })
+    expect(detailWb.SheetNames).toEqual(['在职人员变动明细', '非在职及未匹配人员明细'])
+    const activeSheet = detailWb.Sheets['在职人员变动明细']
+    expect(activeSheet['C4'].t).toBe('s')
+    expect(activeSheet['C4'].v).toBe('320101199001010011')
+    expect(activeSheet['S4'].f).toBe('ROUND(I4+N4+Q4+R4,2)')
+    expect(activeSheet['S6'].f).toBe('ROUND(SUM(S4:S5),2)')
+
+    const fiscalExport = await exportFiscalBackpayWorkbook({
+      filePath: briefPath,
+      adjustmentYear: 2026,
+      cashOutYm: '2027-01',
+      selectedPersonKeys: [jia.personKey, yi.personKey]
+    })
+    const fiscalWb = XLSX.readFile(fiscalExport.filePath)
+    expect(fiscalWb.SheetNames).toEqual(['补发工资'])
+    const fiscalRows = XLSX.utils.sheet_to_json<Array<string | number>>(fiscalWb.Sheets['补发工资'], {
+      header: 1,
+      defval: ''
+    })
+    // 学府甲正数 +1260 → 岗位工资列(index 5)，工资类别='事业'；末端 17/18 列为空
+    expect(fiscalRows[1][0]).toBe('320101199001010011')
+    expect(fiscalRows[1][3]).toBe('事业')
+    expect(fiscalRows[1][FISCAL_COL_POST_SALARY]).toBe(1260)
+    expect(fiscalRows[1][FISCAL_COL_SCALE_SALARY]).toBe('')
+    expect(fiscalRows[1][17]).toBe('')
+    expect(fiscalRows[1][18]).toBe('')
+    // 多发乙负数 -1200 → 薪级工资列(index 6，按方案 6.3)，工资类别='参公'；末端 17/18 列为空
+    expect(fiscalRows[2][0]).toBe('320101199001010022')
+    expect(fiscalRows[2][3]).toBe('参公')
+    expect(fiscalRows[2][FISCAL_COL_POST_SALARY]).toBe('')
+    expect(fiscalRows[2][FISCAL_COL_SCALE_SALARY]).toBe(-1200)
+    expect(fiscalRows[2][17]).toBe('')
+    expect(fiscalRows[2][18]).toBe('')
+
+    // 6. 确认历史工资库 12 个月快照记录数零增删改（严格只读）
+    const histCount = state.db!.prepare('SELECT COUNT(*) AS c FROM history_salary_records').get() as { c: number }
+    expect(histCount.c).toBe(30) // 12*2 + 6*1 = 30
+  })
+})

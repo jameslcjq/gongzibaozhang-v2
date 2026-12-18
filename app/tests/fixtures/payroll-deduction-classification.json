@@ -1,0 +1,1 @@
+{"version":1,"unitName":"测试学校","period":"2026-10","sourceName":"脱敏五险核定.xlsx","sourceSha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","entries":[{"idCard":"320101199001010011","batchCode":"001","name":"测试甲","amount":95.31,"insurance":{"pension":52.56,"annuity":26.28,"medical":13.14,"unemployment":3.33},"sourceRow":2}]}

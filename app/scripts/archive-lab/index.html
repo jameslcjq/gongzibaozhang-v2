@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src blob:">
+<title>工资及档案 · 单页复核实验室</title>
+<style>
+body{font:15px/1.65 "Microsoft YaHei";background:#f1f5f6;color:#183543;margin:24px}
+h2{margin:0}p{color:#50636e}button,input{font:inherit;padding:6px 10px}
+button{background:#075e59;color:white;border:0;border-radius:5px;cursor:pointer}
+button:disabled{opacity:.44}main{display:grid;grid-template-columns:55% 45%;margin:18px 0}
+section{background:white;padding:16px;overflow:auto;height:49vh;border:1px solid #d5e0e4}
+img{width:100%}img.large{width:200%}input[type=text]{width:9em;border:1px solid #ccd6db}
+th{white-space:nowrap}td:first-child{color:#995000;min-width:6em}pre{white-space:pre-wrap;overflow-wrap:anywhere}
+input[type=text].uncertain{background:#fff2ce;border:2px solid #ab6008}
+th{position:sticky;top:0;background:white}
+</style>
+<h2>工资档案　单页复核</h2>
+<p>隔离测试 · 仅选择脱敏 PNG / JPEG，最大 12 MiB。关闭即清空。确认只保存到内存测试库。</p>
+<input id="file" type="file" accept="image/png,image/jpeg">
+<button id="read" disabled>离线识别</button> <button id="cancel" disabled>取消</button> <span id="status">请选择一页</span>
+<main><section>原图 · 点击放大或还原<img id="image" alt=""></section>
+<section>橙框为低置信字段，请逐项核对后更正<table id="grid"></table></section></main>
+<label><input type="checkbox" id="checked" disabled>我已对照原图复核本页</label>
+<button id="save" disabled>确认到测试库</button> <button id="query">查询已确认页</button>
+<pre id="history"></pre>
+<script src="ui.js"></script></html>
+
+

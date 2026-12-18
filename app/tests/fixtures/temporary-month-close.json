@@ -1,0 +1,55 @@
+{
+  "rowIndex": 1,
+  "name": "虚构临时甲",
+  "idCard": "TEMP-CLOSE-001",
+  "department": "测试组",
+  "jobTitle": "测试岗",
+  "businessType": "临聘",
+  "bankName": "测试银行",
+  "bankAccount": "TEST-ACCOUNT",
+  "taxIncomeCategory": "工资薪金",
+  "earnings": {
+    "basicSalary": 1000,
+    "allowance": 0,
+    "performance": 0,
+    "overtime": 0,
+    "otherSalary": 0,
+    "backPay": 100
+  },
+  "personalInsurance": {
+    "pension-enterprise": 80,
+    "medical-basic": 0,
+    "medical-large": 0,
+    "unemployment": 0,
+    "housing": 0
+  },
+  "employerInsurance": {
+    "pension-enterprise": 160,
+    "medical-basic": 0,
+    "medical-large": null,
+    "unemployment": 0,
+    "injury": 0,
+    "maternity": 0,
+    "housing": 0
+  },
+  "otherDeductions": {
+    "personalTax": 20,
+    "attendanceDeduction": 0,
+    "backDeduction": 30,
+    "otherDeduction": 0
+  },
+  "coverage": {
+    "medical": null,
+    "maternity": false,
+    "pension": true
+  },
+  "bases": {
+    "pension": 1000,
+    "medical": null,
+    "unemployment": 0,
+    "injury": 0,
+    "maternity": 0,
+    "housing": 0
+  },
+  "remark": "纯虚构生命周期样本"
+}

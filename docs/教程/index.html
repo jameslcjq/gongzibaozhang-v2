@@ -1,0 +1,1787 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="老九工资报账系统上手教程：工资报账、发票报账、差旅报账三个业务的可点击模拟。">
+<meta name="robots" content="noindex">
+<title>工资报账系统模拟器</title>
+<style>
+  /* ===== 页面外壳：跟随读者主题 ===== */
+  :root {
+    --ground: #eceff4;
+    --pg-surface: #ffffff;
+    --pg-ink: #141d2a;
+    --pg-ink-2: #4a5768;
+    --pg-ink-3: #7c8899;
+    --pg-line: #d4dae3;
+    --pg-line-2: #e6eaf0;
+    --pg-accent: #2f54eb;
+    --pg-accent-soft: #e7eefe;
+    --pg-warn: #a5342a;
+
+    --serif: "Noto Serif SC", "Songti SC", "SimSun", serif;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei",
+      "PingFang SC", "Hiragino Sans GB", sans-serif;
+    --mono: "IBM Plex Mono", ui-monospace, "Cascadia Mono", Consolas, monospace;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --ground: #11161e;
+      --pg-surface: #18202b;
+      --pg-ink: #e6ebf2;
+      --pg-ink-2: #a8b4c4;
+      --pg-ink-3: #77849a;
+      --pg-line: #2e3a49;
+      --pg-line-2: #232d3a;
+      --pg-accent: #7a97f0;
+      --pg-accent-soft: #1d2740;
+      --pg-warn: #e08476;
+    }
+  }
+
+  :root[data-theme="dark"] {
+    --ground: #11161e;
+    --pg-surface: #18202b;
+    --pg-ink: #e6ebf2;
+    --pg-ink-2: #a8b4c4;
+    --pg-ink-3: #77849a;
+    --pg-line: #2e3a49;
+    --pg-line-2: #232d3a;
+    --pg-accent: #7a97f0;
+    --pg-accent-soft: #1d2740;
+    --pg-warn: #e08476;
+  }
+
+  body {
+    margin: 0;
+    background: var(--ground);
+    color: var(--pg-ink);
+    font-family: var(--sans);
+    font-size: 15px;
+    line-height: 1.75;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .wrap { max-width: 1060px; margin: 0 auto; padding-inline: 20px; padding-block: 0 72px; }
+
+  .masthead {
+    display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px 14px;
+    padding-block: 26px 22px; border-bottom: 1px solid var(--pg-line);
+  }
+
+  .masthead__course {
+    font-family: var(--mono); font-size: 11px; letter-spacing: 0.14em;
+    text-transform: uppercase; color: var(--pg-ink-3);
+  }
+
+  .masthead__seg {
+    font-family: var(--mono); font-size: 11px; letter-spacing: 0.1em;
+    color: var(--pg-accent); padding: 2px 7px; border: 1px solid var(--pg-accent); border-radius: 2px;
+  }
+
+  h1 {
+    font-family: var(--serif); font-weight: 700; font-size: clamp(26px, 5vw, 34px);
+    line-height: 1.3; margin: 30px 0 0; text-wrap: balance;
+  }
+
+  .standfirst { margin: 14px 0 0; max-width: 40em; color: var(--pg-ink-2); font-size: 16px; }
+  .standfirst strong { color: var(--pg-ink); font-weight: 600; border-bottom: 2px solid var(--pg-accent-soft); }
+
+  /* 教程选择 */
+  .tours {
+    margin-top: 22px; display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+  }
+
+  .tour-btn {
+    font: inherit; font-size: 13px; padding: 7px 14px;
+    border: 1px solid var(--pg-line); border-radius: 20px;
+    background: var(--pg-surface); color: var(--pg-ink-2); cursor: pointer;
+    display: inline-flex; align-items: center; gap: 7px;
+  }
+
+  .tour-btn:hover { border-color: var(--pg-accent); color: var(--pg-accent); }
+
+  .tour-btn[aria-pressed="true"] {
+    background: var(--pg-accent-soft); border-color: var(--pg-accent);
+    color: var(--pg-accent); font-weight: 600;
+  }
+
+  .tour-btn__done {
+    font-family: var(--mono); font-size: 10px; color: #16a34a;
+    border: 1px solid currentColor; border-radius: 8px; padding: 0 5px; line-height: 15px;
+  }
+
+  .tour-btn:focus-visible, .restart:focus-visible { outline: 2px solid var(--pg-accent); outline-offset: 2px; }
+
+  /* 教练条 */
+  .coach {
+    margin-top: 14px; display: flex; gap: 12px; align-items: flex-start;
+    background: var(--pg-surface); border: 1px solid var(--pg-line);
+    border-left: 3px solid var(--pg-accent); border-radius: 4px 4px 0 0; padding: 13px 16px;
+  }
+
+  .coach[data-tone="warn"] { border-left-color: var(--pg-warn); }
+  .coach[data-tone="done"] { border-left-color: #16a34a; }
+
+  .coach__step {
+    flex: none; font-family: var(--mono); font-size: 11px; letter-spacing: 0.06em;
+    color: var(--pg-ink-3); padding-top: 2px; white-space: nowrap;
+  }
+
+  .coach__text { margin: 0; font-size: 14.5px; color: var(--pg-ink-2); }
+  .coach__text b { color: var(--pg-ink); font-weight: 600; }
+  .coach[data-tone="warn"] .coach__text b { color: var(--pg-warn); }
+
+  /* ===== 模拟窗口：用真软件自己的 token ===== */
+  .sim {
+    --bg: #f5f7fb; --surface: #ffffff; --surface-2: #fafbff;
+    --border: #e5e7eb; --border-strong: #d1d5db;
+    --text: #1f2937; --text-2: #374151; --text-3: #6b7280; --text-muted: #9ca3af;
+    --primary: #2f54eb; --primary-hover: #1d39c4; --primary-soft: #e7eefe;
+    --primary-soft-2: #d6e4ff; --primary-text: #2f6fed;
+    --success: #16a34a; --success-soft: #f0fdf4;
+    --warn: #d97706; --warn-soft: #fffbeb;
+    --danger: #dc2626; --danger-soft: #fef2f2;
+    --radius: 6px; --radius-sm: 4px;
+
+    border: 1px solid var(--pg-line); border-top: 0; border-radius: 0 0 4px 4px;
+    overflow: hidden; background: var(--bg); color: var(--text);
+  }
+
+  .sim__chrome {
+    display: flex; align-items: center; gap: 8px; padding: 7px 12px;
+    background: #e8eaf0; border-bottom: 1px solid var(--pg-line); font-size: 12px; color: #6b7280;
+  }
+
+  .sim__dots { display: flex; gap: 5px; }
+  .sim__dot { width: 9px; height: 9px; border-radius: 50%; background: #c3c8d2; }
+  .sim__title { font-size: 11.5px; }
+  .sim__scroll { overflow-x: auto; }
+  .sim__view { min-width: 1020px; position: relative; }
+
+  .msgs {
+    position: absolute; top: 12px; left: 50%; transform: translateX(-50%); z-index: 60;
+    display: flex; flex-direction: column; gap: 8px;
+    width: min(620px, calc(100% - 24px)); pointer-events: none;
+  }
+
+  .msg {
+    padding: 9px 14px; border-radius: var(--radius-sm); font-size: 13px; border: 1px solid;
+    background: #fff; animation: msgin 0.28s ease both; box-shadow: 0 4px 12px rgba(16, 24, 40, 0.1);
+  }
+
+  @keyframes msgin { from { opacity: 0; transform: translateY(-12px); } to { opacity: 1; transform: none; } }
+
+  .msg--warning { background: var(--warn-soft); border-color: #fde68a; color: #b45309; }
+  .msg--error { background: var(--danger-soft); border-color: #fecaca; color: var(--danger); }
+  .msg--success { background: var(--success-soft); border-color: #bbf7d0; color: var(--success); }
+  .msg--info { background: #f3f4f6; border-color: var(--border); color: var(--text-3); }
+
+  /* 登录 */
+  .login {
+    min-height: 470px; display: grid; place-items: center; padding: 40px 16px;
+    background: linear-gradient(180deg, rgba(47, 84, 235, 0.92) 0%, rgba(30, 58, 138, 0.96) 100%);
+  }
+
+  .login-card {
+    width: 360px; max-width: 100%; padding: 30px 32px 24px; background: var(--surface);
+    border: 1px solid var(--border); border-radius: 6px; box-shadow: 0 16px 38px rgba(15, 23, 42, 0.24);
+  }
+
+  .login-header { text-align: center; margin-bottom: 24px; }
+
+  .login-mark {
+    width: 42px; height: 42px; margin: 0 auto 10px; display: grid; place-items: center;
+    border-radius: 8px; background: var(--primary); color: #fff; font-weight: 700; font-size: 18px;
+  }
+
+  .login-header h1 { font-family: var(--sans); font-size: 19px; font-weight: 600; margin: 0; color: var(--text); }
+  .login-header p { margin: 4px 0 0; font-size: 12.5px; color: var(--text-3); }
+
+  .field { margin-bottom: 14px; }
+  .field label { display: block; font-size: 12.5px; color: var(--text-2); margin-bottom: 5px; }
+
+  .field input {
+    width: 100%; box-sizing: border-box; font: inherit; font-size: 13px; padding: 8px 11px;
+    border: 1px solid var(--border-strong); border-radius: var(--radius-sm); color: var(--text); background: #fff;
+  }
+
+  .login-remember {
+    font-size: 12.5px; color: var(--text-2); display: flex; gap: 6px;
+    align-items: center; margin-bottom: 16px;
+  }
+
+  .login-button {
+    width: 100%; font: inherit; font-size: 14px; padding: 9px; border: 0;
+    border-radius: var(--radius-sm); background: var(--primary); color: #fff; cursor: pointer;
+  }
+
+  .login-button:hover { background: var(--primary-hover); }
+  .login-footer { margin-top: 20px; text-align: center; font-size: 11.5px; color: var(--text-muted); line-height: 1.9; }
+  .login-footer p { margin: 0; }
+
+  /* 主外壳 */
+  .md-topbar { display: flex; align-items: center; height: 52px; padding: 0 16px; background: #2f54eb; color: #fff; }
+  .md-brand { display: flex; align-items: center; gap: 10px; min-width: 168px; }
+
+  .md-brand-mark {
+    display: grid; place-items: center; width: 28px; height: 28px; border-radius: 5px;
+    background: rgba(255, 255, 255, 0.22); font-weight: 700; font-size: 13px;
+  }
+
+  .md-brand-text { display: flex; flex-direction: column; line-height: 1.3; }
+  .md-brand-text strong { font-size: 14px; font-weight: 600; letter-spacing: -0.01em; }
+  .md-brand-text small { font-size: 11.5px; color: rgba(255, 255, 255, 0.65); font-family: var(--mono); }
+
+  .md-modules { display: flex; flex: 1; align-items: stretch; padding: 0 12px; height: 52px; }
+
+  .md-module-tab {
+    display: inline-flex; align-items: center; padding: 0 15px; height: 100%;
+    background: transparent; border: 0; border-bottom: 2px solid transparent;
+    color: rgba(255, 255, 255, 0.72); font: inherit; font-size: 13px; cursor: pointer;
+    white-space: nowrap; transition: color 0.12s;
+  }
+
+  .md-module-tab:hover { color: #fff; }
+  .md-module-tab.active { color: #fff; font-weight: 600; border-bottom-color: #fff; }
+  .md-module-tab.is-next { animation: tabpulse 1.7s ease-out infinite; border-radius: 3px 3px 0 0; }
+
+  @keyframes tabpulse {
+    0%, 100% { background: rgba(255, 255, 255, 0); }
+    50% { background: rgba(255, 255, 255, 0.22); }
+  }
+
+  .md-topbar-actions { display: flex; align-items: center; gap: 10px; }
+  .md-current-user { font-size: 12.5px; color: rgba(255, 255, 255, 0.9); white-space: nowrap; }
+  .md-copyright { font-size: 11px; color: rgba(255, 255, 255, 0.55); white-space: nowrap; }
+
+  .md-tool-btn {
+    display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 10px;
+    border: 1px solid rgba(255, 255, 255, 0.28); border-radius: var(--radius);
+    background: rgba(255, 255, 255, 0.1); color: rgba(255, 255, 255, 0.88);
+    cursor: pointer; font: inherit; font-size: 12.5px; line-height: 1; white-space: nowrap;
+  }
+
+  .md-tool-btn:hover { background: rgba(255, 255, 255, 0.18); color: #fff; }
+
+  .md-main { display: flex; min-height: 470px; background: var(--bg); }
+
+  .md-sidebar { flex: 0 0 200px; border-right: 1px solid var(--border); background: var(--surface); padding: 8px 0; }
+
+  .md-sidebar-item {
+    display: flex; align-items: center; gap: 8px; padding: 9px 14px; color: var(--text-2);
+    cursor: pointer; font-size: 13px; user-select: none; border-left: 3px solid transparent;
+    background: none; border-top: 0; border-right: 0; border-bottom: 0; width: 100%;
+    text-align: left; font-family: inherit;
+  }
+
+  .md-sidebar-item:hover { background: var(--surface-2); color: var(--text); }
+
+  .md-sidebar-item.active {
+    background: var(--primary-soft); color: var(--primary-text);
+    font-weight: 500; border-left-color: var(--primary);
+  }
+
+  .md-sidebar-item.is-next { animation: sidepulse 1.7s ease-out infinite; }
+
+  @keyframes sidepulse {
+    0%, 100% { background: transparent; }
+    50% { background: var(--primary-soft-2); }
+  }
+
+  .md-sidebar-spacer { height: 12px; }
+  .md-sidebar-ico { width: 14px; height: 14px; flex: none; opacity: 0.6; }
+  .md-sidebar-item.active .md-sidebar-ico { opacity: 1; }
+
+  .md-content { flex: 1; min-width: 0; background: var(--surface); position: relative; }
+
+  .md-empty-main {
+    display: grid; place-content: center; justify-items: center; gap: 6px; min-height: 470px;
+    color: var(--text-muted); font-size: 13px; text-align: center; padding: 20px;
+  }
+
+  .md-empty-main strong { color: var(--text-3); font-size: 14px; font-weight: 600; }
+
+  .md-pivot-tabs { display: flex; border-bottom: 1px solid var(--border); padding: 0 12px; }
+
+  .md-pivot-tab {
+    font: inherit; font-size: 13px; padding: 10px 14px; background: none; border: 0;
+    border-bottom: 2px solid transparent; color: var(--text-2); cursor: pointer; margin-bottom: -1px;
+  }
+
+  .md-pivot-tab.active { color: var(--primary-text); border-bottom-color: var(--primary); font-weight: 500; }
+
+  /* 页面内控件 */
+  .page { padding: 12px; }
+
+  .page-head {
+    display: flex; flex-wrap: wrap; gap: 10px; align-items: flex-start;
+    justify-content: space-between; margin-bottom: 12px;
+  }
+
+  .page-head h2 {
+    font-family: var(--sans); font-size: 17px; font-weight: 600; margin: 0;
+    color: var(--text); border: 0; padding: 0;
+  }
+
+  .page-head p { margin: 2px 0 0; font-size: 11.5px; color: var(--text-muted); font-family: var(--mono); }
+  .head-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+
+  .toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 10px; }
+
+  .btn {
+    font: inherit; font-size: 12.5px; line-height: 1; padding: 7px 12px;
+    border: 1px solid var(--border-strong); border-radius: var(--radius-sm);
+    background: #fff; color: var(--text-2); cursor: pointer; white-space: nowrap;
+    transition: background 0.12s, border-color 0.12s, color 0.12s;
+  }
+
+  .btn:hover { color: var(--primary-text); border-color: var(--primary); background: var(--primary-soft); }
+  .btn--primary { background: var(--primary); border-color: var(--primary); color: #fff; }
+  .btn--primary:hover { background: var(--primary-hover); border-color: var(--primary-hover); color: #fff; }
+  .btn--success { background: var(--success); border-color: var(--success); color: #fff; }
+  .btn--success:hover { background: #15803d; border-color: #15803d; color: #fff; }
+  .btn--danger { background: var(--danger); border-color: var(--danger); color: #fff; }
+  .btn--danger:hover { background: #b91c1c; border-color: #b91c1c; color: #fff; }
+  .btn[disabled] { opacity: 0.5; cursor: not-allowed; }
+  .btn[disabled]:hover { background: #fff; color: var(--text-2); border-color: var(--border-strong); }
+  .btn--primary[disabled]:hover { background: var(--primary); color: #fff; border-color: var(--primary); }
+  .btn:focus-visible { outline: 2px solid var(--primary); outline-offset: 1px; }
+
+  .btn.is-next, .check.is-next {
+    box-shadow: 0 0 0 0 rgba(47, 84, 235, 0.5); animation: pulse 1.7s ease-out infinite;
+  }
+
+  @keyframes pulse {
+    70% { box-shadow: 0 0 0 7px rgba(47, 84, 235, 0); }
+    100% { box-shadow: 0 0 0 0 rgba(47, 84, 235, 0); }
+  }
+
+  .input {
+    font: inherit; font-size: 12.5px; padding: 7px 10px; border: 1px solid var(--border-strong);
+    border-radius: var(--radius-sm); color: var(--text-2); background: #fff; width: 170px;
+  }
+
+  .input::placeholder { color: var(--text-muted); }
+
+  table.tbl { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+
+  table.tbl th {
+    background: var(--surface-2); color: var(--text-3); font-weight: 600; text-align: left;
+    padding: 8px; border-bottom: 1px solid var(--border); white-space: nowrap;
+  }
+
+  table.tbl td { padding: 8px; border-bottom: 1px solid var(--border); color: var(--text-2); }
+  table.tbl tbody tr:hover td { background: var(--surface-2); }
+  table.tbl tr.is-picked td { background: var(--primary-soft); }
+  table.tbl tr.is-picked:hover td { background: var(--primary-soft-2); }
+  table.tbl .num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  table.tbl .strong { color: var(--text); font-weight: 500; }
+
+  .check {
+    width: 14px; height: 14px; border: 1px solid var(--border-strong); border-radius: 2px;
+    background: #fff; display: inline-grid; place-items: center; cursor: pointer; padding: 0; vertical-align: middle;
+  }
+
+  .check[aria-checked="true"] { background: var(--primary); border-color: var(--primary); }
+  .check svg { display: block; opacity: 0; }
+  .check[aria-checked="true"] svg { opacity: 1; }
+
+  .tag {
+    display: inline-block; font-size: 11px; line-height: 18px; padding: 0 7px; border-radius: 3px;
+    background: var(--primary-soft); color: var(--primary-text);
+    border: 1px solid var(--primary-soft-2); white-space: nowrap;
+  }
+
+  .tag--empty { background: var(--danger-soft); color: var(--danger); border-color: #fecaca; }
+  .tag--info { background: #f3f4f6; color: var(--text-3); border-color: var(--border); }
+  .tag--ok { background: var(--success-soft); color: var(--success); border-color: #bbf7d0; }
+  .tag--warn { background: var(--warn-soft); color: #b45309; border-color: #fde68a; }
+
+  .sel {
+    font: inherit; font-size: 12.5px; padding: 6px 8px; border: 1px solid var(--border-strong);
+    border-radius: var(--radius-sm); color: var(--text-2); background: #fff; max-width: 190px;
+  }
+
+  .sel.is-empty { border-color: var(--danger); }
+  .sel.is-next { animation: pulse 1.7s ease-out infinite; }
+
+  .batch-bar {
+    display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 10px;
+    padding: 8px 12px; background: var(--primary-soft); border: 1px solid var(--primary-soft-2);
+    border-radius: var(--radius-sm); font-size: 12.5px; color: var(--text-2);
+  }
+
+  .batch-bar b { color: var(--text); }
+
+  /* 工资报账：月份总览 + 源检测 */
+  .overview {
+    display: flex; flex-wrap: wrap; gap: 12px; align-items: stretch; margin-bottom: 12px;
+  }
+
+  .ov-card {
+    border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface-2);
+    padding: 10px 12px; font-size: 12.5px; color: var(--text-2); flex: 1 1 220px; min-width: 200px;
+  }
+
+  .ov-card strong { display: block; color: var(--text); font-size: 12.5px; margin-bottom: 7px; }
+
+  .ov-line { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+
+  .ov-stats { display: flex; gap: 18px; margin-top: 8px; }
+  .ov-stats span { display: flex; flex-direction: column; }
+  .ov-stats small { font-size: 11px; color: var(--text-muted); }
+  .ov-stats b { font-size: 15px; color: var(--text); font-variant-numeric: tabular-nums; }
+
+  .radio-group { display: inline-flex; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); overflow: hidden; }
+
+  .radio-btn {
+    font: inherit; font-size: 12px; padding: 5px 12px; border: 0; background: #fff;
+    color: var(--text-2); cursor: pointer;
+  }
+
+  .radio-btn + .radio-btn { border-left: 1px solid var(--border-strong); }
+  .radio-btn[aria-pressed="true"] { background: var(--primary); color: #fff; }
+
+  .ov-note { margin: 7px 0 0; font-size: 11.5px; color: var(--text-muted); line-height: 1.6; }
+
+  /* 源文件行 monthly-grid */
+  .monthly-grid {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+    gap: 10px; margin-bottom: 12px;
+  }
+
+  .file-row {
+    display: flex; gap: 10px; align-items: flex-start; padding: 10px 12px;
+    border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface-2);
+  }
+
+  .file-row.missing { border-color: #fde68a; background: var(--warn-soft); }
+
+  .file-icon {
+    flex: none; width: 22px; height: 22px; border-radius: 50%; display: grid; place-items: center;
+    background: var(--success); color: #fff; font-size: 12px; font-weight: 700; margin-top: 1px;
+  }
+
+  .file-row.missing .file-icon { background: var(--warn); }
+  .file-main { min-width: 0; }
+
+  .file-label { font-size: 12.5px; color: var(--text); font-weight: 600; display: flex; gap: 6px; align-items: center; }
+
+  .file-label .req, .file-label .opt {
+    font-size: 10px; font-weight: 500; padding: 0 5px; line-height: 15px; border-radius: 3px; border: 1px solid;
+  }
+
+  .file-label .req { color: var(--danger); border-color: #fecaca; background: var(--danger-soft); }
+  .file-label .opt { color: var(--text-muted); border-color: var(--border); background: #fff; }
+  .file-name { font-family: var(--mono); font-size: 10.5px; color: var(--text-3); margin-top: 2px; word-break: break-all; }
+  .file-hint { font-size: 11.5px; color: var(--text-muted); margin-top: 3px; line-height: 1.55; }
+
+  /* 处理结果面板 */
+  .result-panel {
+    border: 1px solid var(--border); border-left: 3px solid var(--success);
+    border-radius: var(--radius); background: var(--surface-2); padding: 11px 13px; margin-bottom: 12px;
+  }
+
+  .result-panel.blocked { border-left-color: var(--warn); background: var(--warn-soft); }
+
+  .result-title {
+    font-size: 13px; font-weight: 600; color: var(--text);
+    display: flex; flex-wrap: wrap; gap: 8px; align-items: baseline; justify-content: space-between;
+  }
+
+  .result-when { font-family: var(--mono); font-size: 11px; color: var(--text-muted); font-weight: 400; }
+
+  .result-lines {
+    display: flex; flex-wrap: wrap; gap: 6px 20px; margin-top: 7px;
+    font-size: 12px; color: var(--text-3);
+  }
+
+  .result-lines b { color: var(--text); font-variant-numeric: tabular-nums; }
+  .result-warn { margin-top: 8px; font-size: 12.5px; color: #b45309; }
+  .result-ok { margin-top: 8px; font-size: 12.5px; color: var(--success); }
+
+  /* 历史面板 */
+  .history-panel { margin-bottom: 12px; }
+  .history-head { font-size: 13px; font-weight: 600; color: var(--text); margin-bottom: 7px; }
+  .history-actions { display: flex; flex-wrap: wrap; gap: 5px; }
+  .history-actions .btn { padding: 4px 8px; font-size: 11.5px; }
+
+  /* 报表视图 */
+  .report-view { border: 1px solid var(--border); border-radius: var(--radius); background: #fff; }
+
+  .report-toolbar { padding: 10px 12px 0; border-bottom: 1px solid var(--border); }
+
+  .report-title-row {
+    display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: baseline; margin-bottom: 8px;
+  }
+
+  .report-title-row strong { font-size: 13.5px; color: var(--text); }
+  .rp-sub { font-family: var(--mono); font-size: 10.5px; color: var(--text-muted); }
+  .rp-tabs { display: flex; flex-wrap: wrap; }
+
+  .rp-tab {
+    font: inherit; font-size: 12.5px; padding: 7px 13px; background: none; border: 0;
+    border-bottom: 2px solid transparent; color: var(--text-2); cursor: pointer; margin-bottom: -1px;
+  }
+
+  .rp-tab[aria-selected="true"] { color: var(--primary-text); border-bottom-color: var(--primary); font-weight: 600; }
+
+  .print-controls {
+    display: flex; flex-wrap: wrap; gap: 10px 18px; align-items: center;
+    padding: 10px 12px; border-bottom: 1px solid var(--border); background: var(--surface-2);
+    font-size: 12px; color: var(--text-3);
+  }
+
+  .printer-selects, .report-offset-controls, .print-button-row {
+    display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+  }
+
+  .print-button-row { margin-left: auto; }
+  .print-controls label { display: inline-flex; gap: 5px; align-items: center; }
+  .input.mini { width: 54px; text-align: center; }
+  .rp-note { font-size: 11px; color: var(--text-muted); }
+
+  .print-area { padding: 14px; overflow-x: auto; }
+  .sheet-title { text-align: center; font-family: var(--serif); font-size: 15px; color: var(--text); margin-bottom: 10px; }
+  .sheet-more { text-align: center; color: var(--text-muted); font-size: 11.5px; }
+
+  .voucher-box { border: 1px solid var(--border-strong); border-radius: 2px; }
+
+  .voucher-row {
+    display: grid; grid-template-columns: 70px 1fr 70px 1fr; align-items: center;
+    font-size: 12.5px; border-bottom: 1px solid var(--border);
+  }
+
+  .voucher-row:last-child { border-bottom: 0; }
+
+  .voucher-row span {
+    padding: 8px; color: var(--text-muted); background: var(--surface-2);
+    border-right: 1px solid var(--border); font-size: 11.5px;
+  }
+
+  .voucher-row b { padding: 8px; color: var(--text); border-right: 1px solid var(--border); }
+  .voucher-row b:last-child { border-right: 0; }
+
+  /* 对话框 */
+  .overlay {
+    position: absolute; inset: 0; background: rgba(15, 23, 42, 0.45);
+    display: flex; align-items: flex-start; justify-content: center; padding: 20px 12px; z-index: 40;
+  }
+
+  .dialog {
+    background: #fff; border-radius: var(--radius); width: 100%; max-width: 860px;
+    box-shadow: 0 16px 38px rgba(15, 23, 42, 0.24); animation: dlg 0.22s ease both;
+    max-height: 100%; overflow-y: auto;
+  }
+
+  @keyframes dlg { from { opacity: 0; transform: translateY(-14px); } to { opacity: 1; transform: none; } }
+
+  .dialog--sm { max-width: 460px; }
+
+  .dialog__head {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 14px 16px 8px; position: sticky; top: 0; background: #fff;
+  }
+
+  .dialog__title { font-size: 15.5px; color: var(--text); font-weight: 600; }
+
+  .dialog__x {
+    font: inherit; font-size: 16px; line-height: 1; background: none; border: 0;
+    color: var(--text-muted); cursor: pointer; padding: 3px 5px; border-radius: 3px;
+  }
+
+  .dialog__x:hover { color: var(--danger); background: var(--danger-soft); }
+  .dialog__body { padding: 4px 16px 12px; }
+  .dialog__foot { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; padding: 4px 16px 16px; }
+
+  .summary-row {
+    display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: center;
+    font-size: 12.5px; color: var(--text-2); margin-bottom: 10px;
+  }
+
+  .summary-row b { color: var(--text); font-size: 13px; }
+
+  .tabs { display: flex; border-bottom: 1px solid var(--border); margin-bottom: 10px; }
+
+  .tab {
+    font: inherit; font-size: 13px; padding: 8px 14px; background: none; border: 0;
+    border-bottom: 2px solid transparent; color: var(--text-2); cursor: pointer; margin-bottom: -1px;
+  }
+
+  .tab[aria-selected="true"] { color: var(--primary-text); border-bottom-color: var(--primary); font-weight: 500; }
+
+  .paper {
+    border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 14px;
+    background: var(--surface-2); font-size: 12.5px; color: var(--text-2); min-height: 120px;
+  }
+
+  .paper__title { text-align: center; font-family: var(--serif); font-size: 15px; color: var(--text); margin-bottom: 4px; }
+
+  .paper__meta {
+    display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px; font-size: 11.5px;
+    color: var(--text-muted); border-bottom: 1px solid var(--border); padding-bottom: 6px; margin-bottom: 8px;
+  }
+
+  .paper__path { font-family: var(--mono); font-size: 11px; color: var(--text-muted); word-break: break-all; margin-top: 8px; }
+
+  .confirm-text { font-size: 13px; color: var(--text-2); margin: 6px 0 0; }
+  .confirm-text b { color: var(--danger); }
+
+  /* 底部 */
+  .simfoot {
+    display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between;
+    margin-top: 12px; font-size: 13px; color: var(--pg-ink-3);
+  }
+
+  .progress { display: flex; gap: 5px; flex-wrap: wrap; align-items: center; }
+
+  .pip {
+    font-family: var(--mono); font-size: 11px; padding: 2px 8px;
+    border: 1px solid var(--pg-line); border-radius: 10px; color: var(--pg-ink-3);
+  }
+
+  .pip[data-on="true"] { border-color: var(--pg-accent); color: var(--pg-accent); background: var(--pg-accent-soft); }
+
+  .restart {
+    font: inherit; font-size: 13px; background: none; border: 0; color: var(--pg-ink-3);
+    cursor: pointer; text-decoration: underline; text-underline-offset: 3px; padding: 4px;
+  }
+
+  .restart:hover { color: var(--pg-ink); }
+
+  h2 {
+    font-family: var(--serif); font-weight: 600; font-size: 20px; margin: 46px 0 0;
+    padding-bottom: 9px; border-bottom: 1px solid var(--pg-line);
+  }
+
+  .notes { list-style: none; margin: 0; padding: 0; }
+
+  .notes li {
+    padding: 17px 0; border-bottom: 1px solid var(--pg-line-2); display: grid;
+    grid-template-columns: 84px 1fr; gap: 4px 18px; align-items: baseline;
+  }
+
+  .notes__tag {
+    font-family: var(--mono); font-size: 10.5px; letter-spacing: 0.06em;
+    color: var(--pg-ink-3); text-transform: uppercase; padding-top: 3px;
+  }
+
+  .notes h3 { margin: 0; font-size: 15.5px; font-weight: 600; }
+  .notes p { grid-column: 2; margin: 5px 0 0; color: var(--pg-ink-2); font-size: 14.5px; max-width: 44em; }
+  .notes b { color: var(--pg-ink); }
+
+  @media (max-width: 680px) {
+    .notes li { grid-template-columns: 1fr; }
+    .notes p { grid-column: 1; }
+    .coach { flex-direction: column; gap: 4px; }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+    }
+  }
+</style>
+<style>img{max-width:100%}[hidden]{display:none!important}</style>
+</head>
+<body>
+
+<div class="wrap">
+  <header class="masthead">
+    <span class="masthead__course">工资报账系统 · 上手教程</span>
+    <span class="masthead__seg">模拟操作</span>
+  </header>
+
+  <h1>跟着点一遍</h1>
+
+  <p class="standfirst">
+    整个软件的模拟——登录、顶栏模块、左侧菜单都在。三个业务各有一条路可走，
+    <strong>按提示点就行，点错也没关系</strong>，它会弹出软件里真实的那条提示。
+    发票、人名、金额全是编的，动不了真实数据。
+  </p>
+
+  <div class="tours" id="tours" role="group" aria-label="选择要走的业务"></div>
+
+  <div class="coach" id="coach" data-tone="normal">
+    <span class="coach__step" id="coach-step">第 1 步</span>
+    <p class="coach__text" id="coach-text"></p>
+  </div>
+
+  <div class="sim">
+    <div class="sim__chrome">
+      <span class="sim__dots"><i class="sim__dot"></i><i class="sim__dot"></i><i class="sim__dot"></i></span>
+      <span class="sim__title" id="sim-title">老九工资报账系统</span>
+    </div>
+    <div class="sim__scroll">
+      <div class="sim__view" id="view">
+        <div class="msgs" id="msgs"></div>
+        <div id="screen"></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="simfoot">
+    <div class="progress" id="progress"></div>
+    <button class="restart" type="button" id="restart">从头再来</button>
+  </div>
+
+  <h2>三个业务各自的规矩</h2>
+
+  <ul class="notes">
+    <li>
+      <span class="notes__tag">发票</span>
+      <h3>「确认已生成并入库」才算报完</h3>
+      <p>
+        「生成报账表」只产出文件，数据库一个字没动，发票状态还是待报销。
+        你可能已经拿导入用表去门户报完了，但软件不知道。
+        <b>不点最后那一下，这批发票下次还会被勾进新批次。</b>
+        反过来说：已入库的发票再选会被直接拦下（「当前状态不是待报销」）——
+        <b>软件挡得住重复选，挡不住「门户报了而软件不知道」。</b>
+      </p>
+    </li>
+    <li>
+      <span class="notes__tag">发票</span>
+      <h3>缺科目生成不了，单次最多 100 行</h3>
+      <p>
+        少一行科目就停下，并指名道姓告诉你是哪张。超过 100 行要拆批次。
+        另外「本次报账金额」可以改小——这张发票会带着剩余金额继续留在待报列表里等下次，
+        <b>看到发票没消失，先看剩余可报。</b>
+      </p>
+    </li>
+    <li>
+      <span class="notes__tag">工资</span>
+      <h3>三个源文件里，只有社保是必办的</h3>
+      <p>
+        工资表和个税都标「可选」——<b>没有工资表就按本地在职/退休/其他三张表生成</b>，
+        有工资表则按 Excel 兼容模式校准。只有社保是「必办」：
+        缺它照样能生成，但那是<b>阶段结果，不能月结</b>，补上重新生成才能走到月结。
+      </p>
+    </li>
+    <li>
+      <span class="notes__tag">工资</span>
+      <h3>月结一步做三件事，做完这个月就封了</h3>
+      <p>
+        结转历史 → 归档报账文件 → 三张表推进到下月。顺序是定死的，
+        因为推进会把业务年月就地改写，先推进就找不回这个月了。
+        月结后该月不能再做工资报账；<b>要退回得走反月结，而月结后改过数据的话，反月结会被拒绝。</b>
+      </p>
+    </li>
+    <li>
+      <span class="notes__tag">差旅</span>
+      <h3>登记的主本在差旅系统，这里只是投影</h3>
+      <p>
+        差旅登记从差旅系统拉取，本地看到的是副本。所以有「测试连接」这一步——
+        拉不到就说明连不上，不是没数据。<b>删除也是删到服务端去的</b>，
+        而且已经进了有效报账批次的登记不许删。
+      </p>
+    </li>
+  </ul>
+</div>
+
+<script>
+  (function () {
+    // ===== 图标 =====
+    var ICO_TICKETS =
+      '<svg class="md-sidebar-ico" viewBox="0 0 1024 1024" fill="currentColor" aria-hidden="true">' +
+      '<path d="M192 128v768h640V128H192zm-32-64h704a32 32 0 0 1 32 32v832a32 32 0 0 1-32 32H160' +
+      'a32 32 0 0 1-32-32V96a32 32 0 0 1 32-32z"/>' +
+      '<path d="M288 264h448v56H288zm0 168h448v56H288zm0 168h288v56H288z"/></svg>';
+
+    var CHECK_SVG =
+      '<svg width="9" height="9" viewBox="0 0 10 10"><path d="M1 5.2 L3.7 8 L9 2.2" fill="none" ' +
+      'stroke="#fff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+
+    // ===== 导航地图（照搬真实结构）=====
+    var MODULES = [
+      { key: 'integration', label: '一体化系统', subs: null },
+      { key: 'integrated', label: '工资数据', subs: [
+        { key: 'active', label: '在职工资' },
+        { key: 'retired', label: '退休工资' },
+        { key: 'other', label: '其他工资' }
+      ] },
+      { key: 'payroll', label: '工资业务', subs: [
+        { key: 'monthly', label: '工资报账', tour: 'payroll' },
+        { key: 'performance', label: '绩效工资' },
+        { key: 'annualAdjustment', label: '社保个税' },
+        { key: 'township', label: '乡镇补贴' },
+        { gap: true },
+        { key: 'retiredHousingDetails', label: '退休人员明细导出' },
+        { key: 'retiredHousingAllowance', label: '退休新房补' },
+        { gap: true },
+        { key: 'annualReport', label: '工资年报' },
+        { gap: true },
+        { key: 'historySalary', label: '历史工资信息表' }
+      ] },
+      { key: 'reimbursement', label: '报账业务', subs: [
+        { key: 'invoice', label: '发票登记', tour: 'invoice' },
+        { key: 'archived', label: '已报发票' },
+        { key: 'travel', label: '差旅报账', tour: 'travel' },
+        { key: 'bank', label: '银行账号' },
+        { key: 'subject', label: '记账科目' }
+      ] },
+      { key: 'pivot', label: '统计分析', tabs: [
+        { key: 'reports', label: '统计报表' },
+        { key: 'pivot', label: '自定义透视' }
+      ] },
+      { key: 'hr', label: '人事管理', subs: [
+        { key: 'hrinfo', label: '人事信息' },
+        { key: 'teacher', label: '在编教职工基本信息' },
+        { key: 'edu', label: '教职工学历' },
+        { key: 'cert', label: '教职工教师资格' },
+        { key: 'teach', label: '教职工任教信息' },
+        { key: 'career', label: '教职工工作履历' },
+        { key: 'rank', label: '职级简历' }
+      ] }
+    ];
+
+    var TOURS = {
+      invoice: { label: '发票报账', module: 'reimbursement', sub: 'invoice',
+        stages: ['进报账业务', '勾选发票', '执行报账', '生成报账表', '确认入库'] },
+      payroll: { label: '工资报账', module: 'payroll', sub: 'monthly',
+        stages: ['进工资业务', '看源文件', '生成阶段结果', '补社保重生成', '月结'] },
+      travel: { label: '差旅报账', module: 'reimbursement', sub: 'travel',
+        stages: ['进差旅报账', '测试连接', '勾选登记', '配科目生成', '确认入库'] }
+    };
+
+    var SUBJECTS = ['办公费', '印刷费', '专用材料费', '设备购置费', '委托业务费', '维修（护）费'];
+    var TRAVEL_SUBJECTS = ['差旅费', '培训费', '工会经费'];
+    var TODAY = '2026-09-21';
+    var OUT_DIR = 'D:\\laojiu\\gzbz\\数据输出\\';
+
+    // 工资业务：结构、文件命名、人数量级照真实实例；单位与金额是编的。
+    var UNIT = { name: '沭阳县育才高级中学', code: '019901' };
+    var PAY = {
+      period: '2026-09', periodCn: '2026年09月', next: '2026-10',
+      runDate: '20260907', runStamp: '20260907164019',
+      archiveDir: 'D:\\laojiu\\gzbz\\工资数据\\2026-09',
+      watchDir: 'D:\\laojiu\\gzbz\\数据导入',
+      rows: { active: 240, retired: 0, other: 0 },
+      gross: 1986420, deduct: 412850, net: 1573570,
+      backpay: 6, insured: 240
+    };
+    // 源文件行：label / required / hint 全部照 fileRows 的真实定义
+    var PAY_SOURCES = [
+      { key: 'salary', label: '工资表 Excel', required: false,
+        name: '工资-' + UNIT.code + '-事业-20260907144015.xls',
+        hintOn: '检测到工资表，本月按 Excel 兼容模式校准本地工资数据',
+        hintOff: '未检测到工资表，本月按本地在职工资、退休工资、其他工资生成' },
+      { key: 'social', label: '社保未申报汇总', required: true,
+        name: '社保费未申报汇总信息.xls',
+        hintOn: '社保每月必办，已纳入本次最终候选结果',
+        hintOff: '社保每月必办；未补齐前只能生成阶段结果，不能月结' },
+      { key: 'tax', label: '个税计算表', required: false,
+        name: '202608_税款计算_工资薪金所得.xls',
+        hintOn: '个税文件按身份证匹配在职工资后写入当前启用字段',
+        hintOff: '未检测到个税文件，本月不写入个税字段' }
+    ];
+    // 报表页签：真实 sheet 名
+    var PAY_SHEETS = ['工资表', '报销凭证', '凭证', '补发工资', '保险导入'];
+    // 归档清单：命名规则 <类型>_<日期>_<原文件名>
+    var PAY_ARCHIVE = [
+      '社保_20260907_社保费未申报汇总信息.xls',
+      '个税_20260907_202608_税款计算_工资薪金所得.xls',
+      '保险导入_20260907_保险导入_20260907164019.xlsx',
+      '补发工资_20260907_补发工资_20260907164019.xls',
+      '凭证_20260907_凭证_20260907164019.xlsx',
+      '清单_20260907.json'
+    ];
+
+    var INVOICES = [
+      { id: 1, payee: '沭阳文具商行', type: '直接支付', subject: '办公费',
+        done: 0, left: 2480, total: 2480, summary: '办公用品', remark: '笔、本、文件夹' },
+      { id: 2, payee: '宿迁办公设备有限公司', type: '直接支付', subject: '',
+        done: 0, left: 860, total: 860, summary: '打印耗材', remark: '硒鼓 2 支' },
+      { id: 3, payee: '××科技有限公司', type: '直接支付', subject: '委托业务费',
+        done: 2000, left: 3000, total: 5000, summary: '教学软件服务', remark: '年度服务费' },
+      { id: 4, payee: '××家具厂', type: '公务卡', subject: '设备购置费',
+        done: 0, left: 12600, total: 12600, summary: '会议室桌椅', remark: '桌 12 椅 40' }
+    ];
+    var INV_BATCH = '2026092103';
+
+    var TRAVELS = [
+      { id: 1, no: 'CL2026090012', name: '王建国', dept: '教导处', days: '09-03 至 09-05',
+        amount: 1860, subject: '差旅费' },
+      { id: 2, no: 'CL2026090015', name: '李玉梅', dept: '总务处', days: '09-08 至 09-09',
+        amount: 740, subject: '' },
+      { id: 3, no: 'CL2026090021', name: '陈志强', dept: '教科室', days: '09-14 至 09-17',
+        amount: 3250, subject: '培训费' }
+    ];
+    var TRV_BATCH = '2026092104';
+
+    // ===== 状态 =====
+    var S = {};
+    function reset() {
+      S = {
+        screen: 'login',
+        module: 'payroll',
+        sub: { integrated: 'active', payroll: 'monthly', reimbursement: 'invoice', hr: 'hrinfo' },
+        pivotTab: 'reports',
+        inv: { picked: {}, subjects: {}, dialog: false, generated: false, filed: false, abandoned: false, tab: 'detail' },
+        pay: { socialReady: false, staged: false, full: false, archived: false, confirm: false,
+               sheet: '工资表', taxField: 'tax1' },
+        trv: { connected: false, picked: {}, subjects: {}, dialog: false, generated: false, filed: false }
+      };
+      INVOICES.forEach(function (i) { S.inv.subjects[i.id] = i.subject; });
+      TRAVELS.forEach(function (t) { S.trv.subjects[t.id] = t.subject; });
+    }
+    reset();
+
+    var screenEl = document.getElementById('screen');
+    var msgs = document.getElementById('msgs');
+    var coach = document.getElementById('coach');
+    var coachStep = document.getElementById('coach-step');
+    var coachText = document.getElementById('coach-text');
+    var progress = document.getElementById('progress');
+    var simTitle = document.getElementById('sim-title');
+    var toursEl = document.getElementById('tours');
+
+    function money(n) {
+      return '¥' + Number(n).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    }
+    function esc(s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;'); }
+
+    function message(type, text) {
+      var el = document.createElement('div');
+      el.className = 'msg msg--' + type;
+      el.textContent = text;
+      msgs.appendChild(el);
+      window.setTimeout(function () {
+        el.style.transition = 'opacity .3s';
+        el.style.opacity = '0';
+        window.setTimeout(function () { el.remove(); }, 320);
+      }, 4600);
+    }
+
+    // 当前停在哪条教程路径上
+    function currentTour() {
+      if (S.screen !== 'app') return null;
+      var mod = MODULES.filter(function (m) { return m.key === S.module; })[0];
+      if (!mod || !mod.subs) return null;
+      var cur = mod.subs.filter(function (s) { return s.key === S.sub[mod.key]; })[0];
+      return cur && cur.tour ? cur.tour : null;
+    }
+
+    // 目标路径：用户选的，或第一条没走完的
+    var wanted = 'invoice';
+    function tourDone(k) {
+      if (k === 'invoice') return S.inv.filed || S.inv.abandoned;
+      if (k === 'payroll') return S.pay.archived;
+      if (k === 'travel') return S.trv.filed;
+      return false;
+    }
+
+    // ===== 发票报账 =====
+    function invPicked() { return INVOICES.filter(function (i) { return S.inv.picked[i.id]; }); }
+    function invTotal() { return invPicked().reduce(function (s, i) { return s + i.left; }, 0); }
+    function invMissing() { return invPicked().filter(function (i) { return !S.inv.subjects[i.id]; })[0]; }
+
+    function invoicePage() {
+      var n = invPicked().length;
+      var rows = INVOICES.filter(function (inv) { return !(S.inv.filed && S.inv.picked[inv.id]); })
+        .map(function (inv) {
+          var needNext = wanted === 'invoice' && !S.inv.dialog && !S.inv.filed && !S.inv.abandoned &&
+            n < 2 && (inv.id === 1 || inv.id === 2) && !S.inv.picked[inv.id];
+          var subj = inv.subject
+            ? '<span class="tag">' + inv.subject + '</span>'
+            : '<span class="tag tag--empty">未设置</span>';
+          return '<tr class="' + (S.inv.picked[inv.id] && !S.inv.filed ? 'is-picked' : '') + '">' +
+            '<td><button class="check' + (needNext ? ' is-next' : '') + '" type="button" role="checkbox" ' +
+            'aria-checked="' + (S.inv.picked[inv.id] ? 'true' : 'false') + '" ' +
+            'aria-label="选择 ' + esc(inv.payee) + '" data-invpick="' + inv.id + '">' + CHECK_SVG + '</button></td>' +
+            '<td class="strong">' + esc(inv.payee) + '</td>' +
+            '<td><span class="tag tag--info">' + inv.type + '</span></td>' +
+            '<td>' + subj + '</td>' +
+            '<td class="num">' + (inv.done ? money(inv.done) : '—') + '</td>' +
+            '<td class="num strong">' + money(inv.left) + '</td>' +
+            '<td class="num">' + money(inv.total) + '</td>' +
+            '<td>' + esc(inv.summary) + '</td><td>' + esc(inv.remark) + '</td></tr>';
+        }).join('');
+
+      var bar = (n > 0 && !S.inv.filed)
+        ? '<div class="batch-bar"><span>已选 <b>' + n + '</b> 张，合计 <b>' + money(invTotal()) + '</b></span>' +
+          '<button class="btn btn--primary' + (wanted === 'invoice' && n >= 2 && !S.inv.dialog ? ' is-next' : '') +
+          '" type="button" id="inv-go">执行报账</button>' +
+          '<button class="btn btn--danger" type="button" data-noop="1">批量删除</button></div>'
+        : '';
+
+      return '<div class="page">' +
+        '<div class="toolbar">' +
+        '<button class="btn btn--success" type="button" data-noop="1">新增发票</button>' +
+        '<input class="input" placeholder="发票号 / 收款人" readonly>' +
+        '<button class="btn btn--primary" type="button" data-noop="1">搜索</button>' +
+        '<button class="btn" type="button" data-noop="1">刷新</button>' +
+        '<button class="btn" type="button" data-noop="1">同步扫码发票</button>' +
+        '<button class="btn" type="button" data-noop="1">扫码账号</button>' +
+        '<button class="btn" type="button" data-noop="1">重置</button></div>' + bar +
+        '<table class="tbl"><thead><tr>' +
+        '<th style="width:34px"></th><th>实际收款人</th><th>收款类型</th><th>记账科目</th>' +
+        '<th class="num">累计已报</th><th class="num">剩余可报</th><th class="num">支付总额</th>' +
+        '<th>摘要</th><th>发票内容</th></tr></thead><tbody>' + rows + '</tbody></table></div>';
+    }
+
+    function invoiceDialog() {
+      if (!S.inv.dialog) return '';
+      var body, foot;
+      if (!S.inv.generated) {
+        var rows = invPicked().map(function (inv, idx) {
+          var miss = !S.inv.subjects[inv.id];
+          var opts = ['<option value="">请选择</option>'].concat(SUBJECTS.map(function (s) {
+            return '<option value="' + s + '"' + (S.inv.subjects[inv.id] === s ? ' selected' : '') + '>' + s + '</option>';
+          })).join('');
+          return '<tr><td>' + (idx + 1) + '</td><td class="strong">' + esc(inv.payee) + '</td>' +
+            '<td><select class="sel' + (miss ? ' is-empty is-next' : '') + '" data-invsubject="' + inv.id + '">' +
+            opts + '</select></td><td>' + esc(inv.summary) + '</td>' +
+            '<td class="num">' + (inv.done ? money(inv.done) : '—') + '</td>' +
+            '<td class="num">' + money(inv.left) + '</td>' +
+            '<td class="num strong">' + money(inv.left) + '</td></tr>';
+        }).join('');
+        body = '<div class="summary-row"><span>本次选择 ' + invPicked().length + ' 张</span>' +
+          '<b>合计 ' + money(invTotal()) + '</b><span>报账日期</span>' +
+          '<input class="input" style="width:130px" value="' + TODAY + '" readonly></div>' +
+          '<table class="tbl"><thead><tr><th style="width:44px">序号</th><th>收款人</th>' +
+          '<th style="min-width:150px">记账科目</th><th>摘要</th><th class="num">累计已报</th>' +
+          '<th class="num">剩余可报</th><th class="num">本次报账金额</th></tr></thead>' +
+          '<tbody>' + rows + '</tbody></table>';
+        foot = '<button class="btn" type="button" id="inv-cancel">取消</button>' +
+          '<button class="btn btn--primary" type="button" id="inv-gen">生成报账表</button>';
+      } else {
+        var detail = invPicked().map(function (inv, idx) {
+          return '<tr><td>' + (idx + 1) + '</td><td class="strong">' + esc(inv.payee) + '</td>' +
+            '<td>' + S.inv.subjects[inv.id] + '</td><td>' + esc(inv.summary) + '</td>' +
+            '<td class="num strong">' + money(inv.left) + '</td></tr>';
+        }).join('');
+        var panes = {
+          detail: '<div class="paper"><div class="paper__title">报账明细表</div>' +
+            '<div class="paper__meta"><span>批次 ' + INV_BATCH + '</span><span>日期 ' + TODAY + '</span>' +
+            '<span>合计 ' + money(invTotal()) + '</span></div>' +
+            '<table class="tbl"><thead><tr><th style="width:40px">序</th><th>收款人</th><th>科目</th>' +
+            '<th>摘要</th><th class="num">金额</th></tr></thead><tbody>' + detail + '</tbody></table></div>',
+          voucher: '<div class="paper"><div class="paper__title">报 销 凭 证</div>' +
+            '<div class="paper__meta"><span>批次 ' + INV_BATCH + '</span><span>' + TODAY + '</span></div>' +
+            '<p style="margin:0 0 6px">附单据 ' + invPicked().length + ' 张，金额合计 ' + money(invTotal()) + '。</p>' +
+            '<p style="margin:0;color:#9ca3af">打印后与发票原件一并粘贴报送。</p></div>',
+          import: '<div class="paper"><div class="paper__title">导入用表</div>' +
+            '<div class="paper__meta"><span>供一体化门户导入</span><span>' + invPicked().length + ' 行</span></div>' +
+            '<p style="margin:0">这个文件是拿去门户导入的。<b>导完要回来点「确认已生成并入库」。</b></p>' +
+            '<div class="paper__path">' + OUT_DIR + '报账导入表_' + INV_BATCH + '.xls</div></div>'
+        };
+        body = '<div class="tabs" role="tablist">' +
+          ['detail:报账明细', 'voucher:报销凭证', 'import:导入用'].map(function (t) {
+            var k = t.split(':')[0];
+            return '<button class="tab" role="tab" data-invtab="' + k + '" aria-selected="' +
+              (S.inv.tab === k) + '">' + t.split(':')[1] + '</button>';
+          }).join('') + '</div>' + panes[S.inv.tab];
+        foot = '<button class="btn btn--success" type="button" data-noop="1">打开导入表</button>' +
+          '<button class="btn btn--primary is-next" type="button" id="inv-confirm">确认已生成并入库</button>';
+      }
+      return dialogShell('执行报账', body, foot, 'inv-x');
+    }
+
+    // ===== 工资报账 =====
+    function payrollPage() {
+      var P = S.pay;
+      var has = function (k) { return k === 'social' ? P.socialReady : true; };
+
+      // —— 源文件行（monthly-grid）——
+      var srcs = PAY_SOURCES.map(function (s) {
+        var ok = has(s.key);
+        return '<div class="file-row' + (ok ? '' : ' missing') + '">' +
+          '<div class="file-icon">' + (ok ? '✓' : '!') + '</div>' +
+          '<div class="file-main">' +
+          '<div class="file-label">' + s.label +
+          (s.required ? '<span class="req">必办</span>' : '<span class="opt">可选</span>') + '</div>' +
+          '<div class="file-name">' + (ok ? s.name : '未检测到') + '</div>' +
+          '<div class="file-hint">' + (ok ? s.hintOn : s.hintOff) + '</div>' +
+          '</div></div>';
+      }).join('');
+
+      // —— 处理结果面板 ——
+      var resultPanel = '';
+      if (P.staged || P.full) {
+        var blocked = P.staged && !P.full;
+        resultPanel = '<div class="result-panel' + (blocked ? ' blocked' : '') + '">' +
+          '<div class="result-title">' + (blocked ? '阶段结果（不能月结）' : '本月最终候选结果') +
+          '<span class="result-when">' + PAY.periodCn + ' · 生成于 ' + TODAY + '</span></div>' +
+          '<div class="result-lines">' +
+          '<span>在职工资 <b>' + PAY.rows.active + '</b> 人</span>' +
+          '<span>退休工资 <b>' + PAY.rows.retired + '</b> 人</span>' +
+          '<span>其他工资 <b>' + PAY.rows.other + '</b> 人</span>' +
+          '<span>应发合计 <b>' + money(PAY.gross) + '</b></span>' +
+          '<span>社保个税 <b>' + (P.full ? money(PAY.deduct) : '—') + '</b></span>' +
+          '<span>实发合计 <b>' + (P.full ? money(PAY.net) : '—') + '</b></span>' +
+          '</div>' +
+          (blocked
+            ? '<div class="result-warn">社保每月必办；未补齐前只能生成阶段结果，不能月结</div>'
+            : '<div class="result-ok">工资表、报销凭证、凭证、补发工资、保险导入 均已产出</div>') +
+          '</div>';
+      }
+
+      // —— 历史记录 ——
+      var runs;
+      if (P.staged || P.full) {
+        runs = '<tr>' +
+          '<td class="strong">' + PAY.period + '</td>' +
+          '<td>' + TODAY + ' ' + (P.full ? '16:40' : '14:19') + '</td>' +
+          '<td class="num">' + PAY.rows.active + '</td>' +
+          '<td class="num">' + money(PAY.gross) + '</td>' +
+          '<td class="num">' + (P.full ? money(PAY.deduct) : '—') + '</td>' +
+          '<td><span class="tag tag--' + (P.archived ? 'info' : P.full ? 'ok' : 'warn') + '">' +
+          (P.archived ? '已月结' : P.full ? '可处理' : '阶段结果') + '</span></td>' +
+          '<td><div class="history-actions">' +
+          (P.archived
+            ? '<button class="btn" type="button" id="pay-unarchive">反月结</button>'
+            : '<button class="btn btn--primary' + (wanted === 'payroll' && P.full ? ' is-next' : '') +
+              '" type="button" id="pay-archive"' + (P.full ? '' : ' disabled') + '>月结</button>') +
+          '<button class="btn" type="button" data-noop="1">凭证</button>' +
+          '<button class="btn" type="button" data-noop="1">推送凭证</button>' +
+          '<button class="btn" type="button" data-noop="1">保险</button>' +
+          '<button class="btn" type="button" data-noop="1">全部推送</button>' +
+          '</div></td></tr>';
+      } else {
+        runs = '<tr><td colspan="7" style="color:var(--text-muted);text-align:center;padding:18px">' +
+          '这个月还没有报账记录</td></tr>';
+      }
+
+      // —— 报表视图（只在完整结果后出现）——
+      var report = '';
+      if (P.full) {
+        var tabs = PAY_SHEETS.map(function (name) {
+          return '<button class="rp-tab" type="button" data-paysheet="' + name + '" aria-selected="' +
+            (P.sheet === name) + '">' + name + '</button>';
+        }).join('');
+        report = '<section class="report-view">' +
+          '<div class="report-toolbar">' +
+          '<div class="report-title-row"><strong>' + UNIT.name + '　' + PAY.periodCn + '　工资报账表</strong>' +
+          '<span class="rp-sub">' + PAY.archiveDir + '</span></div>' +
+          '<div class="rp-tabs" role="tablist">' + tabs + '</div>' +
+          '</div>' +
+          '<div class="print-controls">' +
+          '<div class="printer-selects">' +
+          '<label>打印机 <select class="sel" data-noop="1"><option>Canon iR-ADV C3320</option>' +
+          '<option>针式 LQ-680K</option></select></label>' +
+          '<label>纸型 <select class="sel" data-noop="1"><option>A4</option><option>241×280 二等分</option></select></label>' +
+          '</div>' +
+          '<div class="report-offset-controls">' +
+          '<span>偏移</span>' +
+          '<label>左 <input class="input mini" value="0" readonly></label>' +
+          '<label>上 <input class="input mini" value="0" readonly></label>' +
+          '<span class="rp-note">毫米，用于对准预印表格</span>' +
+          '</div>' +
+          '<div class="print-button-row">' +
+          '<button class="btn" type="button" data-noop="1">网页版预览</button>' +
+          '<button class="btn" type="button" data-noop="1">导出 PDF</button>' +
+          '<button class="btn btn--primary" type="button" data-noop="1">打印当前表</button>' +
+          '</div></div>' +
+          '<div class="print-area">' + reportSheet(P.sheet) + '</div>' +
+          '</section>';
+      }
+
+      var mainBtnNext = wanted === 'payroll' && !P.archived &&
+        ((!P.staged && !P.full) || (P.socialReady && !P.full));
+
+      return '<div class="page">' +
+        '<div class="page-head"><div><h2>工资报账</h2><p>' + PAY.watchDir + '</p></div>' +
+        '<div class="head-actions">' +
+        '<span class="tag tag--' + (P.socialReady ? 'ok' : 'warn') + '">' +
+        (P.socialReady ? '可完整处理' : '社保未补齐') + '</span>' +
+        (P.archived ? '<span class="tag tag--info">' + PAY.periodCn + '已月结</span>' : '') +
+        '<button class="btn" type="button" id="pay-refresh">刷新检测</button>' +
+        '<button class="btn btn--primary' + (mainBtnNext ? ' is-next' : '') + '" type="button" id="pay-run"' +
+        (P.archived ? ' disabled' : '') + '>' + (P.archived ? '已月结' : '工资报账') + '</button>' +
+        '</div></div>' +
+
+        '<div class="overview">' +
+        '<div class="ov-card"><strong>月份视图</strong>' +
+        '<div class="ov-line"><input class="input" style="width:130px" value="' + PAY.periodCn + '" readonly></div>' +
+        '<div class="ov-stats"><span><small>历史记录</small><b>' + (P.staged || P.full ? 1 : 0) + '</b></span>' +
+        '<span><small>状态</small><b>' +
+        (P.archived ? '已月结' : P.full ? '可处理' : P.staged ? '阶段结果' : '未处理') + '</b></span></div></div>' +
+
+        '<div class="ov-card"><strong>数据源模式</strong>' +
+        '<div class="radio-group"><button class="radio-btn" type="button" aria-pressed="true" data-noop="1">工资表</button>' +
+        '<button class="radio-btn" type="button" aria-pressed="false" data-noop="1">一体化</button></div>' +
+        '<p class="ov-note">默认按工资表模式处理；未检测到工资表时，将使用本地工资数据并保留工资表作为默认口径。</p></div>' +
+
+        '<div class="ov-card"><strong>个税规则设置</strong>' +
+        '<p class="ov-note">个税文件按身份证匹配在职工资后，写入当前启用字段；另一个个税字段写入时清零。</p>' +
+        '<div class="ov-line" style="margin-top:6px">' +
+        '<div class="radio-group"><button class="radio-btn" type="button" aria-pressed="' +
+        (P.taxField === 'tax1') + '" data-taxfield="tax1">个税一</button>' +
+        '<button class="radio-btn" type="button" aria-pressed="' +
+        (P.taxField === 'tax2') + '" data-taxfield="tax2">个税二</button></div>' +
+        '<button class="btn btn--primary" type="button" data-noop="1">保存</button></div></div>' +
+        '</div>' +
+
+        '<div class="monthly-grid">' + srcs + '</div>' +
+        resultPanel +
+
+        '<section class="history-panel"><div class="history-head">历史报账记录</div>' +
+        '<table class="tbl"><thead><tr><th>业务月份</th><th>生成时间</th><th class="num">人数</th>' +
+        '<th class="num">应发合计</th><th class="num">社保个税</th><th>状态</th><th>操作</th>' +
+        '</tr></thead><tbody>' + runs + '</tbody></table></section>' +
+        report + '</div>';
+    }
+
+    // 报表各 sheet 的示意内容（列名照真实表头，数据是编的）
+    function reportSheet(name) {
+      if (name === '工资表') {
+        return '<div class="sheet-title">' + UNIT.name + '　' + PAY.periodCn + '　工资表</div>' +
+          '<table class="tbl"><thead><tr><th>序号</th><th>姓名</th><th>证件号码</th>' +
+          '<th class="num">岗位工资</th><th class="num">薪级工资</th><th class="num">补发工资</th>' +
+          '<th class="num">应发工资小计</th><th class="num">实发合计</th></tr></thead><tbody>' +
+          '<tr><td>1</td><td>示例一</td><td>3213**********01</td><td class="num">3,120.00</td>' +
+          '<td class="num">2,180.00</td><td class="num">—</td><td class="num">8,460.00</td>' +
+          '<td class="num strong">6,742.00</td></tr>' +
+          '<tr><td>2</td><td>示例二</td><td>3213**********2X</td><td class="num">2,890.00</td>' +
+          '<td class="num">1,960.00</td><td class="num">420.00</td><td class="num">8,015.00</td>' +
+          '<td class="num strong">6,398.00</td></tr>' +
+          '<tr><td colspan="8" class="sheet-more">…… 共 ' + PAY.rows.active + ' 行（教程里只摆两行示意）</td></tr>' +
+          '</tbody></table>';
+      }
+      if (name === '报销凭证') {
+        return '<div class="sheet-title">报 销 凭 证</div>' +
+          '<div class="voucher-box"><div class="voucher-row"><span>单位</span><b>' + UNIT.name + '</b>' +
+          '<span>日期</span><b>' + TODAY + '</b></div>' +
+          '<div class="voucher-row"><span>摘要</span><b>' + PAY.periodCn + '工资</b>' +
+          '<span>金额</span><b>' + money(PAY.gross) + '</b></div>' +
+          '<div class="voucher-row"><span>附件</span><b>2 张</b>' +
+          '<span>制单</span><b>张会计</b></div></div>';
+      }
+      if (name === '凭证') {
+        return '<div class="sheet-title">记账凭证（导入用）</div>' +
+          '<table class="tbl"><thead><tr><th>凭证号</th><th>摘要</th><th>科目</th>' +
+          '<th class="num">借方</th><th class="num">贷方</th></tr></thead><tbody>' +
+          '<tr><td>1</td><td>' + PAY.periodCn + '工资</td><td>工资福利支出/基本工资</td>' +
+          '<td class="num">' + money(PAY.gross) + '</td><td class="num">—</td></tr>' +
+          '<tr><td>1</td><td>代扣社保个税</td><td>应交税费/其他应交款</td>' +
+          '<td class="num">—</td><td class="num">' + money(PAY.deduct) + '</td></tr>' +
+          '<tr><td>1</td><td>实发工资</td><td>银行存款</td>' +
+          '<td class="num">—</td><td class="num">' + money(PAY.net) + '</td></tr></tbody></table>';
+      }
+      if (name === '补发工资') {
+        return '<div class="sheet-title">补发工资</div>' +
+          '<table class="tbl"><thead><tr><th>序号</th><th>姓名</th><th>证件号码</th>' +
+          '<th>补发事由</th><th class="num">补发金额</th></tr></thead><tbody>' +
+          '<tr><td>1</td><td>示例三</td><td>3213**********15</td><td>职称晋升补差</td>' +
+          '<td class="num strong">1,240.00</td></tr>' +
+          '<tr><td colspan="5" class="sheet-more">…… 共 ' + PAY.backpay + ' 人</td></tr></tbody></table>';
+      }
+      return '<div class="sheet-title">保险导入</div>' +
+        '<table class="tbl"><thead><tr><th>序号</th><th>姓名</th><th>证件号码</th>' +
+        '<th class="num">养老</th><th class="num">医疗</th><th class="num">职业年金</th>' +
+        '<th class="num">合计</th></tr></thead><tbody>' +
+        '<tr><td>1</td><td>示例一</td><td>3213**********01</td><td class="num">676.80</td>' +
+        '<td class="num">169.20</td><td class="num">338.40</td><td class="num strong">1,184.40</td></tr>' +
+        '<tr><td colspan="7" class="sheet-more">…… 共 ' + PAY.insured + ' 人</td></tr></tbody></table>';
+    }
+
+    function payrollDialog() {
+      if (!S.pay.confirm) return '';
+      var body = '<p class="confirm-text">月结 ' + PAY.periodCn + '，将依次完成：</p>' +
+        '<p class="confirm-text">1. 把当月三张工资表结转进历史工资信息表并封存<br>' +
+        '　　在职 ' + PAY.rows.active + ' 人 / 退休 ' + PAY.rows.retired +
+        ' 人 / 其他 ' + PAY.rows.other + ' 人<br>' +
+        '2. 归档本月报账文件到 ' + PAY.archiveDir + '<br>' +
+        '3. 把三张表推进到 ' + PAY.next + '</p>' +
+        '<p class="confirm-text" style="color:var(--text-muted);font-size:12px">归档清单：<br>' +
+        PAY_ARCHIVE.map(function (f) { return '　· ' + f; }).join('<br>') + '</p>' +
+        '<p class="confirm-text"><b>月结后该月不能再做工资报账。</b>' +
+        '要退回得走反月结，而月结后若改过数据，反月结会被拒绝。</p>';
+      var foot = '<button class="btn" type="button" id="pay-cancel">取消</button>' +
+        '<button class="btn btn--primary is-next" type="button" id="pay-do">确认月结</button>';
+      return dialogShell('月结', body, foot, 'pay-cancel', true);
+    }
+
+    // ===== 差旅报账 =====
+    function trvPicked() { return TRAVELS.filter(function (t) { return S.trv.picked[t.id]; }); }
+    function trvTotal() { return trvPicked().reduce(function (s, t) { return s + t.amount; }, 0); }
+    function trvMissing() { return trvPicked().filter(function (t) { return !S.trv.subjects[t.id]; })[0]; }
+
+    function travelPage() {
+      var T = S.trv;
+      var n = trvPicked().length;
+
+      if (!T.connected) {
+        return '<div class="page">' +
+          '<div class="toolbar">' +
+          '<input class="input" value="2026-09" readonly>' +
+          '<button class="btn btn--primary" type="button" data-noop="1">查询</button>' +
+          '<button class="btn" type="button" data-noop="1">刷新</button>' +
+          '<button class="btn' + (wanted === 'travel' ? ' is-next' : '') +
+          '" type="button" id="trv-conn">测试连接</button></div>' +
+          '<div class="md-empty-main" style="min-height:300px"><strong>还没有连上差旅系统</strong>' +
+          '<span>差旅登记的主本在差旅系统里，这里显示的是拉取到的副本。</span>' +
+          '<span>先点「测试连接」。</span></div></div>';
+      }
+
+      var rows = TRAVELS.filter(function (t) { return !(T.filed && T.picked[t.id]); })
+        .map(function (t) {
+          var needNext = wanted === 'travel' && !T.dialog && !T.filed &&
+            n < 2 && (t.id === 1 || t.id === 2) && !T.picked[t.id];
+          var subj = t.subject
+            ? '<span class="tag">' + t.subject + '</span>'
+            : '<span class="tag tag--empty">未设置</span>';
+          return '<tr class="' + (T.picked[t.id] && !T.filed ? 'is-picked' : '') + '">' +
+            '<td><button class="check' + (needNext ? ' is-next' : '') + '" type="button" role="checkbox" ' +
+            'aria-checked="' + (T.picked[t.id] ? 'true' : 'false') + '" ' +
+            'aria-label="选择 ' + esc(t.name) + '" data-trvpick="' + t.id + '">' + CHECK_SVG + '</button></td>' +
+            '<td class="strong">' + t.no + '</td><td>' + t.name + '</td>' +
+            '<td>' + t.days + '</td><td>' + t.dept + '</td>' +
+            '<td class="num strong">' + money(t.amount) + '</td>' +
+            '<td>' + subj + '</td>' +
+            '<td><span class="tag tag--ok">已审批</span></td>' +
+            '<td>—</td>' +
+            '<td><button class="btn" type="button" data-noop="1">删除</button></td></tr>';
+        }).join('');
+
+      var bar = (n > 0 && !T.filed)
+        ? '<div class="batch-bar"><span>已选 <b>' + n + '</b> 条，合计 <b>' + money(trvTotal()) + '</b></span>' +
+          '<button class="btn btn--primary' + (wanted === 'travel' && !T.dialog ? ' is-next' : '') +
+          '" type="button" id="trv-go">执行报账</button></div>'
+        : '';
+
+      return '<div class="page">' +
+        '<div class="toolbar">' +
+        '<input class="input" value="2026-09" readonly>' +
+        '<button class="btn btn--primary" type="button" data-noop="1">查询</button>' +
+        '<button class="btn" type="button" data-noop="1">刷新</button>' +
+        '<button class="btn" type="button" id="trv-conn">测试连接</button>' +
+        '<span class="tag tag--ok">差旅系统已连接</span></div>' + bar +
+        '<table class="tbl"><thead><tr><th style="width:34px"></th><th>登记单号</th><th>姓名</th>' +
+        '<th>出差日期</th><th>部门</th><th class="num">金额</th><th>记账科目</th>' +
+        '<th>状态</th><th>报账批次</th><th>操作</th></tr></thead>' +
+        '<tbody>' + rows + '</tbody></table></div>';
+    }
+
+    function travelDialog() {
+      if (!S.trv.dialog) return '';
+      var body, foot;
+      if (!S.trv.generated) {
+        var rows = trvPicked().map(function (t, idx) {
+          var miss = !S.trv.subjects[t.id];
+          var opts = ['<option value="">请选择</option>'].concat(TRAVEL_SUBJECTS.map(function (s) {
+            return '<option value="' + s + '"' + (S.trv.subjects[t.id] === s ? ' selected' : '') + '>' + s + '</option>';
+          })).join('');
+          return '<tr><td>' + (idx + 1) + '</td><td class="strong">' + t.no + '</td><td>' + t.name + '</td>' +
+            '<td><select class="sel' + (miss ? ' is-empty is-next' : '') + '" data-trvsubject="' + t.id + '">' +
+            opts + '</select></td><td class="num strong">' + money(t.amount) + '</td></tr>';
+        }).join('');
+        body = '<div class="summary-row"><span>本次选择 ' + trvPicked().length + ' 条</span>' +
+          '<b>合计 ' + money(trvTotal()) + '</b><span>报账日期</span>' +
+          '<input class="input" style="width:130px" value="' + TODAY + '" readonly></div>' +
+          '<table class="tbl"><thead><tr><th style="width:44px">序号</th><th>登记单号</th><th>姓名</th>' +
+          '<th style="min-width:150px">记账科目</th><th class="num">金额</th></tr></thead>' +
+          '<tbody>' + rows + '</tbody></table>';
+        foot = '<button class="btn" type="button" id="trv-cancel">取消</button>' +
+          '<button class="btn btn--primary" type="button" id="trv-gen">生成报账表</button>';
+      } else {
+        body = '<div class="paper"><div class="paper__title">差旅报账明细</div>' +
+          '<div class="paper__meta"><span>批次 ' + TRV_BATCH + '</span><span>日期 ' + TODAY + '</span>' +
+          '<span>合计 ' + money(trvTotal()) + '</span></div>' +
+          '<table class="tbl"><thead><tr><th style="width:40px">序</th><th>登记单号</th><th>姓名</th>' +
+          '<th>科目</th><th class="num">金额</th></tr></thead><tbody>' +
+          trvPicked().map(function (t, i) {
+            return '<tr><td>' + (i + 1) + '</td><td class="strong">' + t.no + '</td><td>' + t.name + '</td>' +
+              '<td>' + S.trv.subjects[t.id] + '</td><td class="num strong">' + money(t.amount) + '</td></tr>';
+          }).join('') + '</tbody></table>' +
+          '<div class="paper__path">' + OUT_DIR + '差旅报账导入表_' + TRV_BATCH + '.xls</div></div>';
+        foot = '<button class="btn" type="button" data-noop="1">打印报账明细</button>' +
+          '<button class="btn btn--success" type="button" data-noop="1">打开导入表</button>' +
+          '<button class="btn btn--primary is-next" type="button" id="trv-confirm">确认已生成并入库</button>';
+      }
+      return dialogShell('差旅报账', body, foot, 'trv-x');
+    }
+
+    // ===== 通用 =====
+    function dialogShell(title, body, foot, xId, small) {
+      return '<div class="overlay"><div class="dialog' + (small ? ' dialog--sm' : '') +
+        '" role="dialog" aria-modal="true" aria-label="' + title + '">' +
+        '<div class="dialog__head"><span class="dialog__title">' + title + '</span>' +
+        '<button class="dialog__x" type="button" id="' + xId + '" aria-label="关闭">✕</button></div>' +
+        '<div class="dialog__body">' + body + '</div>' +
+        '<div class="dialog__foot">' + foot + '</div></div></div>';
+    }
+
+    function emptyPage(label) {
+      return '<div class="md-empty-main"><strong>' + esc(label) + '</strong>' +
+        '<span>这一页本教程没有覆盖。</span>' +
+        '<span>本教程只讲工资报账、发票报账、差旅报账三个业务。</span></div>';
+    }
+
+    function contentHtml() {
+      var mod = MODULES.filter(function (m) { return m.key === S.module; })[0];
+      if (mod.key === 'integration') {
+        return '<div class="md-empty-main"><strong>一体化系统</strong>' +
+          '<span>门户工作台。本教程不覆盖门户操作。</span>' +
+          '<span>报账链路一律是：导出文件 → 门户里你自己导 → 回来登记。</span></div>';
+      }
+      if (mod.key === 'pivot') {
+        var tabs = mod.tabs.map(function (t) {
+          return '<button class="md-pivot-tab' + (S.pivotTab === t.key ? ' active' : '') +
+            '" type="button" data-pivottab="' + t.key + '">' + t.label + '</button>';
+        }).join('');
+        var cur = mod.tabs.filter(function (t) { return t.key === S.pivotTab; })[0];
+        return '<div class="md-pivot-tabs">' + tabs + '</div>' + emptyPage(cur.label);
+      }
+      var subKey = S.sub[mod.key];
+      if (mod.key === 'reimbursement' && subKey === 'invoice') return invoicePage() + invoiceDialog();
+      if (mod.key === 'reimbursement' && subKey === 'travel') return travelPage() + travelDialog();
+      if (mod.key === 'payroll' && subKey === 'monthly') return payrollPage() + payrollDialog();
+      var cur2 = (mod.subs || []).filter(function (s) { return s.key === subKey; })[0];
+      return emptyPage(cur2 ? cur2.label : mod.label);
+    }
+
+    function sidebarHtml() {
+      var mod = MODULES.filter(function (m) { return m.key === S.module; })[0];
+      if (!mod.subs) return '';
+      var target = TOURS[wanted];
+      var needSub = S.module === target.module && S.sub[mod.key] !== target.sub && !tourDone(wanted);
+      var items = mod.subs.map(function (s) {
+        if (s.gap) return '<div class="md-sidebar-spacer" aria-hidden="true"></div>';
+        var active = S.sub[mod.key] === s.key;
+        var hot = needSub && s.key === target.sub;
+        return '<button class="md-sidebar-item' + (active ? ' active' : '') + (hot ? ' is-next' : '') +
+          '" type="button" data-sub="' + s.key + '">' + ICO_TICKETS + '<span>' + s.label + '</span></button>';
+      }).join('');
+      return '<aside class="md-sidebar">' + items + '</aside>';
+    }
+
+    function appHtml() {
+      var target = TOURS[wanted];
+      var needModule = S.module !== target.module && !tourDone(wanted);
+      var tabs = MODULES.map(function (m) {
+        return '<button class="md-module-tab' + (S.module === m.key ? ' active' : '') +
+          (needModule && m.key === target.module ? ' is-next' : '') +
+          '" type="button" data-module="' + m.key + '">' + m.label + '</button>';
+      }).join('');
+
+      return '<header class="md-topbar">' +
+        '<div class="md-brand"><div class="md-brand-mark">报</div>' +
+        '<div class="md-brand-text"><strong>工资报账系统</strong><small>统一桌面版</small></div></div>' +
+        '<nav class="md-modules">' + tabs + '</nav>' +
+        '<div class="md-topbar-actions">' +
+        '<span class="md-current-user">张会计</span>' +
+        '<span class="md-copyright">© 2026 老九 版权所有</span>' +
+        '<button class="md-tool-btn" type="button" data-noop="1">系统通知</button>' +
+        '<button class="md-tool-btn" type="button" data-noop="1">同步数据</button>' +
+        '<button class="md-tool-btn" type="button" data-noop="1">设置</button>' +
+        '</div></header>' +
+        '<div class="md-main">' + sidebarHtml() +
+        '<main class="md-content">' + contentHtml() + '</main></div>';
+    }
+
+    function loginHtml() {
+      return '<div class="login"><div class="login-card">' +
+        '<div class="login-header"><div class="login-mark">报</div>' +
+        '<h1>工资报账系统</h1><p>工资业务、报账业务与一体化执行工作台</p></div>' +
+        '<div class="field"><label for="u">用户名</label><input id="u" value="zhangkj" readonly></div>' +
+        '<div class="field"><label for="p">密码</label><input id="p" type="password" value="12345678" readonly></div>' +
+        '<label class="login-remember"><input type="checkbox" checked>记住登录（下次免输入）</label>' +
+        '<button class="login-button is-next" type="button" id="btn-login">立即登录</button>' +
+        '<div class="login-footer"><p>版本: v2.6.36</p><p>© 2026 老九 版权所有</p>' +
+        '<p>授权单位内部使用</p></div></div></div>';
+    }
+
+    // ===== 教练 =====
+    function coachInvoice() {
+      var I = S.inv;
+      if (I.filed) return { step: '走完了', tone: 'done', text:
+        '入库成功。表格里少了两张——它们进了「已报发票」，带着批次号 <b>' + INV_BATCH + '</b>。' +
+        '剩下两张还在待报列表里等下次。想看另一条路怎么翻车，点「从头再来」，走到生成那一步直接关窗口。' };
+      if (I.abandoned) return { step: '出事了', tone: 'warn', text:
+        '窗口关掉了，<b>但你没点「确认已生成并入库」</b>。回头看表格——两张发票一张没少，' +
+        '状态还是待报销。可报账表已经生成、门户那边也报过了，' +
+        '<b>下次做账它们会被再勾一次，同一笔报两回。</b>' };
+      if (I.dialog && I.generated) return { step: '最后一步', tone: 'warn', text:
+        '三个文件出来了，「导入用表」是拿去门户导入的那个。<b>但发票状态一点没变</b>。' +
+        '点「确认已生成并入库」走完；或者点右上角 ✕，看看漏掉这一下会怎样。' };
+      if (I.dialog) return invMissing()
+        ? { step: '配科目', tone: 'normal', text:
+            '每行都要有记账科目。<b>先别急着配，直接点「生成报账表」试试</b>，看软件怎么拦你。' }
+        : { step: '生成', tone: 'normal', text: '科目齐了。点<b>「生成报账表」</b>。' };
+      var n = invPicked().length;
+      if (n === 0) return { step: '勾选', tone: 'normal', text:
+        '发票登记页。勾选要报的发票——点最左边的方框。<b>这次选前两张。</b>' };
+      if (n === 1) return { step: '勾选', tone: 'normal', text: '选了一张，合计出来了。<b>再选一张。</b>' };
+      return { step: '执行报账', tone: 'normal', text: '选好了。点<b>「执行报账」</b>。' };
+    }
+
+    function coachPayroll() {
+      var P = S.pay;
+      if (P.archived) return { step: '走完了', tone: 'done', text:
+        '月结完成：在职 ' + PAY.rows.active + ' 人结转进历史工资信息表并封存，' +
+        '报账文件归档到 ' + PAY.archiveDir + '，三张表推进到 ' + PAY.next +
+        '。<b>这个月封了，「工资报账」按钮已经变灰。</b>' +
+        '要退回只能走「反月结」，而且月结后改过数据的话会被拒绝。' };
+      if (P.confirm) return { step: '确认', tone: 'warn', text:
+        '看清楚这三件事的顺序——<b>推进会把业务年月就地改写</b>，所以结转和归档必须排在它前面。' +
+        '确认要月结就点「确认月结」。' };
+      if (P.full) return { step: '月结', tone: 'normal', text:
+        '完整结果出来了：社保个税那列有数，状态变成「可处理」，下面还多了<b>报表视图</b>——' +
+        '工资表、报销凭证、凭证、补发工资、保险导入五张表都在里面，可以挨个看、调偏移、打印。' +
+        '<b>现在「月结」能点了。</b>' };
+      if (P.staged) return { step: '补社保', tone: 'warn', text:
+        '生成了，但结果面板写着<b>「阶段结果（不能月结）」</b>，月结按钮是灰的——社保没到位。' +
+        '真实节奏就是社保文件往往最后才到。' +
+        '<b>点「刷新检测」</b>，模拟社保文件刚放进监控文件夹。' };
+      if (P.socialReady) return { step: '重新生成', tone: 'normal', text:
+        '社保检测到了，那一行从黄色变成了绿色。<b>再点一次「工资报账」</b>，这次出完整结果。' };
+      return { step: '先看源文件', tone: 'normal', text:
+        '三个源文件里，工资表和个税已就绪，<b>社保是缺的</b>。' +
+        '注意工资表标的是「可选」——没有它就按本地三张表生成；<b>只有社保是「必办」</b>。' +
+        '先<b>点「工资报账」</b>，看看缺社保会怎么样。' };
+    }
+
+    function coachTravel() {
+      var T = S.trv;
+      if (T.filed) return { step: '走完了', tone: 'done', text:
+        '差旅报账入库，批次 <b>' + TRV_BATCH + '</b>。流程跟发票报账是一套：' +
+        '勾选 → 执行报账 → 配科目生成 → 确认入库，最后一步同样不能漏。' };
+      if (T.dialog && T.generated) return { step: '最后一步', tone: 'warn', text:
+        '报账明细出来了，可以打印、可以打开导入表。<b>和发票报账一样，' +
+        '不点「确认已生成并入库」就不算报完。</b>' };
+      if (T.dialog) return trvMissing()
+        ? { step: '配科目', tone: 'normal', text:
+            '李玉梅那条<b>没有记账科目</b>。直接点「生成报账表」试试，' +
+            '会被同样的规则拦下来。' }
+        : { step: '生成', tone: 'normal', text: '科目齐了。点<b>「生成报账表」</b>。' };
+      if (!T.connected) return { step: '测试连接', tone: 'normal', text:
+        '差旅登记的主本<b>在差旅系统里</b>，本地只是投影。所以第一件事是' +
+        '<b>点「测试连接」</b>，确认拉得到数据。' };
+      var n = trvPicked().length;
+      if (n === 0) return { step: '勾选', tone: 'normal', text:
+        '拉到三条已审批的差旅登记。<b>勾前两条</b>（王建国、李玉梅）。' };
+      if (n === 1) return { step: '勾选', tone: 'normal', text: '<b>再选一条。</b>' };
+      return { step: '执行报账', tone: 'normal', text: '点<b>「执行报账」</b>。' };
+    }
+
+    function coachState() {
+      if (S.screen === 'login') return { step: '登录', tone: 'normal', text:
+        '先登录。<b>用户名密码已经填好了，直接点「立即登录」</b>。' };
+      var t = currentTour();
+      if (t === 'invoice') return coachInvoice();
+      if (t === 'payroll') return coachPayroll();
+      if (t === 'travel') return coachTravel();
+      var target = TOURS[wanted];
+      if (S.module !== target.module) return { step: '导航', tone: 'normal', text:
+        '顶上是六个模块，左边是当前模块的功能。要走「' + target.label + '」，' +
+        '<b>点顶栏的「' + MODULES.filter(function (m) { return m.key === target.module; })[0].label + '」</b>。' };
+      return { step: '导航', tone: 'normal', text:
+        '到了。<b>点左边的「' + target.label + '」</b>。' };
+    }
+
+    function stageIndex() {
+      if (S.screen === 'login') return 0;
+      var t = currentTour();
+      if (t !== wanted) return 0;
+      if (wanted === 'invoice') {
+        var I = S.inv;
+        if (I.filed || I.abandoned) return 5;
+        if (I.dialog && I.generated) return 4;
+        if (I.dialog) return 3;
+        return invPicked().length >= 2 ? 2 : 1;
+      }
+      if (wanted === 'payroll') {
+        var P = S.pay;
+        if (P.archived) return 5;
+        if (P.full) return 4;
+        if (P.staged) return 3;
+        return 1;
+      }
+      var T = S.trv;
+      if (T.filed) return 5;
+      if (T.dialog && T.generated) return 4;
+      if (T.dialog) return 3;
+      if (!T.connected) return 1;
+      return trvPicked().length >= 2 ? 3 : 2;
+    }
+
+    function render() {
+      screenEl.innerHTML = S.screen === 'login' ? loginHtml() : appHtml();
+      simTitle.textContent = S.screen === 'login'
+        ? '老九工资报账系统 — 登录'
+        : '老九工资报账系统 — ' +
+          (MODULES.filter(function (m) { return m.key === S.module; })[0] || {}).label;
+
+      toursEl.innerHTML = Object.keys(TOURS).map(function (k) {
+        return '<button class="tour-btn" type="button" data-tour="' + k + '" aria-pressed="' +
+          (wanted === k) + '">' + TOURS[k].label +
+          (tourDone(k) ? '<span class="tour-btn__done">走完</span>' : '') + '</button>';
+      }).join('');
+
+      var c = coachState();
+      coachStep.textContent = c.step;
+      coachText.innerHTML = c.text;
+      coach.setAttribute('data-tone', c.tone);
+
+      var idx = stageIndex();
+      var stages = TOURS[wanted].stages;
+      progress.innerHTML = '';
+      stages.forEach(function (name, i) {
+        var pip = document.createElement('span');
+        pip.className = 'pip';
+        pip.setAttribute('data-on', String(i < idx));
+        pip.textContent = (i + 1) + ' ' + name;
+        progress.appendChild(pip);
+      });
+    }
+
+    // ===== 交互 =====
+    toursEl.addEventListener('click', function (event) {
+      var b = event.target.closest('[data-tour]');
+      if (!b) return;
+      wanted = b.getAttribute('data-tour');
+      if (S.screen === 'app') {
+        S.module = TOURS[wanted].module;
+        S.sub[S.module] = TOURS[wanted].sub;
+      }
+      render();
+    });
+
+    document.getElementById('view').addEventListener('click', function (event) {
+      var t = event.target.closest('button');
+      if (!t) return;
+
+      if (t.hasAttribute('data-noop')) {
+        message('info', '教程里这个按钮不做事，跟着提示走就行。');
+        return;
+      }
+
+      if (t.id === 'btn-login') { S.screen = 'app'; render(); return; }
+
+      var mk = t.getAttribute('data-module');
+      if (mk) { S.module = mk; render(); return; }
+      var sk = t.getAttribute('data-sub');
+      if (sk) { S.sub[S.module] = sk; render(); return; }
+      var pk = t.getAttribute('data-pivottab');
+      if (pk) { S.pivotTab = pk; render(); return; }
+
+      // --- 发票 ---
+      var ip = t.getAttribute('data-invpick');
+      if (ip) {
+        if (S.inv.filed || S.inv.abandoned) return;
+        var iid = Number(ip);
+        if (S.inv.picked[iid]) delete S.inv.picked[iid]; else S.inv.picked[iid] = true;
+        render(); return;
+      }
+      if (t.id === 'inv-go') {
+        if (!invPicked().length) return;
+        if (invPicked().length > 100) { message('warning', '单次报账最多100行，请拆分批次'); return; }
+        S.inv.dialog = true; S.inv.generated = false; render(); return;
+      }
+      if (t.id === 'inv-gen') {
+        var im = invMissing();
+        if (im) { message('warning', '请先选择记账科目：' + im.payee); return; }
+        S.inv.generated = true; S.inv.tab = 'detail'; render();
+        message('info', '报账表已生成：' + OUT_DIR + '报账导入表_' + INV_BATCH + '.xls');
+        return;
+      }
+      if (t.id === 'inv-confirm') {
+        S.inv.filed = true; S.inv.dialog = false; render();
+        message('success', '批次 ' + INV_BATCH + ' 已入库；未报完的发票继续保留在待报发票中');
+        return;
+      }
+      if (t.id === 'inv-x' || t.id === 'inv-cancel') {
+        if (S.inv.generated) {
+          S.inv.abandoned = true; S.inv.dialog = false; render();
+          message('error', '没有入库：这批发票仍是待报销状态');
+        } else { S.inv.dialog = false; render(); }
+        return;
+      }
+      var itab = t.getAttribute('data-invtab');
+      if (itab) { S.inv.tab = itab; render(); return; }
+
+      // --- 工资 ---
+      var tf = t.getAttribute('data-taxfield');
+      if (tf) { S.pay.taxField = tf; render(); return; }
+      var ps = t.getAttribute('data-paysheet');
+      if (ps) { S.pay.sheet = ps; render(); return; }
+
+      if (t.id === 'pay-refresh') {
+        if (!S.pay.socialReady) {
+          S.pay.socialReady = true; render();
+          message('success', '检测到社保源文件：社保费未申报汇总信息.xls');
+        } else { message('info', '源文件没有变化。'); }
+        return;
+      }
+      if (t.id === 'pay-run') {
+        if (S.pay.archived) { message('warning', '2026年09月已月结，不能再次进行工资报账'); return; }
+        if (!S.pay.socialReady) {
+          S.pay.staged = true; S.pay.full = false; render();
+          message('warning', '社保每月必办；未补齐前只能生成阶段结果，不能月结');
+          return;
+        }
+        S.pay.full = true; S.pay.staged = false; render();
+        message('success', '报表已生成：工资表、报账明细、凭证、社保个税均已产出');
+        return;
+      }
+      if (t.id === 'pay-archive') {
+        if (!S.pay.full) { message('warning', '社保每月必办；未补齐前只能生成阶段结果，不能月结'); return; }
+        S.pay.confirm = true; render(); return;
+      }
+      if (t.id === 'pay-cancel') { S.pay.confirm = false; render(); return; }
+      if (t.id === 'pay-do') {
+        S.pay.confirm = false; S.pay.archived = true; render();
+        message('success', '已月结：本月结转归档完成，三张工资表已推进到 2026-10');
+        return;
+      }
+      if (t.id === 'pay-unarchive') {
+        message('info', '反月结会把源文件放回监控文件夹、三张表恢复到该月。月结后若改过数据会被拒绝。');
+        return;
+      }
+
+      // --- 差旅 ---
+      if (t.id === 'trv-conn') {
+        if (!S.trv.connected) {
+          S.trv.connected = true; render();
+          message('success', '差旅系统连接正常，已拉取 3 条已审批登记');
+        } else { message('info', '差旅系统连接正常。'); }
+        return;
+      }
+      var tp = t.getAttribute('data-trvpick');
+      if (tp) {
+        if (S.trv.filed) return;
+        var tid = Number(tp);
+        if (S.trv.picked[tid]) delete S.trv.picked[tid]; else S.trv.picked[tid] = true;
+        render(); return;
+      }
+      if (t.id === 'trv-go') {
+        if (!trvPicked().length) return;
+        S.trv.dialog = true; S.trv.generated = false; render(); return;
+      }
+      if (t.id === 'trv-gen') {
+        var tm = trvMissing();
+        if (tm) { message('warning', '请先选择记账科目：' + tm.name); return; }
+        S.trv.generated = true; render();
+        message('info', '差旅报账表已生成：' + OUT_DIR + '差旅报账导入表_' + TRV_BATCH + '.xls');
+        return;
+      }
+      if (t.id === 'trv-confirm') {
+        S.trv.filed = true; S.trv.dialog = false; render();
+        message('success', '批次 ' + TRV_BATCH + ' 已入库；登记状态已回写差旅系统为已报销');
+        return;
+      }
+      if (t.id === 'trv-x' || t.id === 'trv-cancel') { S.trv.dialog = false; render(); return; }
+    });
+
+    document.getElementById('view').addEventListener('change', function (event) {
+      var s1 = event.target.closest('[data-invsubject]');
+      if (s1) { S.inv.subjects[Number(s1.getAttribute('data-invsubject'))] = s1.value; render(); return; }
+      var s2 = event.target.closest('[data-trvsubject]');
+      if (s2) { S.trv.subjects[Number(s2.getAttribute('data-trvsubject'))] = s2.value; render(); return; }
+    });
+
+    document.getElementById('restart').addEventListener('click', function () {
+      reset(); msgs.innerHTML = ''; render();
+    });
+
+    render();
+  })();
+</script>
+</body>
+</html>

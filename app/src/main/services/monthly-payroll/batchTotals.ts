@@ -1,0 +1,46 @@
+import { normalizeIdCard, num, roundMoney, text } from './monthlyPayrollUtils'
+
+// A4 批次预检的纯计算部分（独立成模块以便单元测试）。
+// 业务背景：有数字币卡的人交通费走 002 数币批次，没有卡的人交通费留在 001 工资批次，
+// 因此任何"把交通费固定归入某批次"的算法都是错的，必须按每行实际的「工资批次编码」汇总。
+
+export type BatchTotalsRow = Record<string, unknown>
+
+const BATCH_KEY_SEPARATOR = '\u0000'
+
+/** 批次编码归一：取文本中独立的 3 位数字（如 "001"/"[002]数币" → "002"）；空值视为 001 主批次。 */
+export function normalizeBatchCode(value: unknown): string {
+  const raw = text(value)
+  if (!raw) return '001'
+  const match = raw.match(/(?<!\d)\d{3}(?!\d)/)
+  return match ? match[0] : raw
+}
+
+/**
+ * 按（证件号码 + 批次）取最新一行（id 最大）去重后，按批次累计指定金额列。
+ * 与 integratedPayroll.loadIntegratedRows 的去重口径一致：同一人在 001 和 002
+ * 各有一行时两行都保留、各自计入所在批次。
+ */
+export function sumLatestAmountByBatch(
+  rows: BatchTotalsRow[],
+  idColumn: string,
+  batchColumn: string | undefined,
+  amountColumn: string
+): Record<string, number> {
+  const latest = new Map<string, BatchTotalsRow>()
+  for (const row of rows) {
+    const idCard = normalizeIdCard(row[idColumn])
+    if (!idCard) continue
+    const batch = batchColumn ? normalizeBatchCode(row[batchColumn]) : '001'
+    const key = `${idCard}${BATCH_KEY_SEPARATOR}${batch}`
+    const previous = latest.get(key)
+    if (!previous || num(row.id) > num(previous.id)) latest.set(key, row)
+  }
+  const totals: Record<string, number> = {}
+  for (const [key, row] of latest) {
+    const sepIdx = key.indexOf(BATCH_KEY_SEPARATOR)
+    const batch = sepIdx >= 0 ? key.slice(sepIdx + BATCH_KEY_SEPARATOR.length) : '001'
+    totals[batch] = roundMoney((totals[batch] ?? 0) + num(row[amountColumn]))
+  }
+  return totals
+}
