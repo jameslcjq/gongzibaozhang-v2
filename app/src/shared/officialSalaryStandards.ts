@@ -1747,6 +1747,124 @@ function nearestSuggested(actual: number, allowed: readonly number[]): number[] 
   return [...allowed].sort((a, b) => Math.abs(a - actual) - Math.abs(b - actual)).slice(0, 3)
 }
 
+function isPostLevelCell(raw: string): boolean {
+  const s = String(raw ?? '').trim()
+  if (!s) return false
+  return /^(?:专技|专业技术|管理|职员|技术工|普通工|工勤|试用|见习|初期)/.test(s)
+}
+
+function isGradeLevelCell(raw: string): boolean {
+  const s = String(raw ?? '').replace(/\s+/g, '').trim()
+  if (!s) return false
+  const m = /^(\d{1,2})级$/.exec(s)
+  if (!m) return false
+  const n = Number(m[1])
+  return n >= 1 && n <= 65
+}
+
+function isYmCell(raw: string): boolean {
+  return Boolean(normalizeYmValue(raw))
+}
+
+function scoreAlignedCells(cells: readonly string[], headings: readonly string[]): number {
+  let score = 0
+  const len = headings.length
+  for (let i = 0; i < len; i += 1) {
+    const h = normHeading(headings[i] ?? '')
+    const v = String(cells[i] ?? '').trim()
+    if (!h || !v || /^[-—–_]+$/.test(v)) continue
+
+    if (/岗位等级|变动[前后].*岗位等级|聘任岗位|^(?:变动[前后])?岗位$/.test(h)) {
+      if (isPostLevelCell(v)) score += 6
+      else if (isGradeLevelCell(v) || isYmCell(v) || parseMoneyCell(v) !== null) score -= 5
+    } else if (/^(?:变动[前后])?薪级$|^薪级等级$/.test(h)) {
+      if (isGradeLevelCell(v)) score += 5
+      else {
+        const num = parseMoneyCell(v)
+        if (num !== null && Number.isInteger(num) && num >= 1 && num <= 65) score += 3
+        else if (num !== null && num >= 100) score -= 5
+        else if (isPostLevelCell(v) || isYmCell(v)) score -= 5
+      }
+    } else if (/起薪年月|起薪时间|执行时间|变动时间|工作时间|参加工作/.test(h)) {
+      if (isYmCell(v)) score += 6
+      else if (parseMoneyCell(v) !== null || isPostLevelCell(v) || isGradeLevelCell(v)) score -= 4
+    } else if (/岗位工资|职务工资|薪级工资|级别工资|岗位津贴|义教津贴|生活补贴|义教补贴|小计|工资合计|月增资|增资额/.test(h)) {
+      if (isYmCell(v) || isPostLevelCell(v) || isGradeLevelCell(v)) score -= 5
+      else {
+        const num = parseMoneyCell(v)
+        if (num !== null && num >= 0 && num < 100000) score += 2
+      }
+    }
+  }
+  return score
+}
+
+/**
+ * 基于列内容特征锚点（岗位等级、薪级、起薪年月、金额列）自动检测并纠偏 OCR 切列错位。
+ * 典型场景：老版花名册多出一列窄空白「教护龄」或红章遮挡导致表线少切/多切 1~2 列，
+ * 使「最高学历」之后所有工资列整体左移或右移。
+ */
+export function alignRowCellsToHeadings(
+  cells: readonly string[],
+  headings: readonly string[]
+): { cells: string[]; shifted: boolean } {
+  const safeCells = cells.map((c) => String(c ?? '').trim())
+  if (headings.length < 8 || safeCells.length < 6) {
+    return { cells: safeCells, shifted: false }
+  }
+
+  const baseScore = scoreAlignedCells(safeCells, headings)
+  let bestScore = baseScore
+  let bestCells = safeCells
+
+  // 找到左侧身份区与右侧工资区的自然分界点（通常在工作时间/工作年限/应计学龄/最高学历附近）
+  const splitCandidates = new Set<number>()
+  const eduIdx = headings.findIndex((h) => /最高学历|学历|教护龄|上年考核|考核/.test(normHeading(h)))
+  const workYearsIdx = headings.findIndex((h) => /工作年限|工龄|应计学龄/.test(normHeading(h)))
+  const firstSalaryIdx = headings.findIndex((h) => /小计|变动前|岗位工资|岗位等级|岗位/.test(normHeading(h)))
+  for (const idx of [eduIdx, eduIdx + 1, workYearsIdx, workYearsIdx + 1, firstSalaryIdx, 6, 7, 8, 9]) {
+    if (idx >= 3 && idx <= Math.min(safeCells.length, headings.length) - 3) {
+      splitCandidates.add(idx)
+    }
+  }
+
+  for (const splitAt of splitCandidates) {
+    // 1. 删除 splitAt 处多余的 1~2 列（例如 OCR 多切出窄空白「教护龄」列，导致右侧全右移）
+    for (const removeCount of [1, 2]) {
+      if (splitAt + removeCount >= safeCells.length) continue
+      const removed = safeCells.slice(splitAt, splitAt + removeCount)
+      // 不删除包含明显岗位等级/日期/大额工资的列
+      if (removed.some((c) => isPostLevelCell(c) || isYmCell(c))) continue
+      const candidate = [...safeCells.slice(0, splitAt), ...safeCells.slice(splitAt + removeCount)]
+      const s = scoreAlignedCells(candidate, headings)
+      if (s > bestScore) {
+        bestScore = s
+        bestCells = candidate
+      }
+    }
+
+    // 2. 在 splitAt 处补插 1~2 个空列（例如表头有「教护龄」但 OCR 漏切了该窄列，导致右侧全左移）
+    for (const insertCount of [1, 2]) {
+      const candidate = [
+        ...safeCells.slice(0, splitAt),
+        ...Array<string>(insertCount).fill(''),
+        ...safeCells.slice(splitAt)
+      ]
+      const s = scoreAlignedCells(candidate, headings)
+      if (s > bestScore) {
+        bestScore = s
+        bestCells = candidate
+      }
+    }
+  }
+
+  // 仅当新对齐在多个强锚点上显著优于原位置（>= +6 分）时才采用，防止误纠偏
+  if (bestScore >= baseScore + 6) {
+    return { cells: bestCells, shifted: true }
+  }
+  return { cells: safeCells, shifted: false }
+}
+
 /**
  * 对单条 OCR 识别行执行「官方标准表 + 行内算式」双维度自动交叉校准。
  * - 支持多列花名册（调标花名册 / 职称等级变动花名册 / 每年一次晋级花名册 / 工资定级花名册）；
@@ -1758,8 +1876,8 @@ export function calibrateArchiveSalaryRow(
   headings: readonly string[],
   options: { archiveYear?: number } = {}
 ): ArchiveRowCalibrationResult {
-  const safeCells = cells.map((c) => String(c ?? '').trim())
   const safeHeadings = headings.map((h) => String(h ?? '').trim())
+  const safeCells = alignRowCellsToHeadings(cells, safeHeadings).cells
 
   const postLevelIdxs = findHeadingIndices(safeHeadings, /岗位等级|变动[前后].*岗位等级|聘任岗位|^(?:变动[前后])?岗位$/)
   const postSalaryIdxs = findHeadingIndices(safeHeadings, /岗位工资|职务工资/)

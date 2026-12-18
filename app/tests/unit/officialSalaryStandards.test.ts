@@ -135,4 +135,46 @@ describe('官方多版本事业单位工资标准与 OCR 自动校准', () => {
     expect(subtotalIssue).toBeDefined()
     expect(subtotalIssue?.suggestedValues).toEqual([3176])
   })
+
+  it('OCR 因窄空白「教护龄」列多切或漏切导致整行错位 1 列时自动按内容锚点纠偏并通过校验', () => {
+    const headings = [
+      '序号', '人员编号', '姓名', '性别', '工作时间', '工作年限', '应计学龄', '最高学历',
+      '小计', '岗位', '岗位工资', '薪级', '薪级工资', '义教津贴', '义教补贴',
+      '小计', '岗位', '岗位工资', '薪级', '薪级工资', '义教津贴', '义教补贴',
+      '月增资', '起薪年月', '月数', '金额'
+    ]
+    // 场景 A：多出一列窄空白「教护龄」在最高学历后（index 8），导致后面所有列右移 1 格
+    const shiftedRightCells = [
+      '1', '0009', '王芳', '女', '2006.09', '20年', '3年', '大专', '',
+      '6976', '专技8级', '2935', '23级', '1980', '1076', '985',
+      '7451', '专技7级', '3356', '23级', '1980', '1130', '985',
+      '475', '2026.01', '0', '-'
+    ]
+    const resA = calibrateArchiveSalaryRow(shiftedRightCells, headings, { archiveYear: 2026 })
+    expect(resA.status).toBe('ok')
+    expect(resA.issues).toHaveLength(0)
+    expect(resA.salary.afterPostLevel).toBe('专技7级')
+    expect(resA.salary.afterPostSalary).toBe(3356)
+    expect(resA.salary.monthlyDelta).toBe(475)
+    expect(resA.salary.effectiveYm).toBe('2026-01')
+
+    // 场景 B：表头带「教护龄」，但 OCR 漏切该列导致后面所有列左移 1 格
+    const headingsWithExtra = [
+      '序号', '人员编号', '姓名', '性别', '工作时间', '工作年限', '应计学龄', '最高学历', '教护龄',
+      '小计', '岗位', '岗位工资', '薪级', '薪级工资', '义教津贴', '义教补贴',
+      '小计', '岗位', '岗位工资', '薪级', '薪级工资', '义教津贴', '义教补贴',
+      '月增资', '起薪年月', '月数', '金额'
+    ]
+    const shiftedLeftCells = [
+      '1', '0009', '王芳', '女', '2006.09', '20年', '3年', '大专',
+      '6976', '专技8级', '2935', '23级', '1980', '1076', '985',
+      '7451', '专技7级', '3356', '23级', '1980', '1130', '985',
+      '475', '2026.01', '0', '-'
+    ]
+    const resB = calibrateArchiveSalaryRow(shiftedLeftCells, headingsWithExtra, { archiveYear: 2026 })
+    expect(resB.status).toBe('ok')
+    expect(resB.issues).toHaveLength(0)
+    expect(resB.salary.afterPostLevel).toBe('专技7级')
+    expect(resB.salary.monthlyDelta).toBe(475)
+  })
 })

@@ -15,7 +15,7 @@ import {
   revokeArchiveBinding,
   saveArchiveReviewRevision
 } from './archiveService'
-import { calibrateArchiveSalaryRow } from '../../shared/officialSalaryStandards'
+import { alignRowCellsToHeadings, calibrateArchiveSalaryRow } from '../../shared/officialSalaryStandards'
 import { loadOcrNameCorrectionMap, recordOcrNameCorrection } from './archiveNameCorrectionStore'
 
 export type ArchiveRowDecision = {
@@ -197,8 +197,8 @@ export function extractRowStructuredSummary(
   cells: readonly string[],
   headings: readonly string[] = []
 ): ArchiveRowStructuredSummary {
-  const safeCells = cells.map((c) => String(c ?? '').trim())
   const normHeadings = headings.map((h) => String(h ?? '').trim())
+  const safeCells = alignRowCellsToHeadings(cells, normHeadings).cells
 
   let nameIdx = findHeadingIndex(normHeadings, /^姓名$|姓名/)
   const genderIdx = findHeadingIndex(normHeadings, /^性别$|性别/)
