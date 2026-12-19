@@ -275,6 +275,11 @@ describe('绩效工资表序号与基础口径', () => {
     expect((outWs.getCell('E5').value as { formula?: string }).formula).toBe(
       'IF(AND(J5="",J6=""),"",ROUNDUP((C5+D5)/12*(N(J5)+N(J6)),0))'
     )
+    // 年中晋级两行自动合并 A 列序号与 P 列备注（对齐官方样表）
+    expect(outWs.getCell('A6').isMerged).toBe(true)
+    expect(outWs.getCell('A6').master.address).toBe('A5')
+    expect(outWs.getCell('P6').isMerged).toBe(true)
+    expect(outWs.getCell('P6').master.address).toBe('P5')
     expect(outWs.getCell('B7').value).toBe('乙')
     expect(outWs.getCell('F7').value).toBe(920)
     expect(outWs.getCell('A8').value).toBe('合计')

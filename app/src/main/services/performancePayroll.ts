@@ -986,6 +986,27 @@ async function writeTemplateTransitionWorkbook(
     }
   })
 
+  // 年中晋级（PROMO_1 + PROMO_2）两行自动合并 A 列序号与 P 列备注，与官方样表 A7:A8 / P7:P8 保持一致
+  for (let idx = 0; idx < rows.length - 1; idx += 1) {
+    const cur = rows[idx]
+    const next = rows[idx + 1]
+    if (cur.kind !== 'PROMO_1' || next.kind !== 'PROMO_2') continue
+    const r1 = dataStartRow + idx
+    const r2 = r1 + 1
+    if (next.remark && next.remark !== cur.remark) {
+      const mergedRemark = cur.remark ? `${cur.remark}；${next.remark}` : next.remark
+      worksheet.getCell(r1, 16).value = mergedRemark
+    }
+    worksheet.getCell(r2, 1).value = null
+    worksheet.getCell(r2, 16).value = null
+    worksheet.mergeCells(r1, 1, r2, 1)
+    worksheet.mergeCells(r1, 16, r2, 16)
+    const seqCell = worksheet.getCell(r1, 1)
+    seqCell.alignment = { ...(seqCell.alignment ?? {}), vertical: 'middle' }
+    const remarkCell = worksheet.getCell(r1, 16)
+    remarkCell.alignment = { ...(remarkCell.alignment ?? {}), vertical: 'middle', wrapText: true }
+  }
+
   if (outCount > 0) {
     const sumBase = rows.reduce((acc, row) => acc + (typeof row.baseSubtotal === 'number' ? row.baseSubtotal : 0), 0)
     const sumAnnual = roundMoney(
