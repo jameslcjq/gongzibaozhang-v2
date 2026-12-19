@@ -1723,11 +1723,11 @@ function normalizeYmValue(raw: unknown): string {
 }
 
 function parseWorkingYears(raw: unknown): number | null {
-  const s = String(raw ?? '').trim()
-  const m = /^(\d{1,2})\s*年?$/.exec(s)
+  const s = String(raw ?? '').trim().replace(/．/g, '.')
+  const m = /^(\d{1,2}(?:\.\d{1,2})?)\s*年?$/.exec(s)
   if (!m) return null
   const n = Number(m[1])
-  return n >= 0 && n <= 60 ? n : null
+  return Number.isFinite(n) && n >= 0 && n <= 60 ? n : null
 }
 
 function normHeading(h: string): string {
