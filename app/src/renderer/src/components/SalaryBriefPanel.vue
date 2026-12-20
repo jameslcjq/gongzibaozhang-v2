@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { FolderOpened, Upload } from '@element-plus/icons-vue'
 import BackpayMonthlyDrawer from './BackpayMonthlyDrawer.vue'
 import ArchivePayrollSourceDialog from './ArchivePayrollSourceDialog.vue'
@@ -86,10 +86,11 @@ const activeFilter = ref<FilterTab>('all')
 const drawerVisible = ref(false)
 const drawerPersonKey = ref<string>('')
 
-// 步骤 3 导出与落账
-const applyStandards = ref(true)
-const applyBasicBackpay = ref(true)
+// 步骤 3 导出与落账（默认只生成 Excel，写入本地收进默认折叠区且不勾选）
+const applyStandards = ref(false)
+const applyBasicBackpay = ref(false)
 const basicBackpayMode = ref<SalaryBriefBackpayApplyMode>('overwrite')
+const localWriteCollapse = ref<string[]>([])
 const exportDetailLoading = ref(false)
 const exportFiscalLoading = ref(false)
 const applyLoading = ref(false)
@@ -682,8 +683,9 @@ async function assignUnmatched(personCode: string, idCard: string): Promise<void
   await runPreview()
 }
 
-async function toggleSelectPerson(person: PersonAdjustmentPreview, checked: boolean): Promise<void> {
+function toggleSelectPerson(person: PersonAdjustmentPreview, checked: boolean): void {
   if (person.status !== 'active') return
+  person.selectedForApply = checked
   const existing = overridesMap.value[person.personKey]
   overridesMap.value = {
     ...overridesMap.value,
@@ -692,20 +694,19 @@ async function toggleSelectPerson(person: PersonAdjustmentPreview, checked: bool
       selectedForApply: checked
     }
   }
-  await recalcWithOverrides()
 }
 
-async function toggleSelectAllFiltered(checked: boolean): Promise<void> {
+function toggleSelectAllFiltered(checked: boolean): void {
   const next = { ...overridesMap.value }
   for (const item of filteredActiveItems.value) {
     if (item.status !== 'active') continue
+    item.selectedForApply = checked
     next[item.personKey] = {
       ...(next[item.personKey] ?? { personKey: item.personKey }),
       selectedForApply: checked
     }
   }
   overridesMap.value = next
-  await recalcWithOverrides()
 }
 
 async function onSaveDrawerSegments(payload: {
@@ -780,6 +781,30 @@ async function handleApplyAtomic(): Promise<void> {
   }
   if (!selectedActiveItems.value.length) {
     ElMessage.warning('请至少勾选 1 名在职变动人员')
+    return
+  }
+  if (!applyStandards.value && !applyBasicBackpay.value) {
+    ElMessage.warning('请先勾选至少一项写入内容（四项标准或补发金额）')
+    return
+  }
+  const writeItems: string[] = []
+  if (applyStandards.value) writeItems.push('更新在职工资四项标准')
+  if (applyBasicBackpay.value) {
+    writeItems.push(
+      `写入补发金额（${basicBackpayMode.value === 'overwrite' ? '覆盖' : '累加'}，净额 ${selectedBackpayNet.value >= 0 ? '+' : ''}${selectedBackpayNet.value.toFixed(2)} 元）`
+    )
+  }
+  try {
+    await ElMessageBox.confirm(
+      `即将对 ${selectedActiveItems.value.length} 名在职人员执行：${writeItems.join('、')}。\n确认写入本地「在职工资」表吗？（写入后可随时一键撤销）`,
+      '确认写入本地在职工资',
+      {
+        type: 'warning',
+        confirmButtonText: '确认写入',
+        cancelButtonText: '取消'
+      }
+    )
+  } catch {
     return
   }
   applyLoading.value = true
@@ -876,7 +901,6 @@ function round2(value: number): number {
       </div>
       <div class="header-actions">
         <el-button size="small" :loading="previewLoading" @click="runPreview()">重新测算</el-button>
-        <el-button size="small" :loading="revertLoading" @click="handleRevertLast">撤销上次写入</el-button>
       </div>
     </header>
 
@@ -1215,6 +1239,9 @@ function round2(value: number): number {
         <el-button type="primary" :disabled="!preview" @click="activeStep = 1">
           下一步：测算核对与行内微调 →
         </el-button>
+        <el-button :disabled="!preview" @click="activeStep = 2">
+          直接去步骤 3：导出与落账 →
+        </el-button>
       </div>
     </div>
 
@@ -1278,16 +1305,17 @@ function round2(value: number): number {
         <el-table
           v-if="activeFilter !== 'isolated'"
           :data="filteredActiveItems"
+          row-key="personKey"
           size="small"
           border
           max-height="420"
           :row-class-name="rowClassName"
         >
-          <el-table-column label="落账" width="54" align="center">
+          <el-table-column label="纳入" width="54" align="center">
             <template #default="{ row }">
               <el-checkbox
                 :model-value="row.selectedForApply"
-                @update:model-value="(val: unknown) => toggleSelectPerson(row, Boolean(val))"
+                @change="(val: unknown) => toggleSelectPerson(row, Boolean(val))"
               />
             </template>
           </el-table-column>
@@ -1368,21 +1396,25 @@ function round2(value: number): number {
           <el-button type="primary" @click="activeStep = 2">下一步：导出与落账 →</el-button>
         </div>
       </template>
+      <div v-else class="action-card">
+        <p class="muted">请先在步骤 1 载入《工资相关数据简表》或调资花名册/工资档案完成测算。</p>
+        <div><el-button type="primary" @click="activeStep = 0">返回步骤 1</el-button></div>
+      </div>
     </div>
 
     <!-- ==================== 步骤 3：导出与双模式落账 ==================== -->
     <div v-show="activeStep === 2" class="step-body">
       <template v-if="preview">
         <div class="action-card">
-          <h3>一、导出核验与财政导入文件（随时可用，不改变本地台账）</h3>
+          <h3>一、生成 Excel 表格（默认推荐，不修改本地在职工资）</h3>
           <p class="muted">
             文件平铺输出至「数据输出」目录且永不覆盖已有文件；财政导入版按方案 6.3 规则将正数补发写入「岗位工资」列、负数补扣写入「薪级工资」列，兼容按工资类别自动拆分。
           </p>
           <div class="export-buttons">
-            <el-button type="primary" plain :loading="exportDetailLoading" @click="handleExportChangeDetail">
+            <el-button type="primary" :loading="exportDetailLoading" @click="handleExportChangeDetail">
               导出 20 列纯公式版《{{ cashOutYm }}工资变动人员明细表（含身份证号）.xlsx》
             </el-button>
-            <el-button type="success" plain :loading="exportFiscalLoading" @click="handleExportFiscalBackpay">
+            <el-button type="success" :loading="exportFiscalLoading" @click="handleExportFiscalBackpay">
               导出财政系统导入版《补发工资.xls》（已选 {{ selectedActiveItems.length }} 人）
             </el-button>
           </div>
@@ -1395,50 +1427,63 @@ function round2(value: number): number {
           </div>
         </div>
 
-        <div class="action-card">
-          <h3>二、写入本地在职工资（仅 `integrated` 本地一体化模式启用）</h3>
-          <template v-if="preview.mode === 'integrated'">
-            <div class="apply-options">
-              <el-checkbox v-model="applyStandards">更新在职工资四项标准（岗位工资、薪级工资、岗位津贴、生活补贴）</el-checkbox>
-              <el-checkbox v-model="applyBasicBackpay">写入补发金额至「基本补发 / 补发工资」列（绝不触碰补扣工资/个税与社保公积金）</el-checkbox>
-              <el-radio-group v-if="applyBasicBackpay" v-model="basicBackpayMode" size="small">
-                <el-radio value="overwrite">覆盖当前补发值</el-radio>
-                <el-radio value="accumulate">累加到当前补发值</el-radio>
-              </el-radio-group>
+        <el-collapse v-model="localWriteCollapse" class="local-write-collapse">
+          <el-collapse-item name="local-write">
+            <template #title>
+              <strong>二、可选：写入本地在职工资（默认不写入，仅在需要同步改本地台账时展开）</strong>
+            </template>
+            <div class="local-write-inner">
+              <p class="muted">
+                默认两项均不勾选，只导出上方 Excel 即可完成业务；如确需同步更新本地「在职工资」台账，请手动勾选写入项并点击确认。
+              </p>
+              <template v-if="preview.mode === 'integrated'">
+                <div class="apply-options">
+                  <el-checkbox v-model="applyStandards">更新在职工资四项标准（岗位工资、薪级工资、岗位津贴、生活补贴）</el-checkbox>
+                  <el-checkbox v-model="applyBasicBackpay">写入补发金额至「基本补发 / 补发工资」列（绝不触碰补扣工资/个税与社保公积金）</el-checkbox>
+                  <el-radio-group v-if="applyBasicBackpay" v-model="basicBackpayMode" size="small">
+                    <el-radio value="overwrite">覆盖当前补发值</el-radio>
+                    <el-radio value="accumulate">累加到当前补发值</el-radio>
+                  </el-radio-group>
+                </div>
+                <div class="apply-summary">
+                  <span>待落账在职人员：<strong>{{ selectedActiveItems.length }} 人</strong>（非在职 {{ preview.calculation.isolatedItems.length }} 人已自动隔离）</span>
+                  <span>本次补发净额：<strong>{{ selectedBackpayNet >= 0 ? '+' : '' }}{{ selectedBackpayNet.toFixed(2) }} 元</strong></span>
+                  <span class="muted">防陈旧签名：{{ preview.snapshotHash }}</span>
+                </div>
+                <div class="export-buttons">
+                  <el-button
+                    type="primary"
+                    :loading="applyLoading"
+                    :disabled="!canProceedApply || !selectedActiveItems.length || (!applyStandards && !applyBasicBackpay)"
+                    @click="handleApplyAtomic"
+                  >
+                    确认单事务原子落账（{{ selectedActiveItems.length }} 人）
+                  </el-button>
+                  <el-button :loading="revertLoading" @click="handleRevertLast">一键撤销上次写入</el-button>
+                </div>
+                <div v-if="applyResult" class="apply-result-box">
+                  <div v-for="msg in applyResult.messages" :key="msg">{{ msg }}</div>
+                </div>
+              </template>
+              <el-alert
+                v-else
+                type="info"
+                :closable="false"
+                show-icon
+                title="当前单位处于「工资表模式（salary-workbook）」：本地在职工资不可直接改写，请使用上方按钮导出财政导入版《补发工资.xls》与 20 列明细表核验后更新源工资表。"
+              />
             </div>
-            <div class="apply-summary">
-              <span>待落账在职人员：<strong>{{ selectedActiveItems.length }} 人</strong>（非在职 {{ preview.calculation.isolatedItems.length }} 人已自动隔离）</span>
-              <span>本次补发净额：<strong>{{ selectedBackpayNet >= 0 ? '+' : '' }}{{ selectedBackpayNet.toFixed(2) }} 元</strong></span>
-              <span class="muted">防陈旧签名：{{ preview.snapshotHash }}</span>
-            </div>
-            <div class="export-buttons">
-              <el-button
-                type="primary"
-                :loading="applyLoading"
-                :disabled="!canProceedApply || !selectedActiveItems.length || (!applyStandards && !applyBasicBackpay)"
-                @click="handleApplyAtomic"
-              >
-                确认单事务原子落账（{{ selectedActiveItems.length }} 人）
-              </el-button>
-              <el-button :loading="revertLoading" @click="handleRevertLast">一键撤销上次写入</el-button>
-            </div>
-            <div v-if="applyResult" class="apply-result-box">
-              <div v-for="msg in applyResult.messages" :key="msg">{{ msg }}</div>
-            </div>
-          </template>
-          <el-alert
-            v-else
-            type="info"
-            :closable="false"
-            show-icon
-            title="当前单位处于「工资表模式（salary-workbook）」：本地在职工资不可直接改写，请使用上方按钮导出财政导入版《补发工资.xls》与 20 列明细表核验后更新源工资表。"
-          />
-        </div>
+          </el-collapse-item>
+        </el-collapse>
 
         <div class="step-footer">
           <el-button @click="activeStep = 1">← 返回步骤 2 核对</el-button>
         </div>
       </template>
+      <div v-else class="action-card">
+        <p class="muted">请先在步骤 1 载入《工资相关数据简表》或调资花名册/工资档案完成测算，再进入步骤 3 导出或落账。</p>
+        <div><el-button type="primary" @click="activeStep = 0">返回步骤 1</el-button></div>
+      </div>
     </div>
 
     <div v-if="isDraggingFiles" class="drop-overlay">
@@ -1600,6 +1645,20 @@ function round2(value: number): number {
   display: flex;
   align-items: center;
   gap: 8px;
+}
+
+.local-write-collapse {
+  border: 1px solid var(--el-border-color-light);
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--el-bg-color);
+  padding: 0 14px;
+}
+
+.local-write-inner {
+  display: grid;
+  gap: 10px;
+  padding-top: 6px;
 }
 
 .param-grid {

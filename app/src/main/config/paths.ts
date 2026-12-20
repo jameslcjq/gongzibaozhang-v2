@@ -153,14 +153,20 @@ export function outputMonthKey(year = new Date().getFullYear(), month = new Date
   return `${year}-${String(month).padStart(2, '0')}`
 }
 
-// 「数据输出」根：平铺放置。调用方应只传文件名，不传子目录。
+export function outputDateKey(date = new Date()): string {
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
+}
+
+// 「数据输出」根：调用方应只传文件名，不传子目录。
 export function getDataOutputPath(...segments: string[]): string {
   return checkedBusinessPath(join(dataOutputRoot, ...segments))
 }
 
-// 「数据输出」防撞：同名已存在时自动加 (2)/(3)… 序号，绝不覆盖。
+// 「数据输出」按当天日期（YYYY-MM-DD）分目录存放；同名已存在时自动加 (2)/(3)… 序号，绝不覆盖。
 export function getUniqueDataOutputPath(fileName: string): string {
-  return uniquePath(join(dataOutputRoot, fileName))
+  const datedDir = checkedBusinessPath(join(dataOutputRoot, outputDateKey()))
+  mkdirSync(datedDir, { recursive: true })
+  return uniquePath(join(datedDir, fileName))
 }
 
 function checkedBusinessPath(path: string): string {
