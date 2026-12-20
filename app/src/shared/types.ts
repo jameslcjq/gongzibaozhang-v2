@@ -1313,6 +1313,21 @@ export type SalaryBriefRevertResult = {
   message: string
 }
 
+/** 本地历史《工资相关数据简表》归档条目（不纳入双机同步）。 */
+export type SavedSalaryBriefSummary = {
+  id: string
+  fileName: string
+  storedPath: string
+  snapshotPath: string
+  title: string
+  /** 简表标题中的截止年月（YYYY-MM），未识别时为空字符串。 */
+  cutoff: string
+  recordCount: number
+  sha256: string
+  importedAt: string
+  isCurrent: boolean
+}
+
 // ---------------------------------------------------------------------------
 // 年度调资补发测算与落账（Phase 3 扩展）
 // ---------------------------------------------------------------------------

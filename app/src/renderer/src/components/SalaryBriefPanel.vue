@@ -23,7 +23,8 @@ import type {
   SalaryBriefBackpayApplyMode,
   SalaryBriefBackpayApplyResult,
   SalaryBriefBackpayPreview,
-  SalaryBriefExportResult
+  SalaryBriefExportResult,
+  SavedSalaryBriefSummary
 } from '@shared/types'
 
 /**
@@ -55,6 +56,8 @@ let watcherPollTimer: number | null = null
 // 步骤 1 全局参数
 const currentBriefPath = ref('')
 const briefClearedManually = ref(false)
+const savedBriefs = ref<SavedSalaryBriefSummary[]>([])
+const selectedSavedBriefId = ref('')
 const adjustmentYear = ref<number>(now.getFullYear())
 const cashOutYm = ref<string>(`${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`)
 const defaultPromotionEffectiveYm = ref<string>(`${now.getFullYear()}-01`)
@@ -164,6 +167,92 @@ const mountedSourceSummary = computed(() => {
   return parts.join(' + ')
 })
 
+function formatSavedBriefLabel(item: SavedSalaryBriefSummary): string {
+  const cutoffText = item.cutoff ? `截止 ${item.cutoff}` : '未标截止'
+  return `${item.fileName}（${cutoffText} · ${item.recordCount}人）`
+}
+
+async function loadSavedBriefs(autoMount = false): Promise<boolean> {
+  try {
+    const list = await window.salaryApi.listSavedSalaryBriefs()
+    savedBriefs.value = list
+    const matched = list.find((item) => item.storedPath === currentBriefPath.value)
+    if (matched) {
+      selectedSavedBriefId.value = matched.id
+      return false
+    }
+    if (autoMount && !currentBriefPath.value && !briefClearedManually.value) {
+      const current = list.find((item) => item.isCurrent) ?? list[0]
+      if (current) {
+        currentBriefPath.value = current.storedPath
+        selectedSavedBriefId.value = current.id
+        return true
+      }
+    }
+    selectedSavedBriefId.value = ''
+    return false
+  } catch {
+    return false
+  }
+}
+
+async function archiveDetectedBriefInBackground(filePath: string): Promise<void> {
+  if (!filePath) return
+  try {
+    const saved = await window.salaryApi.saveSalaryBriefToStore(filePath)
+    const list = await window.salaryApi.listSavedSalaryBriefs()
+    savedBriefs.value = list
+    if (currentBriefPath.value === filePath) {
+      currentBriefPath.value = saved.storedPath
+      selectedSavedBriefId.value = saved.id
+    }
+  } catch {
+    // 静默忽略后台归档异常，不影响当前测算
+  }
+}
+
+async function onSelectSavedBrief(id: string): Promise<void> {
+  if (!id) return
+  try {
+    const updated = await window.salaryApi.setCurrentSavedSalaryBrief(id)
+    savedBriefs.value = updated
+    const target = updated.find((item) => item.id === id)
+    if (!target) return
+    briefClearedManually.value = false
+    currentBriefPath.value = target.storedPath
+    selectedSavedBriefId.value = target.id
+    overridesMap.value = {}
+    assignments.value = {}
+    await runPreview()
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : String(error))
+  }
+}
+
+async function deleteCurrentSavedBrief(): Promise<void> {
+  if (!selectedSavedBriefId.value) return
+  const target = savedBriefs.value.find((item) => item.id === selectedSavedBriefId.value)
+  try {
+    const updated = await window.salaryApi.deleteSavedSalaryBrief(selectedSavedBriefId.value)
+    savedBriefs.value = updated
+    const nextCurrent = updated.find((item) => item.isCurrent) ?? updated[0] ?? null
+    if (nextCurrent) {
+      briefClearedManually.value = false
+      currentBriefPath.value = nextCurrent.storedPath
+      selectedSavedBriefId.value = nextCurrent.id
+      overridesMap.value = {}
+      assignments.value = {}
+      await runPreview()
+    } else {
+      selectedSavedBriefId.value = ''
+      await clearBriefFile()
+    }
+    if (target) ElMessage.success(`已从本地简表库移除：${target.fileName}`)
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : String(error))
+  }
+}
+
 function applyAutoMountedSourcesFromEnv(readiness: ArchivePayrollYearReadiness | null): boolean {
   let changed = false
   const aa = props.importWatcher?.annualAdjustment
@@ -171,6 +260,7 @@ function applyAutoMountedSourcesFromEnv(readiness: ArchivePayrollYearReadiness |
   if (aa?.salaryBriefWorkbookPath && !currentBriefPath.value && !briefClearedManually.value) {
     currentBriefPath.value = aa.salaryBriefWorkbookPath
     changed = true
+    void archiveDetectedBriefInBackground(aa.salaryBriefWorkbookPath)
   }
 
   if (aa?.salaryRosterWorkbookPaths?.length) {
@@ -221,16 +311,17 @@ function ensureWatcherPollingState(): void {
 }
 
 async function fetchYearReadinessAndAutoMount(targetYear = adjustmentYear.value): Promise<void> {
+  const mountedFromStore = await loadSavedBriefs(true)
   try {
     const res = await window.salaryApi.payrollArchive.getYearReadiness(targetYear)
     localReadiness.value = res
-    const changed = applyAutoMountedSourcesFromEnv(res)
+    const changed = applyAutoMountedSourcesFromEnv(res) || mountedFromStore
     ensureWatcherPollingState()
     if ((changed || !preview.value) && hasAnySource.value && !previewLoading.value) {
       await runPreview()
     }
   } catch {
-    const changed = applyAutoMountedSourcesFromEnv(null)
+    const changed = applyAutoMountedSourcesFromEnv(null) || mountedFromStore
     if ((changed || !preview.value) && hasAnySource.value && !previewLoading.value) {
       await runPreview()
     }
@@ -343,18 +434,22 @@ const selectedBackpayNet = computed(() =>
 )
 
 function buildPreviewPayload() {
-  return {
-    filePath: currentBriefPath.value,
-    rosterPaths: [...rosterPaths.value],
-    archiveBatchIds: [...archiveBatchIds.value],
-    ...(ignoreArchiveCalibrationIssues.value ? { ignoreArchiveCalibrationIssues: true } : {}),
-    adjustmentYear: adjustmentYear.value,
-    cashOutYm: cashOutYm.value,
-    defaultPromotionEffectiveYm: defaultPromotionEffectiveYm.value,
-    enginePreference: enginePreference.value,
-    assignments: { ...assignments.value },
-    overrides: Object.values(overridesMap.value)
-  }
+  // 通过 JSON 往返彻底剥离 Vue 3 Reactive Proxy（尤其是 overridesMap 内的嵌套对象与 segments），
+  // 防止 Electron IPC 结构化克隆抛出 "An object could not be cloned."。
+  return JSON.parse(
+    JSON.stringify({
+      filePath: currentBriefPath.value,
+      rosterPaths: [...rosterPaths.value],
+      archiveBatchIds: [...archiveBatchIds.value],
+      ...(ignoreArchiveCalibrationIssues.value ? { ignoreArchiveCalibrationIssues: true } : {}),
+      adjustmentYear: adjustmentYear.value,
+      cashOutYm: cashOutYm.value,
+      defaultPromotionEffectiveYm: defaultPromotionEffectiveYm.value,
+      enginePreference: enginePreference.value,
+      assignments: { ...assignments.value },
+      overrides: Object.values(overridesMap.value)
+    })
+  )
 }
 
 async function runPreview(options: { initializePeriod?: boolean; preserveResult?: boolean } = {}): Promise<void> {
@@ -395,7 +490,18 @@ async function pickBriefFile(): Promise<void> {
   })
   if (!picked?.length) return
   briefClearedManually.value = false
-  currentBriefPath.value = picked[0].filePath
+  try {
+    const saved = await window.salaryApi.saveSalaryBriefToStore(picked[0].filePath)
+    currentBriefPath.value = saved.storedPath
+    await loadSavedBriefs(false)
+    selectedSavedBriefId.value = saved.id
+    ElMessage.success(
+      `已归档到本地简表库：${saved.fileName}${saved.cutoff ? `（截止 ${saved.cutoff} · ${saved.recordCount}人）` : `（${saved.recordCount}人）`}`
+    )
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : String(error))
+    return
+  }
   overridesMap.value = {}
   assignments.value = {}
   await runPreview()
@@ -404,6 +510,7 @@ async function pickBriefFile(): Promise<void> {
 async function clearBriefFile(): Promise<void> {
   briefClearedManually.value = true
   currentBriefPath.value = ''
+  selectedSavedBriefId.value = ''
   overridesMap.value = {}
   assignments.value = {}
   if (hasAnySource.value) {
@@ -938,6 +1045,31 @@ function round2(value: number): number {
               </el-button>
             </div>
           </div>
+          <div v-if="savedBriefs.length" class="saved-brief-bar">
+            <el-select
+              v-model="selectedSavedBriefId"
+              size="small"
+              placeholder="从本机历史简表库切换"
+              style="flex: 1"
+              @change="onSelectSavedBrief"
+            >
+              <el-option
+                v-for="item in savedBriefs"
+                :key="item.id"
+                :label="formatSavedBriefLabel(item)"
+                :value="item.id"
+              />
+            </el-select>
+            <el-button
+              v-if="selectedSavedBriefId"
+              size="small"
+              link
+              type="danger"
+              @click="deleteCurrentSavedBrief"
+            >
+              移除归档
+            </el-button>
+          </div>
           <div class="file-name">
             {{
               currentBriefPath
@@ -1462,6 +1594,12 @@ function round2(value: number): number {
   padding: 12px 14px;
   display: grid;
   gap: 10px;
+}
+
+.saved-brief-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 
 .param-grid {

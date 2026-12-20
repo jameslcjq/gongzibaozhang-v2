@@ -78,6 +78,7 @@ import type {
   SalaryBriefPreview,
   SalaryBriefPreviewInput,
   SalaryBriefRevertResult,
+  SavedSalaryBriefSummary,
   TownshipCheckApplyResult,
   RetireeHousingApplyInput,
   RetireeHousingApplyResult,
@@ -521,6 +522,14 @@ const salaryApi = {
     ipcRenderer.invoke('salary-brief:export-change-detail', input),
   exportFiscalBackpayWorkbook: (input: SalaryBriefExportFiscalBackpayInput): Promise<SalaryBriefExportResult> =>
     ipcRenderer.invoke('salary-brief:export-fiscal-backpay', input),
+  listSavedSalaryBriefs: (): Promise<SavedSalaryBriefSummary[]> =>
+    ipcRenderer.invoke('salary-brief:store-list'),
+  saveSalaryBriefToStore: (filePath: string): Promise<SavedSalaryBriefSummary> =>
+    ipcRenderer.invoke('salary-brief:store-save', filePath),
+  setCurrentSavedSalaryBrief: (id: string): Promise<SavedSalaryBriefSummary[]> =>
+    ipcRenderer.invoke('salary-brief:store-set-current', id),
+  deleteSavedSalaryBrief: (id: string): Promise<SavedSalaryBriefSummary[]> =>
+    ipcRenderer.invoke('salary-brief:store-delete', id),
   previewTownshipCheck: (): Promise<TownshipCheckPreview> => ipcRenderer.invoke('township-check:preview'),
   applyTownshipCheck: (input: { selectedKeys: string[] }): Promise<TownshipCheckApplyResult> =>
     ipcRenderer.invoke('township-check:apply', input),

@@ -35,7 +35,8 @@ import type {
   SalaryBriefParseRostersResult,
   SalaryBriefPreview,
   SalaryBriefPreviewInput,
-  SalaryBriefRevertResult
+  SalaryBriefRevertResult,
+  SavedSalaryBriefSummary
 } from '../../../shared/types'
 import {
   applySalaryBrief,
@@ -50,6 +51,12 @@ import {
   exportFiscalBackpayWorkbook,
   exportSalaryAdjustmentChangeDetail
 } from '../../services/salaryBrief/salaryAdjustmentExport'
+import {
+  deleteSavedSalaryBrief,
+  listSavedSalaryBriefs,
+  saveSalaryBriefFile,
+  setCurrentSavedSalaryBrief
+} from '../../services/salaryBrief/salaryBriefStore'
 import type { TownshipCheckApplyResult, TownshipCheckPreview, TownshipCheckRevertResult } from '../../../shared/types'
 import { applyTownshipCheck, previewTownshipCheck, revertLastTownshipCheck } from '../../services/township-allowance/townshipAllowanceCheck'
 import type { RetireeHousingApplyResult, RetireeHousingPreview, RetireeHousingRevertResult } from '../../../shared/types'
@@ -80,6 +87,20 @@ export function registerAdjustmentIpc(ipcMain: Pick<IpcMain, 'handle'>): void {
     applySalaryBrief({ ...assertBriefInput(input), selectedKeys: Array.isArray(input?.selectedKeys) ? input.selectedKeys.map(String) : [] })
   )
   ipcMain.handle('salary-brief:revert-last', (): Promise<SalaryBriefRevertResult> => revertLastSalaryBrief())
+  // 本地《工资相关数据简表》历史归档（不纳入双机同步）
+  ipcMain.handle('salary-brief:store-list', (): SavedSalaryBriefSummary[] => listSavedSalaryBriefs())
+  ipcMain.handle(
+    'salary-brief:store-save',
+    (_event, filePath: string): Promise<SavedSalaryBriefSummary> => saveSalaryBriefFile(String(filePath ?? ''))
+  )
+  ipcMain.handle(
+    'salary-brief:store-set-current',
+    (_event, id: string): SavedSalaryBriefSummary[] => setCurrentSavedSalaryBrief(String(id ?? ''))
+  )
+  ipcMain.handle(
+    'salary-brief:store-delete',
+    (_event, id: string): SavedSalaryBriefSummary[] => deleteSavedSalaryBrief(String(id ?? ''))
+  )
   // 年度调资补发测算与落账（阶段三）
   ipcMain.handle(
     'salary-brief:parse-rosters',

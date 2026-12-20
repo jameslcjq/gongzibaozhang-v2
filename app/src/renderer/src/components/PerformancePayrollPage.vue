@@ -10,7 +10,8 @@ import type {
 import type {
   ImportWatcherStatus,
   IntegratedHistorySalaryPeriod,
-  PerformancePayrollGenerateResult
+  PerformancePayrollGenerateResult,
+  SavedSalaryBriefSummary
 } from '@shared/types'
 
 const props = defineProps<{
@@ -34,6 +35,8 @@ const secondMonth = ref(now.getMonth() + 1)
 const briefPath = ref('')
 const briefName = ref('')
 const briefClearedManually = ref(false)
+const savedBriefs = ref<SavedSalaryBriefSummary[]>([])
+const selectedSavedBriefId = ref('')
 const archiveSourceRef = ref<InstanceType<typeof ArchivePayrollSourceDialog> | null>(null)
 const archiveBatches = ref<ArchiveBatchPayrollSummary[]>([])
 const ignoreArchiveCalibrationIssues = ref(false)
@@ -87,12 +90,74 @@ const firstIssueBatchId = computed(
   () => archiveBatches.value.find((b) => b.issueCount > 0)?.batchId ?? ''
 )
 
+function formatSavedBriefLabel(item: SavedSalaryBriefSummary): string {
+  const cutoffText = item.cutoff ? `截止 ${item.cutoff}` : '未标截止'
+  return `${item.fileName}（${cutoffText} · ${item.recordCount}人）`
+}
+
+async function loadSavedBriefs(autoMount = false): Promise<void> {
+  try {
+    const list = await window.salaryApi.listSavedSalaryBriefs()
+    savedBriefs.value = list
+    const matched = list.find((item) => item.storedPath === briefPath.value)
+    if (matched) {
+      selectedSavedBriefId.value = matched.id
+      return
+    }
+    if (autoMount && !briefPath.value && !briefClearedManually.value) {
+      const current = list.find((item) => item.isCurrent) ?? list[0]
+      if (current) {
+        briefPath.value = current.storedPath
+        briefName.value = current.fileName
+        selectedSavedBriefId.value = current.id
+        return
+      }
+    }
+    selectedSavedBriefId.value = ''
+  } catch {
+    // ignore
+  }
+}
+
+async function archiveDetectedBriefInBackground(filePath: string): Promise<void> {
+  if (!filePath) return
+  try {
+    const saved = await window.salaryApi.saveSalaryBriefToStore(filePath)
+    const list = await window.salaryApi.listSavedSalaryBriefs()
+    savedBriefs.value = list
+    if (briefPath.value === filePath) {
+      briefPath.value = saved.storedPath
+      briefName.value = saved.fileName
+      selectedSavedBriefId.value = saved.id
+    }
+  } catch {
+    // ignore
+  }
+}
+
+async function onSelectSavedBrief(id: string): Promise<void> {
+  if (!id) return
+  try {
+    const updated = await window.salaryApi.setCurrentSavedSalaryBrief(id)
+    savedBriefs.value = updated
+    const target = updated.find((item) => item.id === id)
+    if (!target) return
+    briefClearedManually.value = false
+    briefPath.value = target.storedPath
+    briefName.value = target.fileName
+    selectedSavedBriefId.value = target.id
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : String(error))
+  }
+}
+
 function syncDetectedBriefFromWatcher(): void {
   const detectedPath = props.importWatcher?.annualAdjustment?.salaryBriefWorkbookPath
   const detectedName = props.importWatcher?.annualAdjustment?.salaryBriefWorkbookName
   if (detectedPath && !briefPath.value && !briefClearedManually.value) {
     briefPath.value = detectedPath
     briefName.value = detectedName || detectedPath.split(/[\\/]/).pop() || ''
+    void archiveDetectedBriefInBackground(detectedPath)
   }
 }
 
@@ -162,7 +227,8 @@ watch(secondYear, (nextYear) => {
   void fetchYearReadiness(nextYear)
 })
 
-onMounted(() => {
+onMounted(async () => {
+  await loadSavedBriefs(true)
   syncDetectedBriefFromWatcher()
   void fetchYearReadiness(secondYear.value)
 })
@@ -272,14 +338,25 @@ async function pickBriefFile(): Promise<void> {
   })
   if (!picked?.length) return
   briefClearedManually.value = false
-  briefPath.value = picked[0].filePath
-  briefName.value = picked[0].fileName
+  try {
+    const saved = await window.salaryApi.saveSalaryBriefToStore(picked[0].filePath)
+    briefPath.value = saved.storedPath
+    briefName.value = saved.fileName
+    await loadSavedBriefs(false)
+    selectedSavedBriefId.value = saved.id
+    ElMessage.success(
+      `已归档到本地简表库：${saved.fileName}${saved.cutoff ? `（截止 ${saved.cutoff} · ${saved.recordCount}人）` : `（${saved.recordCount}人）`}`
+    )
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : String(error))
+  }
 }
 
 function clearBriefFile(): void {
   briefClearedManually.value = true
   briefPath.value = ''
   briefName.value = ''
+  selectedSavedBriefId.value = ''
 }
 
 function openArchivePicker(): void {
@@ -486,9 +563,24 @@ async function openResult(): Promise<void> {
         <div class="optional-row">
           <div class="optional-info">
             <strong>工资相关数据简表（可选）</strong>
-            <span class="optional-file-name">{{ briefName || '未选择（放入「数据导入」目录后将自动载入）' }}</span>
+            <span class="optional-file-name">{{ briefName || '未选择（已归档到本地简表库后将自动载入）' }}</span>
           </div>
           <div class="optional-actions">
+            <el-select
+              v-if="savedBriefs.length"
+              v-model="selectedSavedBriefId"
+              size="small"
+              placeholder="切换本机已存简表"
+              style="width: 240px"
+              @change="onSelectSavedBrief"
+            >
+              <el-option
+                v-for="item in savedBriefs"
+                :key="item.id"
+                :label="formatSavedBriefLabel(item)"
+                :value="item.id"
+              />
+            </el-select>
             <el-button size="small" @click="pickBriefFile">{{ briefPath ? '更换简表' : '单独选简表' }}</el-button>
             <el-button v-if="briefPath" size="small" link type="danger" @click="clearBriefFile">清除</el-button>
           </div>
