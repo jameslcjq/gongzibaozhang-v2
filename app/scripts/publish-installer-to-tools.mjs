@@ -1,4 +1,4 @@
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, unlinkSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -34,8 +34,12 @@ const removed = []
 for (const name of readdirSync(TOOLS_DIR)) {
   if (!name.startsWith(prefix)) continue
   if (!name.endsWith('.exe') && !name.endsWith('.exe.blockmap')) continue
-  rmSync(join(TOOLS_DIR, name), { force: true })
-  removed.push(name)
+  try {
+    unlinkSync(join(TOOLS_DIR, name))
+    removed.push(name)
+  } catch (err) {
+    console.warn(`[publish-installer] 跳过无法删除的旧文件 ${name}: ${err?.message ?? err}`)
+  }
 }
 
 function moveFile(src, dest) {
