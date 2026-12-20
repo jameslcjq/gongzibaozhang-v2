@@ -88,6 +88,7 @@ import {
 import {
   FISCAL_COL_POST_SALARY,
   FISCAL_COL_SCALE_SALARY,
+  buildAdjustedIntegratedSalaryRow,
   buildAnnualPromotionStatsWorkbook,
   buildChangeDetailWorkbook,
   exportFiscalBackpayWorkbook,
@@ -1281,9 +1282,34 @@ describe('年度调资补发落账与双导出集成（T9 & T10）', () => {
       overrides: []
     })
 
-    // 胡峰因结构异常自动移出 Sheet 1，进入 Sheet 2 隔离
+    // 胡峰因结构异常自动移出 Sheet 1，进入 Sheet 2 隔离且清空异常月数/金额
     expect(res.activeItems.map((i) => i.name)).toEqual(['许堂娥'])
     expect(res.isolatedItems.map((i) => i.name)).toEqual(['胡峰'])
+    expect(res.isolatedItems[0].segments).toEqual([])
+    expect(res.isolatedItems[0].totalBackpay).toBe(0)
+
+    const previewObj = {
+      filePath: 'brief.xls',
+      fileName: 'brief.xls',
+      title: brief.title,
+      cutoff: brief.cutoff,
+      mode: 'integrated' as const,
+      period: { year: 2026, month: 12 },
+      briefCount: 2,
+      matchedCount: 2,
+      matchedByName: 2,
+      snapshotHash: 'test',
+      rosters: [scaleRoster, titleRoster],
+      calculation: res,
+      warnings: []
+    }
+    const detailWb = buildChangeDetailWorkbook(previewObj)
+    const sheet2 = detailWb.Sheets[detailWb.SheetNames[1]]
+    expect(sheet2['B3']?.v).toBe('胡峰')
+    expect(sheet2['E3']?.v).toBe(0)
+    expect(sheet2['H3']?.v).toBe(0)
+    expect(sheet2['J3']?.v).toBe(0)
+    expect(String(sheet2['K3']?.v)).toBe('单走直接支付/单独核定（工资结构异常，不进统发表）')
 
     // 许堂娥：2027-01 起薪的职称段在 2026-12 尚未生效，岗位/津贴保持原值，仅薪级 +78 生效
     const xu = res.activeItems[0]
@@ -1296,29 +1322,208 @@ describe('年度调资补发落账与双导出集成（T9 & T10）', () => {
     expect(xu.totalBackpay).toBe(858) // 78 * 11
 
     // 校验 32 列统计表公式
-    const statsWb = await buildAnnualPromotionStatsWorkbook(
-      {
-        filePath: 'brief.xls',
-        fileName: 'brief.xls',
-        title: brief.title,
-        cutoff: brief.cutoff,
-        mode: 'integrated',
-        period: { year: 2026, month: 12 },
-        briefCount: 2,
-        matchedCount: 2,
-        matchedByName: 2,
-        snapshotHash: 'test',
-        rosters: [scaleRoster, titleRoster],
-        calculation: res,
-        warnings: []
-      },
-      '沭阳塘沟高级中学'
-    )
+    const statsWb = await buildAnnualPromotionStatsWorkbook(previewObj, '沭阳塘沟高级中学')
     const ws = statsWb.getWorksheet('Sheet1')!
     expect(ws.getCell('B10').value).toBe('许堂娥')
     expect((ws.getCell('J10').value as { formula?: string; result?: number }).formula).toBe('(F10+G10+H10-C10-D10-E10)*I10')
     expect((ws.getCell('J10').value as { formula?: string; result?: number }).result).toBe(858)
     expect((ws.getCell('AF10').value as { formula?: string; result?: number }).formula).toBe('J10+N10+R10+Z10')
     expect((ws.getCell('AF9').value as { formula?: string }).formula).toBe('SUM(AF10:AF10)')
+  })
+
+  it('T13：周东舰双重津贴按起薪月识别薪级带动（32列+20列一致）且002主表清零补发并重算应发/实发', async () => {
+    const zhouItem = {
+      personKey: 'ID-ZHOU',
+      idCard: '321322198701221823',
+      personCode: '0008',
+      name: '周东舰',
+      rank: '专技九级',
+      salaryType: '事业',
+      deptOrder: 8,
+      briefRowNumber: 8,
+      workStartYm: '2011-12',
+      appointmentYm: '2026-02',
+      remark: '',
+      status: 'active' as const,
+      calcMode: 'history_exact' as const,
+      rosterVerified: true,
+      manualAdjusted: false,
+      isProbationConversion: false,
+      hasDualAllowanceWarning: false,
+      warnings: [],
+      missingHistoryMonths: [],
+      standardDiff: {
+        岗位工资: { before: 2404, after: 2651, delta: 247 },
+        薪级工资: { before: 1667, after: 1764, delta: 97 },
+        岗位津贴: { before: 882, after: 1024, delta: 142 }
+      },
+      beforeAmounts: { 岗位工资: 2404, 薪级工资: 1667, 岗位津贴: 882, 生活补贴: 985, 教护津贴: 0 },
+      afterAmounts: { 岗位工资: 2651, 薪级工资: 1764, 岗位津贴: 1024, 生活补贴: 985, 教护津贴: 0 },
+      currentBasicBackpay: 0,
+      segments: [
+        {
+          segmentId: 's1',
+          field: '薪级工资' as const,
+          source: 'roster' as const,
+          rosterType: 'annual_promotion' as const,
+          effectiveYm: '2026-01',
+          beforeAmount: 1667,
+          afterAmount: 1764,
+          monthlyDelta: 97,
+          monthsCount: 11,
+          backpayAmount: 1067,
+          isEstimated: false,
+          missingHistoryMonths: []
+        },
+        {
+          segmentId: 'a1',
+          field: '岗位津贴' as const,
+          source: 'roster' as const,
+          // 刻意模拟 OCR 批次归类为 title_change，验证仍按 2026-01 匹配薪级起薪月识别为「薪级带动」
+          rosterType: 'title_change' as const,
+          effectiveYm: '2026-01',
+          beforeAmount: 882,
+          afterAmount: 972,
+          monthlyDelta: 90,
+          monthsCount: 11,
+          backpayAmount: 990,
+          isEstimated: false,
+          missingHistoryMonths: []
+        },
+        {
+          segmentId: 'p1',
+          field: '岗位工资' as const,
+          source: 'roster' as const,
+          rosterType: 'title_change' as const,
+          effectiveYm: '2026-03',
+          beforeAmount: 2404,
+          afterAmount: 2651,
+          monthlyDelta: 247,
+          monthsCount: 9,
+          backpayAmount: 2223,
+          isEstimated: false,
+          missingHistoryMonths: []
+        },
+        {
+          segmentId: 'a2',
+          field: '岗位津贴' as const,
+          source: 'roster' as const,
+          rosterType: 'title_change' as const,
+          effectiveYm: '2026-03',
+          beforeAmount: 972,
+          afterAmount: 1024,
+          monthlyDelta: 52,
+          monthsCount: 9,
+          backpayAmount: 468,
+          isEstimated: false,
+          missingHistoryMonths: []
+        }
+      ],
+      totalBackpay: 4748,
+      monthlyBreakdown: [],
+      selectedForApply: true,
+      rowId: 8
+    }
+
+    const preview = {
+      filePath: 'brief.xls',
+      fileName: 'brief.xls',
+      title: '工资简表',
+      cutoff: '2026.12',
+      mode: 'integrated' as const,
+      period: { year: 2026, month: 12 },
+      briefCount: 1,
+      matchedCount: 1,
+      matchedByName: 1,
+      snapshotHash: 'test',
+      rosters: [],
+      calculation: {
+        adjustmentYear: 2026,
+        cashOutYm: '2026-12',
+        defaultPromotionEffectiveYm: '2026-01',
+        enginePreference: 'auto' as const,
+        effectiveCalcMode: 'history_exact' as const,
+        windowReadiness: { startYm: '2026-01', endYm: '2026-11', availableMonths: [], missingMonths: [] },
+        activeItems: [zhouItem],
+        isolatedItems: [],
+        summary: {
+          activeCount: 1,
+          selectedCount: 1,
+          isolatedCount: 0,
+          warningCount: 0,
+          estimatedCount: 0,
+          probationCount: 0,
+          dualAllowanceCount: 0,
+          monthlyDeltaTotal: 486,
+          monthlyDeltaByField: { 岗位工资: 247, 薪级工资: 97, 岗位津贴: 142, 生活补贴: 0, 教护津贴: 0 },
+          positiveBackpayTotal: 4748,
+          negativeBackpayTotal: 0,
+          netBackpayTotal: 4748
+        }
+      },
+      warnings: []
+    }
+
+    // 1. 20 列明细表备注应为「薪级带动+90元×12个月」
+    const detailWb = buildChangeDetailWorkbook(preview)
+    const sheet1 = detailWb.Sheets[detailWb.SheetNames[0]]
+    expect(String(sheet1['T4']?.v)).toContain('薪级带动+90元×12个月(2026-01起)、职称带动+52元×10个月(2026-03起)')
+
+    // 2. 32 列统计表 H10=972, U10=972, J10=2057, Z10=2691, AF10=4748
+    const statsWb = await buildAnnualPromotionStatsWorkbook(preview, '沭阳塘沟高级中学')
+    const ws = statsWb.getWorksheet('Sheet1')!
+    expect(ws.getCell('H10').value).toBe(972)
+    expect(ws.getCell('U10').value).toBe(972)
+    expect((ws.getCell('J10').value as { result?: number }).result).toBe(2057)
+    expect((ws.getCell('Z10').value as { result?: number }).result).toBe(2691)
+    expect((ws.getCell('AF10').value as { result?: number }).result).toBe(4748)
+
+    // 3. 一体化 002 主表：AA(补发工资)=0，应发工资严格按应发项求和，实发合计=应发-代扣
+    const headers = [
+      '业务年度', '月份', '部门内序号', '姓名',
+      '岗位工资', '薪级工资', '岗位津贴', '生活补贴', '教（工）龄补贴', '交通费', '住房补贴', '补发工资',
+      '公积金', '养老保险缴费', '职业年金缴费', '医疗保险', '失业保险',
+      '代扣工资', '实发合计', '应发工资'
+    ]
+    const colNameByHeader = new Map(headers.map((h) => [h, h]))
+    const rawRow: Record<string, unknown> = {
+      姓名: '叶志中',
+      岗位工资: 2404,
+      薪级工资: 1196,
+      岗位津贴: 882,
+      生活补贴: 985,
+      '教（工）龄补贴': 5,
+      交通费: 300,
+      住房补贴: 1742,
+      补发工资: 990,
+      公积金: 1034,
+      养老保险缴费: 525.84,
+      职业年金缴费: 262.92,
+      医疗保险: 136.46,
+      失业保险: 32.87,
+      代扣工资: 1992.09,
+      实发合计: 6691.91,
+      应发工资: 8684
+    }
+    const yeAdj = {
+      ...zhouItem,
+      name: '叶志中',
+      afterAmounts: { 岗位工资: 2404, 薪级工资: 1286, 岗位津贴: 882, 生活补贴: 985, 教护津贴: 0 },
+      totalBackpay: 990
+    }
+    const row = buildAdjustedIntegratedSalaryRow({
+      headers,
+      colNameByHeader,
+      rawRow,
+      targetYear: 2026,
+      targetMonth: 12,
+      deptOrder: 1,
+      adj: yeAdj
+    })
+    expect(row[headers.indexOf('薪级工资')]).toBe(1286)
+    expect(row[headers.indexOf('补发工资')]).toBe(0)
+    expect(row[headers.indexOf('应发工资')]).toBe(7604)
+    expect(row[headers.indexOf('代扣工资')]).toBe(1992.09)
+    expect(row[headers.indexOf('实发合计')]).toBe(5611.91)
   })
 })

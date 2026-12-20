@@ -149,12 +149,17 @@ export async function generatePerformancePayrollFromHistory(
       if (!prev) {
         mergedByName.set(k, rec)
       } else {
+        const useArchiveAppointment =
+          Boolean(rec.appointmentYm) &&
+          (!prev.appointmentYm || rec.appointmentYm > prev.appointmentYm)
         mergedByName.set(k, {
           ...prev,
-          appointmentYm: rec.appointmentYm || prev.appointmentYm,
-          appointmentIsEffectiveYm: rec.appointmentYm ? rec.appointmentIsEffectiveYm : prev.appointmentIsEffectiveYm,
+          appointmentYm: useArchiveAppointment ? rec.appointmentYm : prev.appointmentYm,
+          appointmentIsEffectiveYm: useArchiveAppointment
+            ? rec.appointmentIsEffectiveYm
+            : prev.appointmentIsEffectiveYm,
           workStartYm: prev.workStartYm || rec.workStartYm,
-          amounts: { ...prev.amounts, ...rec.amounts }
+          amounts: { ...rec.amounts, ...prev.amounts }
         })
       }
     }
@@ -678,13 +683,17 @@ function buildPerformancePlan(
       isValidYm(workStartYm) && Number(workStartYm.slice(0, 4)) === targetYear
     const startMonth = isTargetYearNewHire ? Number(workStartYm.slice(5, 7)) : 0
     const paidMonthsInYear = options.historyMonthsByIdCard?.get(normalizeIdCard(second.idCard)) ?? []
+    const isProbationNewHire =
+      !isTargetYearNewHire && (Math.abs(postV - 578) < 0.01 || Math.abs(second.jobSalary - 2398) < 0.01)
     const months =
       isTargetYearNewHire && startMonth >= 1 && startMonth <= 12
         ? 12 - startMonth + 1
-        : paidMonthsInYear.length > 0
-          ? paidMonthsInYear.length
-          : 4
-    const suspectedTransfer = !isTargetYearNewHire && postV >= 700
+        : isProbationNewHire
+          ? 4
+          : paidMonthsInYear.length > 0
+            ? paidMonthsInYear.length
+            : 4
+    const suspectedTransfer = !isTargetYearNewHire && !isProbationNewHire && postV >= 700
     const remark = isTargetYearNewHire
       ? `${targetYear}.${startMonth}新参加工作人员，工龄从${targetYear}年${startMonth}月计算`
       : suspectedTransfer
@@ -718,8 +727,8 @@ function buildPerformancePlan(
       description: isTargetYearNewHire
         ? `前月无此人，按工作时间 ${workStartYm} 自动计算计发月份为 ${months} 个月，基本工资填 0`
         : suspectedTransfer
-          ? `前月无此人且义教津贴为 ${postV}（非应届试用期 578），疑似年中调入；基本工资暂填 0、计发月份暂填 4，请核对原单位去年12月基本工资与实际调入月份`
-          : '前月无此人，基本工资填 0、计发月份默认填 4，请核对实际参加工作/调入月份'
+          ? `前月无此人且义教津贴为 ${postV}（非应届试用期 578），疑似年中调入；基本工资暂填 0、计发月份暂填 ${months}，请核对原单位去年12月基本工资与实际调入月份`
+          : `前月无此人，基本工资填 0、计发月份默认填 ${months}，请核对实际参加工作/调入月份`
     })
   }
 

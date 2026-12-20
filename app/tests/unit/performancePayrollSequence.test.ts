@@ -460,4 +460,27 @@ describe('绩效工资表序号与基础口径', () => {
       ['赵早退', 0, '退休（2026年未在岗）']
     ])
   })
+
+  it('新入职见习人员(岗位津贴578)即使11月起发工资，计发月份仍默认按4个月(9-12月)计算，不降为2个月', () => {
+    const first = dataset(2025, 12, [])
+    const second = dataset(2026, 12, [
+      { name: '纪扬', idCard: '321322200309010011', jobSalary: 2398, salaryLevel: 0, postAllowance: 578, livingAllowance: 985, departmentSequence: 1 },
+      { name: '梁调入', idCard: '320823197808173102', jobSalary: 3586, salaryLevel: 2173, postAllowance: 1189, livingAllowance: 985, departmentSequence: 2 }
+    ])
+    const historyMonthsByIdCard = new Map<string, number[]>([
+      ['321322200309010011', [11, 12]],
+      ['320823197808173102', [10, 11, 12]]
+    ])
+
+    const result = generatePerformancePayroll(
+      { unitName: '测试中学', first, second, targetYear: 2026 },
+      { historyMonthsByIdCard, availableYearMonths: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] }
+    )
+    const rows = readSheet(result.filePath).slice(1, -1)
+
+    expect(rows.map((row) => [row[1], row[10]])).toEqual([
+      ['纪扬', 4],
+      ['梁调入', 3]
+    ])
+  })
 })

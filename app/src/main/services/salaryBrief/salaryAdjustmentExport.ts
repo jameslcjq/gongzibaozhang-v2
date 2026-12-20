@@ -673,13 +673,17 @@ function buildIsolatedDetailWorksheet(params: {
     setCell(sheet, r, 8, { t: 'n', f: `G${excelRow}*H${excelRow}`, v: titleAmount, z: '0.00' })
     setCell(sheet, r, 9, { t: 'n', f: `F${excelRow}+I${excelRow}`, v: totalAmount, z: '0.00' })
 
+    const isAbnormalStructure =
+      item.remark.includes('工资结构异常') || item.remark.includes('单独核定')
     const noteParts: string[] = []
     if (item.remark) noteParts.push(item.remark)
-    if (item.status === 'departed_or_inactive') {
-      const m = Math.max(scaleMonths, titleMonths)
-      noteParts.push(m > 0 ? `年内离校/停发（按在岗 ${m} 个月补发，不在当月统发表）` : '非在职/停发（不在当月统发表）')
-    } else if (item.status === 'unmatched' && !item.remark) {
-      noteParts.push('未匹配到当期在职工资表')
+    if (!isAbnormalStructure) {
+      if (item.status === 'departed_or_inactive') {
+        const m = Math.max(scaleMonths, titleMonths)
+        noteParts.push(m > 0 ? `年内离校/停发（按在岗 ${m} 个月补发，不在当月统发表）` : '非在职/停发（不在当月统发表）')
+      } else if (item.status === 'unmatched' && !item.remark) {
+        noteParts.push('未匹配到当期在职工资表')
+      }
     }
     setCell(sheet, r, 10, { t: 's', v: noteParts.join('；') })
   })
@@ -776,11 +780,12 @@ function isScaleDrivenAllowanceSegment(
   postSegs: BackpaySegment[],
   scaleSegs: BackpaySegment[]
 ): boolean {
-  if (seg.rosterType === 'annual_promotion') return true
-  if (seg.rosterType === 'title_change') return false
   const matchesScaleYm = scaleSegs.some((s) => s.effectiveYm === seg.effectiveYm)
   const matchesPostYm = postSegs.some((s) => s.effectiveYm === seg.effectiveYm)
   if (matchesScaleYm && !matchesPostYm) return true
+  if (matchesPostYm && !matchesScaleYm) return false
+  if (seg.rosterType === 'annual_promotion') return true
+  if (seg.rosterType === 'title_change') return false
   if (seg.effectiveYm.endsWith('-01') && !matchesPostYm) return true
   return false
 }
@@ -1228,6 +1233,115 @@ export async function exportAnnualPromotionStatsWorkbook(
 // 导出表 4：一体化系统导入版《工资-事业_{兑现月}.xls》（50 列 002 表 + 6 张隐藏字典表）
 // ---------------------------------------------------------------------------
 
+const INTEGRATED_EARNING_HEADERS = new Set([
+  '岗位工资',
+  '薪级工资',
+  '岗位津贴',
+  '生活补贴',
+  '绩效工资',
+  '工作性津贴',
+  '教（工）龄补贴',
+  '特岗性津补贴',
+  '交通费',
+  '公车补贴',
+  '住房补贴',
+  '基础绩效奖',
+  '补发工资',
+  '其他一',
+  '其他二',
+  '其他三'
+])
+
+const INTEGRATED_DEDUCTION_HEADERS = new Set([
+  '补扣工资',
+  '当月个人所得税',
+  '公积金',
+  '养老保险缴费',
+  '职业年金缴费',
+  '医疗保险',
+  '失业保险',
+  '支出一',
+  '支出二',
+  '支出三'
+])
+
+function toFiniteNumber(value: string | number | undefined): number {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : 0
+  if (typeof value === 'string') {
+    const trimmed = value.trim().replace(/,/g, '')
+    if (!trimmed) return 0
+    const parsed = Number(trimmed)
+    return Number.isFinite(parsed) ? parsed : 0
+  }
+  return 0
+}
+
+/**
+ * 构建并重算一体化导入版 002 主工资表单行（纯函数，便于测试校验）：
+ * - 仅更新四项标准（岗位工资、薪级工资、岗位津贴、生活补贴）；
+ * - 补发工资列恒置 0（补发金额由独立《补发工资.xls》导入，严禁重复发放）；
+ * - 严格按当行各应发项重新求和写入「应发工资」，按扣款项求和写入「代扣工资」，「实发合计 = 应发工资 - 代扣工资」。
+ */
+export function buildAdjustedIntegratedSalaryRow(params: {
+  headers: string[]
+  colNameByHeader: Map<string, string>
+  rawRow: Record<string, unknown>
+  targetYear: number
+  targetMonth: number
+  deptOrder: number
+  adj?: PersonAdjustmentPreview
+}): Array<string | number> {
+  const { headers, colNameByHeader, rawRow, targetYear, targetMonth, deptOrder, adj } = params
+  const rowValues: Array<string | number> = headers.map((header) => {
+    const colName = colNameByHeader.get(header)
+    const rawVal = colName ? rawRow[colName] : ''
+    if (header === '业务年度') return targetYear
+    if (header === '月份') return targetMonth
+    if (header === '部门内序号') return deptOrder
+    if (header === '补发工资') return 0
+    if (adj) {
+      if (header === '岗位工资' && adj.afterAmounts?.['岗位工资'] !== undefined) {
+        return round2(adj.afterAmounts['岗位工资'])
+      }
+      if (header === '薪级工资' && adj.afterAmounts?.['薪级工资'] !== undefined) {
+        return round2(adj.afterAmounts['薪级工资'])
+      }
+      if (header === '岗位津贴' && adj.afterAmounts?.['岗位津贴'] !== undefined) {
+        return round2(adj.afterAmounts['岗位津贴'])
+      }
+      if (header === '生活补贴' && adj.afterAmounts?.['生活补贴'] !== undefined) {
+        return round2(adj.afterAmounts['生活补贴'])
+      }
+    }
+    if (rawVal === null || rawVal === undefined) return ''
+    if (typeof rawVal === 'number') return Number.isFinite(rawVal) ? rawVal : 0
+    return String(rawVal)
+  })
+
+  let grossPay = 0
+  let totalDeductions = 0
+  let grossIdx = -1
+  let deductionIdx = -1
+  let netIdx = -1
+
+  headers.forEach((header, idx) => {
+    if (INTEGRATED_EARNING_HEADERS.has(header)) {
+      grossPay = round2(grossPay + toFiniteNumber(rowValues[idx]))
+    } else if (INTEGRATED_DEDUCTION_HEADERS.has(header)) {
+      totalDeductions = round2(totalDeductions + toFiniteNumber(rowValues[idx]))
+    }
+    if (header === '应发工资') grossIdx = idx
+    if (header === '代扣工资') deductionIdx = idx
+    if (header === '实发合计') netIdx = idx
+  })
+
+  if (deductionIdx >= 0) rowValues[deductionIdx] = totalDeductions
+  if (grossIdx >= 0) rowValues[grossIdx] = grossPay
+  if (netIdx >= 0) rowValues[netIdx] = round2(grossPay - totalDeductions)
+
+  return rowValues
+}
+
 export async function exportAdjustedIntegratedSalaryWorkbook(
   input: SalaryBriefExportFiscalBackpayInput
 ): Promise<SalaryBriefExportResult> {
@@ -1263,44 +1377,24 @@ export async function exportAdjustedIntegratedSalaryWorkbook(
 
   const aoa: Array<Array<string | number>> = [headers]
   let updatedCount = 0
-  let totalBackpay = 0
   let firstTemplateRow: Array<string | number> = []
 
   orderedPeople.forEach((person, idx) => {
     const rawRow = ctx.rowByIdCard.get(person.idCard)
     if (!rawRow) return
     const adj = adjByIdCard.get(person.idCard)
-    const rowValues: Array<string | number> = headers.map((header) => {
-      const colName = colNameByHeader.get(header)
-      const rawVal = colName ? rawRow[colName] : ''
-      if (header === '业务年度') return targetYear
-      if (header === '月份') return targetMonth
-      if (header === '部门内序号') return idx + 1
-      if (adj) {
-        if (header === '岗位工资' && adj.afterAmounts?.['岗位工资'] !== undefined) {
-          return round2(adj.afterAmounts['岗位工资'])
-        }
-        if (header === '薪级工资' && adj.afterAmounts?.['薪级工资'] !== undefined) {
-          return round2(adj.afterAmounts['薪级工资'])
-        }
-        if (header === '岗位津贴' && adj.afterAmounts?.['岗位津贴'] !== undefined) {
-          return round2(adj.afterAmounts['岗位津贴'])
-        }
-        if (header === '生活补贴' && adj.afterAmounts?.['生活补贴'] !== undefined) {
-          return round2(adj.afterAmounts['生活补贴'])
-        }
-        if (header === '补发工资') {
-          return round2(adj.totalBackpay)
-        }
-      }
-      if (rawVal === null || rawVal === undefined) return ''
-      if (typeof rawVal === 'number') return Number.isFinite(rawVal) ? rawVal : 0
-      return String(rawVal)
+    const rowValues = buildAdjustedIntegratedSalaryRow({
+      headers,
+      colNameByHeader,
+      rawRow,
+      targetYear,
+      targetMonth,
+      deptOrder: idx + 1,
+      adj
     })
 
     if (adj) {
       updatedCount += 1
-      totalBackpay = round2(totalBackpay + adj.totalBackpay)
     }
     if (!firstTemplateRow.length) firstTemplateRow = rowValues
     aoa.push(rowValues)
@@ -1318,10 +1412,10 @@ export async function exportAdjustedIntegratedSalaryWorkbook(
     filePath: outputPath,
     fileName: basename(outputPath),
     rowCount,
-    totalBackpay,
+    totalBackpay: 0,
     messages: [
       `已导出一体化导入版工资-事业表：${outputPath}`,
-      `共 ${rowCount} 人（其中更新调资标准与补发 ${updatedCount} 人，补发净额 ${totalBackpay.toFixed(2)} 元；含 002 主表及 6 张字典表）`
+      `共 ${rowCount} 人（其中更新四项调资标准 ${updatedCount} 人，补发工资列清零防重复发放，已重算应发与实发合计；含 002 主表及 6 张字典表）`
     ]
   }
 }

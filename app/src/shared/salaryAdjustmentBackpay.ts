@@ -780,8 +780,10 @@ export function calculateAnnualAdjustmentBackpay(input: BackpayCalculationInput)
     if (hasAbnormalUnverifiedStructure) {
       abnormalActiveIsolated.push({
         ...personPreview,
+        segments: [],
+        totalBackpay: 0,
         remark: personPreview.remark
-          ? `${personPreview.remark}；单走直接支付/单独核定（不进统发表）`
+          ? `${personPreview.remark}；单走直接支付/单独核定（工资结构异常，不进统发表）`
           : '单走直接支付/单独核定（工资结构异常，不进统发表）'
       })
     } else {
