@@ -10,6 +10,7 @@
 - **先调查，后修改**；超过 5 个业务文件、跨 2 个以上模块、或涉及数据库结构 / `docs/data/worksheets-retained.json` / `app/src/shared/syncTableRegistry.ts` / `syncEngine.ts` / IPC 通道与 `licenseFree` / 导入识别 / 三张工资表写入 / 月结 / 路径与备份 / 删代码 / 依赖 / 版本号 / 生产数据时，停下等待确认。
 - **工作区未提交改动**：不得混入本次提交，提交时逐个指定文件；若待改文件已有未提交改动，先询问用户。
 - **发布回滚 ≠ 装回旧版本**：两台机器版本号必须严格一致且单调递增。回滚做法：回退代码 → `npm.cmd version <new> --no-git-tag-version` 升新版本 → 两台机器同装。数据库结构同步后视为不可逆。
+- **安装包输出与旧版清理**：每次打包生成的安装包全部保存到 `E:\tools`，生成新版时自动删除 `E:\tools` 中对应的旧版本安装包（由 `app/scripts/publish-installer-to-tools.mjs` 在 `dist` / `dist:copy2` 末尾自动执行）。
 - **只报告实际执行过的检查**；无法验证标记为「已修改，待验证」。
 
 ## 3. 核心业务口径（不可被重构破坏）
