@@ -334,4 +334,97 @@ describe('绩效工资表序号与基础口径', () => {
       ['', '无序号']
     ])
   })
+
+  it('不选外部模板时默认直出 16 列官方过渡表，按简表顺序排、按人连续编号，并区分档案起薪年月与简表任职时间', async () => {
+    // 历史工资表全员 departmentSequence = 1，顺序与简表相反
+    const first = dataset(2025, 12, [
+      { name: '周东舰', idCard: '321322198701221823', jobSalary: 2404, salaryLevel: 1667, postAllowance: 972, livingAllowance: 985, departmentSequence: 1 },
+      { name: '彭竹林', idCard: '321322198902103049', jobSalary: 2651, salaryLevel: 1764, postAllowance: 1024, livingAllowance: 985, departmentSequence: 1 }
+    ])
+    const second = dataset(2026, 12, [
+      { name: '周东舰', idCard: '321322198701221823', jobSalary: 2651, salaryLevel: 1764, postAllowance: 1024, livingAllowance: 985, departmentSequence: 1 },
+      { name: '彭竹林', idCard: '321322198902103049', jobSalary: 3333, salaryLevel: 1866, postAllowance: 1130, livingAllowance: 985, departmentSequence: 1 },
+      { name: '丙新进', idCard: '321322200309010011', jobSalary: 2118, salaryLevel: 656, postAllowance: 578, livingAllowance: 985, departmentSequence: 1 },
+      { name: '梁调入', idCard: '320823197808173102', jobSalary: 3586, salaryLevel: 2173, postAllowance: 1189, livingAllowance: 985, departmentSequence: 1 }
+    ])
+
+    const result = await generatePerformancePayrollAsync({
+      unitName: '沭阳塘沟高级中学',
+      first,
+      second,
+      targetYear: 2026,
+      briefRecords: [
+        // 简表第 1 人：彭竹林（档案起薪年月 2026-01 -> 当月执行，应全年 12 个月 1130，不拆 1+11）
+        {
+          rowNumber: 1,
+          personCode: '0044',
+          name: '彭竹林',
+          workStartYm: '2010-12',
+          appointmentYm: '2026-01',
+          appointmentIsEffectiveYm: true,
+          amounts: { 岗位工资: 3333, 薪级工资: 1866, 岗位津贴: 1130, 生活补贴: 985 }
+        },
+        // 简表第 2 人：周东舰（简表任职时间 2026-02 -> 次月 2026-03 执行，应拆 2 个月 972 + 10 个月 1024）
+        {
+          rowNumber: 2,
+          personCode: '0008',
+          name: '周东舰',
+          workStartYm: '2011-12',
+          appointmentYm: '2026-02',
+          amounts: { 岗位工资: 2651, 薪级工资: 1764, 岗位津贴: 1024, 生活补贴: 985 }
+        },
+        // 简表第 3 人：丙新进（2026-09 参加工作 -> 4 个月，样表同款备注）
+        {
+          rowNumber: 3,
+          personCode: '0268',
+          name: '丙新进',
+          workStartYm: '2026-09',
+          appointmentYm: '',
+          amounts: { 岗位工资: 2118, 薪级工资: 656, 岗位津贴: 578, 生活补贴: 985 }
+        }
+      ]
+    })
+
+    const outWb = new ExcelJS.Workbook()
+    await outWb.xlsx.readFile(result.filePath)
+    const ws = outWb.getWorksheet('奖励性绩效工资过渡表')!
+    expect(ws).toBeTruthy()
+    expect(outWb.getWorksheet('核对差异与提醒')).toBeTruthy()
+    expect(ws.getCell('A1').value).toBe('附件1')
+    expect(ws.getCell('A2').value).toBe('沭阳县中小学2026年度奖励性绩效工资计算过渡表')
+    expect(ws.getCell('A3').value).toBe('单位（盖章）：沭阳塘沟高级中学')
+
+    // 顺序按简表：第 6 行 彭竹林(序号1, 全年12月1130)；第 7~8 行 周东舰(序号2, 合并A7:A8/P7:P8, 2月972 + 10月1024)；第 9 行 丙新进(序号3, 不跳号!)；第 10 行 梁调入(序号4, 疑似调入)
+    expect(ws.getCell('A6').value).toBe(1)
+    expect(ws.getCell('B6').value).toBe('彭竹林')
+    expect(ws.getCell('F6').value).toBe(1130)
+    expect(ws.getCell('J6').value).toBe(12)
+
+    expect(ws.getCell('A7').value).toBe(2)
+    expect(ws.getCell('B7').value).toBe('周东舰')
+    expect(ws.getCell('F7').value).toBe(972)
+    expect(ws.getCell('J7').value).toBe(2)
+    expect(ws.getCell('F8').value).toBe(1024)
+    expect(ws.getCell('J8').value).toBe(10)
+    expect(ws.getCell('A8').isMerged).toBe(true)
+    expect(ws.getCell('A8').master.address).toBe('A7')
+    expect(ws.getCell('P8').isMerged).toBe(true)
+    expect(ws.getCell('P8').master.address).toBe('P7')
+
+    expect(ws.getCell('A9').value).toBe(3)
+    expect(ws.getCell('B9').value).toBe('丙新进')
+    expect(ws.getCell('J9').value).toBe(4)
+    expect(String(ws.getCell('P9').value)).toContain('2026.9新参加工作人员')
+
+    expect(ws.getCell('A10').value).toBe(4)
+    expect(ws.getCell('B10').value).toBe('梁调入')
+    expect(String(ws.getCell('P10').value)).toContain('疑似调入')
+
+    // 合计行在第 11 行，签字栏在第 12 行，7 条说明在第 13 行
+    expect(ws.getCell('B11').value).toBe('合计')
+    expect((ws.getCell('E11').value as { formula?: string }).formula).toBe('SUM(E6:E10)')
+    expect((ws.getCell('K11').value as { formula?: string }).formula).toBe('SUM(K6:K10)')
+    expect(ws.getCell('A12').value).toBe('单位主要负责人签字：')
+    expect(String(ws.getCell('A13').value)).toContain('1.此表一式两份（见分进元）')
+  })
 })

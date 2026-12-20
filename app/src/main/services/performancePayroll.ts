@@ -148,6 +148,7 @@ export async function generatePerformancePayrollFromHistory(
         mergedByName.set(k, {
           ...prev,
           appointmentYm: rec.appointmentYm || prev.appointmentYm,
+          appointmentIsEffectiveYm: rec.appointmentYm ? rec.appointmentIsEffectiveYm : prev.appointmentIsEffectiveYm,
           workStartYm: prev.workStartYm || rec.workStartYm,
           amounts: { ...prev.amounts, ...rec.amounts }
         })
@@ -369,10 +370,15 @@ function buildPerformancePlan(
       const jobChanged = roundMoney(briefJob - first.jobSalary) !== 0
 
       if (jobChanged && isValidYm(bRec.appointmentYm)) {
-        const effYm = nextMonth(bRec.appointmentYm)
+        const effYm = bRec.appointmentIsEffectiveYm ? bRec.appointmentYm : nextMonth(bRec.appointmentYm)
+        const changeVerb = bRec.appointmentIsEffectiveYm
+          ? `${bRec.appointmentYm}起薪`
+          : `${bRec.appointmentYm}任职（${effYm}起执行）`
         if (compareYm(effYm, yearEndYm) > 0) {
           normalCount += 1
-          const remark = `${bRec.appointmentYm}任职，次月(${effYm})起执行新标准，本年按原标准`
+          const remark = bRec.appointmentIsEffectiveYm
+            ? `${bRec.appointmentYm}起薪，次年(${effYm})起执行新标准，本年按原标准`
+            : `${bRec.appointmentYm}任职，次月(${effYm})起执行新标准，本年按原标准`
           groups.push({
             sortSequence: first.departmentSequence,
             briefRowNumber: bRec.rowNumber,
@@ -426,7 +432,7 @@ function buildPerformancePlan(
           const effMonth = Number(effYm.slice(5, 7))
           const oldMonths = effMonth - 1
           const newMonths = 12 - oldMonths
-          const remark = `${bRec.appointmentYm}任职，${formatMonthRange(1, oldMonths)}按原标准，${formatMonthRange(oldMonths + 1, 12)}按新标准`
+          const remark = `${changeVerb}，${formatMonthRange(1, oldMonths)}按原标准，${formatMonthRange(oldMonths + 1, 12)}按新标准`
           groups.push({
             sortSequence: first.departmentSequence,
             briefRowNumber: bRec.rowNumber,
@@ -604,6 +610,17 @@ function buildPerformancePlan(
     const bRec = matchBrief(second.name, second.idCard)
     const postV = bRec ? roundMoney(num(bRec.amounts['岗位津贴'])) : second.postAllowance
     const livingV = bRec ? roundMoney(num(bRec.amounts['生活补贴'])) : second.livingAllowance
+    const workStartYm = bRec?.workStartYm ?? ''
+    const isTargetYearNewHire =
+      isValidYm(workStartYm) && Number(workStartYm.slice(0, 4)) === targetYear
+    const startMonth = isTargetYearNewHire ? Number(workStartYm.slice(5, 7)) : 0
+    const months = isTargetYearNewHire && startMonth >= 1 && startMonth <= 12 ? 12 - startMonth + 1 : 4
+    const suspectedTransfer = !isTargetYearNewHire && postV >= 700
+    const remark = isTargetYearNewHire
+      ? `${targetYear}.${startMonth}新参加工作人员，工龄从${targetYear}年${startMonth}月计算`
+      : suspectedTransfer
+        ? '疑似调入（请核对去年12月基本工资与计发月份）'
+        : '新进/调入'
     groups.push({
       sortSequence: second.departmentSequence,
       briefRowNumber: bRec?.rowNumber,
@@ -618,18 +635,22 @@ function buildPerformancePlan(
           salaryLevel: 0,
           postAllowance: postV,
           livingAllowance: livingV,
-          months: 4,
-          remark: '新进/调入'
+          months,
+          remark
         })
       ]
     })
     diffLogs.push({
-      category: '过渡表-新进/调入',
+      category: suspectedTransfer ? '过渡表-疑似调入' : '过渡表-新进/调入',
       name: second.name,
       idCard: second.idCard,
       briefName: bRec?.name ?? '',
       appointmentYm: bRec?.appointmentYm ?? '',
-      description: '前月无此人，基本工资填 0、计发月份默认填 4，请核对实际参加工作/调入月份'
+      description: isTargetYearNewHire
+        ? `前月无此人，按工作时间 ${workStartYm} 自动计算计发月份为 ${months} 个月，基本工资填 0`
+        : suspectedTransfer
+          ? `前月无此人且义教津贴为 ${postV}（非应届试用期 578），疑似年中调入；基本工资暂填 0、计发月份暂填 4，请核对原单位去年12月基本工资与实际调入月份`
+          : '前月无此人，基本工资填 0、计发月份默认填 4，请核对实际参加工作/调入月份'
     })
   }
 
@@ -675,28 +696,35 @@ export function generatePerformancePayroll(
   return toGenerateResult(filePath, plan, false)
 }
 
-/** 异步入口（支持套用官方《奖励性绩效工资计算过渡表》.xlsx 模板保留原样式/样表/签字说明）。 */
+/** 异步入口（有外部模板时套用外部模板；未选模板时默认直接生成 16 列官方《奖励性绩效工资计算过渡表》格式）。 */
 export async function generatePerformancePayrollAsync(
   input: PerformancePayrollGenerateInput,
   options: PerformancePayrollOptions = {}
 ): Promise<PerformancePayrollGenerateResult> {
-  if (!input.templatePath) {
-    return generatePerformancePayroll(input, options)
-  }
   const plan = buildPerformancePlan(input, options)
   const outputDir = getDataOutputPath()
   mkdirSync(outputDir, { recursive: true })
   const filePath = getUniqueDataOutputPath(
     `${plan.unitFileStem}奖励性绩效工资计算过渡表_${plan.targetYear}_${stamp()}.xlsx`
   )
-  await writeTemplateTransitionWorkbook(
-    input.templatePath,
+  if (input.templatePath) {
+    await writeTemplateTransitionWorkbook(
+      input.templatePath,
+      filePath,
+      plan.outputRows,
+      plan.diffLogs,
+      plan.unitDisplayName
+    )
+    return toGenerateResult(filePath, plan, true)
+  }
+  await writeBuiltinTransitionWorkbook(
     filePath,
     plan.outputRows,
     plan.diffLogs,
-    plan.unitDisplayName
+    plan.unitDisplayName,
+    plan.targetYear
   )
-  return toGenerateResult(filePath, plan, true)
+  return toGenerateResult(filePath, plan, false)
 }
 
 function toGenerateResult(
@@ -746,7 +774,9 @@ function makeOutputRow(params: {
     }
   }
   const annualAmount =
-    typeof params.months === 'number' ? roundMoney(monthlyStandardSubtotal * params.months) : ''
+    typeof params.months === 'number'
+      ? Math.ceil(roundMoney(monthlyStandardSubtotal * params.months))
+      : ''
   return {
     kind: params.kind,
     sequence: params.sequence,
@@ -766,7 +796,16 @@ function makeOutputRow(params: {
 }
 
 function sortPersonGroups(groups: PersonGroup[]): void {
+  // 只要提供了工资简表/档案，严格优先按工资简表的人员顺序排列；未匹配简表的人员排在后面再按原序号兜底。
   groups.sort((left, right) => {
+    const lBrief = left.briefRowNumber
+    const rBrief = right.briefRowNumber
+    if (typeof lBrief === 'number' && typeof rBrief === 'number' && lBrief !== rBrief) {
+      return lBrief - rBrief
+    }
+    if (typeof lBrief === 'number' && typeof rBrief !== 'number') return -1
+    if (typeof lBrief !== 'number' && typeof rBrief === 'number') return 1
+
     const lSeq = left.sortSequence
     const rSeq = right.sortSequence
     if (typeof lSeq === 'number' && typeof rSeq === 'number' && lSeq !== rSeq) {
@@ -774,9 +813,6 @@ function sortPersonGroups(groups: PersonGroup[]): void {
     }
     if (typeof lSeq === 'number' && typeof rSeq !== 'number') return -1
     if (typeof lSeq !== 'number' && typeof rSeq === 'number') return 1
-    if (typeof left.briefRowNumber === 'number' && typeof right.briefRowNumber === 'number' && left.briefRowNumber !== right.briefRowNumber) {
-      return left.briefRowNumber - right.briefRowNumber
-    }
     return left.originalOrder - right.originalOrder
   })
 }
@@ -945,6 +981,7 @@ async function writeTemplateTransitionWorkbook(
   const newTotalRow = dataStartRow + outCount
   const lastDataRow = newTotalRow - 1
 
+  let personSeq = 0
   rows.forEach((row, idx) => {
     const r = dataStartRow + idx
     for (let c = 1; c <= 16; c += 1) {
@@ -957,12 +994,13 @@ async function writeTemplateTransitionWorkbook(
       worksheet.getCell(r, 9).value = { formula: `SUM(F${r}:H${r})`, result: row.monthlyStandardSubtotal }
       if (typeof row.months === 'number') worksheet.getCell(r, 10).value = row.months
       worksheet.getCell(r, 11).value = {
-        formula: `IF(J${r}="","",ROUND(I${r}*J${r},2))`,
+        formula: `IF(J${r}="","",ROUNDUP(I${r}*J${r},0))`,
         result: typeof row.annualAmount === 'number' ? row.annualAmount : ''
       }
       if (row.remark) worksheet.getCell(r, 16).value = row.remark
     } else {
-      worksheet.getCell(r, 1).value = row.sequence === '' ? idx + 1 : row.sequence
+      personSeq += 1
+      worksheet.getCell(r, 1).value = personSeq
       worksheet.getCell(r, 2).value = row.name
       if (typeof row.jobSalary === 'number') worksheet.getCell(r, 3).value = row.jobSalary
       if (typeof row.salaryLevel === 'number') worksheet.getCell(r, 4).value = row.salaryLevel
@@ -979,7 +1017,7 @@ async function writeTemplateTransitionWorkbook(
       worksheet.getCell(r, 9).value = { formula: `SUM(F${r}:H${r})`, result: row.monthlyStandardSubtotal }
       if (typeof row.months === 'number') worksheet.getCell(r, 10).value = row.months
       worksheet.getCell(r, 11).value = {
-        formula: `IF(J${r}="","",ROUND(I${r}*J${r},2))`,
+        formula: `IF(J${r}="","",ROUNDUP(I${r}*J${r},0))`,
         result: typeof row.annualAmount === 'number' ? row.annualAmount : ''
       }
       if (row.remark) worksheet.getCell(r, 16).value = row.remark
@@ -1025,6 +1063,254 @@ async function writeTemplateTransitionWorkbook(
   // 附加「核对差异与提醒」工作表
   const existingDiff = workbook.getWorksheet('核对差异与提醒')
   if (existingDiff) workbook.removeWorksheet(existingDiff.id)
+  const diffSheet = workbook.addWorksheet('核对差异与提醒')
+  diffSheet.addRow([...diffHeaders])
+  for (const item of diffLogs) {
+    diffSheet.addRow([item.category, item.name, item.idCard, item.briefName, item.appointmentYm, item.description])
+  }
+  diffSheet.columns = [18, 12, 22, 12, 12, 54].map((width) => ({ width }))
+
+  const buffer = await workbook.xlsx.writeBuffer()
+  writeFileSync(outputPath, Buffer.from(buffer as ArrayBuffer))
+}
+
+/**
+ * 内置默认 16 列官方《沭阳县中小学XXXX年度奖励性绩效工资计算过渡表》生成器（ExcelJS）：
+ * 无需手工选外部模板，直接输出与附件1完全一致的排版、双层表头、连续序号、年中晋级合并、原生见分进元公式、签字栏与 7 条填表说明。
+ */
+async function writeBuiltinTransitionWorkbook(
+  outputPath: string,
+  rows: OutputRow[],
+  diffLogs: DiffLogEntry[],
+  unitName: string,
+  targetYear: number
+): Promise<void> {
+  const prevYear = targetYear - 1
+  const disciplineStartYear = targetYear - 3
+  const workbook = new ExcelJS.Workbook()
+  const ws = workbook.addWorksheet('奖励性绩效工资过渡表', {
+    pageSetup: {
+      paperSize: 9,
+      orientation: 'landscape',
+      fitToPage: true,
+      fitToWidth: 1,
+      fitToHeight: 0
+    }
+  })
+
+  ws.columns = [
+    { width: 6 },  // A 序号
+    { width: 10 }, // B 姓名
+    { width: 10 }, // C 岗位工资
+    { width: 10 }, // D 薪级工资
+    { width: 10 }, // E 小计
+    { width: 10 }, // F 义教津贴
+    { width: 10 }, // G 义教补贴
+    { width: 12 }, // H 农村学校教师补贴
+    { width: 11 }, // I 月标准小计
+    { width: 9 },  // J 计发月份
+    { width: 12 }, // K 全年金额
+    { width: 16 }, // L 处分/停职审查
+    { width: 12 }, // M 年度考核结果
+    { width: 9 },  // N 病假2-6个月
+    { width: 10 }, // O 病假6个月以上
+    { width: 28 }  // P 备注
+  ]
+
+  const thinBorder: Partial<ExcelJS.Borders> = {
+    top: { style: 'thin' },
+    left: { style: 'thin' },
+    bottom: { style: 'thin' },
+    right: { style: 'thin' }
+  }
+  const baseFont: Partial<ExcelJS.Font> = { name: '宋体', size: 10 }
+
+  // 第 1 行：附件1
+  ws.getCell('A1').value = '附件1'
+  ws.getCell('A1').font = { name: '黑体', size: 11 }
+  ws.getRow(1).height = 20
+
+  // 第 2 行：大标题
+  ws.mergeCells('A2:P2')
+  ws.getCell('A2').value = `沭阳县中小学${targetYear}年度奖励性绩效工资计算过渡表`
+  ws.getCell('A2').font = { name: '宋体', size: 18, bold: true }
+  ws.getCell('A2').alignment = { horizontal: 'center', vertical: 'middle' }
+  ws.getRow(2).height = 32
+
+  // 第 3 行：盖章栏
+  ws.mergeCells('A3:E3')
+  ws.getCell('A3').value = `单位（盖章）：${unitName || ''}`
+  ws.getCell('A3').font = { name: '宋体', size: 11 }
+  ws.getCell('A3').alignment = { horizontal: 'left', vertical: 'middle' }
+  ws.mergeCells('F3:K3')
+  ws.getCell('F3').value = '主管部门（盖章）：'
+  ws.getCell('F3').font = { name: '宋体', size: 11 }
+  ws.getCell('F3').alignment = { horizontal: 'left', vertical: 'middle' }
+  ws.getRow(3).height = 22
+
+  // 第 4~5 行：双层合并表头
+  ws.getCell('A4').value = '序号'
+  ws.getCell('B4').value = '姓名'
+  ws.getCell('C4').value = `${prevYear}年12月份基本工资`
+  ws.getCell('F4').value = `${targetYear}年度基础性绩效工资`
+  ws.getCell('L4').value = `${disciplineStartYear}年—${prevYear}年党纪（政务）处分/停职审查情况`
+  ws.getCell('M4').value = `${prevYear}年年度考核结果`
+  ws.getCell('N4').value = '病假时间'
+  ws.getCell('P4').value = '备注'
+
+  ws.getCell('C5').value = '岗位工资'
+  ws.getCell('D5').value = '薪级工资'
+  ws.getCell('E5').value = '小计'
+  ws.getCell('F5').value = '义教津贴'
+  ws.getCell('G5').value = '义教补贴'
+  ws.getCell('H5').value = '农村学校教师补贴'
+  ws.getCell('I5').value = '月标准小计'
+  ws.getCell('J5').value = '计发月份'
+  ws.getCell('K5').value = '全年金额'
+  ws.getCell('N5').value = '2-6个月'
+  ws.getCell('O5').value = '6个月以上'
+
+  ws.mergeCells('A4:A5')
+  ws.mergeCells('B4:B5')
+  ws.mergeCells('C4:E4')
+  ws.mergeCells('F4:K4')
+  ws.mergeCells('L4:L5')
+  ws.mergeCells('M4:M5')
+  ws.mergeCells('N4:O4')
+  ws.mergeCells('P4:P5')
+
+  ws.getRow(4).height = 24
+  ws.getRow(5).height = 30
+  for (let r = 4; r <= 5; r += 1) {
+    for (let c = 1; c <= 16; c += 1) {
+      const cell = ws.getCell(r, c)
+      cell.font = { name: '宋体', size: 10, bold: true }
+      cell.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true }
+      cell.border = thinBorder
+    }
+  }
+
+  // 数据行（从第 6 行开始）
+  const dataStartRow = 6
+  let personSeq = 0
+  rows.forEach((row, idx) => {
+    const r = dataStartRow + idx
+    ws.getRow(r).height = 22
+    for (let c = 1; c <= 16; c += 1) {
+      const cell = ws.getCell(r, c)
+      cell.font = baseFont
+      cell.border = thinBorder
+      cell.alignment = { horizontal: c === 16 ? 'left' : 'center', vertical: 'middle', wrapText: c === 16 }
+    }
+
+    if (row.kind === 'PROMO_2') {
+      ws.getCell(r, 6).value = row.postAllowance
+      ws.getCell(r, 7).value = row.livingAllowance
+      ws.getCell(r, 9).value = { formula: `SUM(F${r}:H${r})`, result: row.monthlyStandardSubtotal }
+      if (typeof row.months === 'number') ws.getCell(r, 10).value = row.months
+      ws.getCell(r, 11).value = {
+        formula: `IF(J${r}="","",ROUNDUP(I${r}*J${r},0))`,
+        result: typeof row.annualAmount === 'number' ? row.annualAmount : ''
+      }
+      ws.getCell(r, 11).numFmt = '0'
+      if (row.remark) ws.getCell(r, 16).value = row.remark
+    } else {
+      personSeq += 1
+      ws.getCell(r, 1).value = personSeq
+      ws.getCell(r, 2).value = row.name
+      if (typeof row.jobSalary === 'number') ws.getCell(r, 3).value = row.jobSalary
+      if (typeof row.salaryLevel === 'number') ws.getCell(r, 4).value = row.salaryLevel
+      const baseFormula =
+        row.kind === 'PROMO_1'
+          ? `IF(AND(J${r}="",J${r + 1}=""),"",ROUNDUP((C${r}+D${r})/12*(N(J${r})+N(J${r + 1})),0))`
+          : `IF(J${r}="","",ROUNDUP((C${r}+D${r})/12*J${r},0))`
+      ws.getCell(r, 5).value = {
+        formula: baseFormula,
+        result: typeof row.baseSubtotal === 'number' ? row.baseSubtotal : ''
+      }
+      ws.getCell(r, 5).numFmt = '0;[RED]0'
+      ws.getCell(r, 6).value = row.postAllowance
+      ws.getCell(r, 7).value = row.livingAllowance
+      ws.getCell(r, 9).value = { formula: `SUM(F${r}:H${r})`, result: row.monthlyStandardSubtotal }
+      if (typeof row.months === 'number') ws.getCell(r, 10).value = row.months
+      ws.getCell(r, 11).value = {
+        formula: `IF(J${r}="","",ROUNDUP(I${r}*J${r},0))`,
+        result: typeof row.annualAmount === 'number' ? row.annualAmount : ''
+      }
+      ws.getCell(r, 11).numFmt = '0'
+      if (row.remark) ws.getCell(r, 16).value = row.remark
+    }
+  })
+
+  // 年中晋级（PROMO_1 + PROMO_2）两行自动合并 A 列序号与 P 列备注
+  for (let idx = 0; idx < rows.length - 1; idx += 1) {
+    const cur = rows[idx]
+    const next = rows[idx + 1]
+    if (cur.kind !== 'PROMO_1' || next.kind !== 'PROMO_2') continue
+    const r1 = dataStartRow + idx
+    const r2 = r1 + 1
+    if (next.remark && next.remark !== cur.remark) {
+      const mergedRemark = cur.remark ? `${cur.remark}；${next.remark}` : next.remark
+      ws.getCell(r1, 16).value = mergedRemark
+    }
+    ws.getCell(r2, 1).value = null
+    ws.getCell(r2, 16).value = null
+    ws.mergeCells(r1, 1, r2, 1)
+    ws.mergeCells(r1, 16, r2, 16)
+    ws.getCell(r1, 1).alignment = { horizontal: 'center', vertical: 'middle' }
+    ws.getCell(r1, 16).alignment = { horizontal: 'left', vertical: 'middle', wrapText: true }
+  }
+
+  // 合计行
+  const totalRow = dataStartRow + rows.length
+  const lastDataRow = totalRow - 1
+  ws.getRow(totalRow).height = 24
+  for (let c = 1; c <= 16; c += 1) {
+    const cell = ws.getCell(totalRow, c)
+    cell.font = { name: '宋体', size: 10, bold: true }
+    cell.border = thinBorder
+    cell.alignment = { horizontal: 'center', vertical: 'middle' }
+  }
+  ws.getCell(totalRow, 2).value = '合计'
+  if (rows.length > 0) {
+    const sumBase = rows.reduce((acc, row) => acc + (typeof row.baseSubtotal === 'number' ? row.baseSubtotal : 0), 0)
+    const sumAnnual = roundMoney(
+      rows.reduce((acc, row) => acc + (typeof row.annualAmount === 'number' ? row.annualAmount : 0), 0)
+    )
+    ws.getCell(totalRow, 5).value = {
+      formula: `SUM(E${dataStartRow}:E${lastDataRow})`,
+      result: roundMoney(sumBase)
+    }
+    ws.getCell(totalRow, 5).numFmt = '0;[RED]0'
+    ws.getCell(totalRow, 11).value = {
+      formula: `SUM(K${dataStartRow}:K${lastDataRow})`,
+      result: sumAnnual
+    }
+    ws.getCell(totalRow, 11).numFmt = '0'
+  }
+
+  // 签字栏
+  const signRow = totalRow + 1
+  ws.getRow(signRow).height = 24
+  ws.getCell(signRow, 1).value = '单位主要负责人签字：'
+  ws.getCell(signRow, 6).value = '填报人签字：'
+  ws.getCell(signRow, 11).value = '填报人联系电话：'
+  for (const col of [1, 6, 11]) {
+    const cell = ws.getCell(signRow, col)
+    cell.font = { name: '宋体', size: 10 }
+    cell.alignment = { horizontal: 'left', vertical: 'middle' }
+  }
+
+  // 底部 7 条说明
+  const noteRow = signRow + 1
+  ws.mergeCells(noteRow, 1, noteRow, 16)
+  ws.getCell(noteRow, 1).value =
+    `1.此表一式两份（见分进元）。2.各单位、主管部门负责核实工作人员的基本工资、基础性绩效工资、${disciplineStartYear}年—${prevYear}年党纪（政务）处分、停职审查和病假情况（请如实上报，对填报错误造成单位奖励性绩效工资发放错误的，后果由单位自行承担）。3.调出人员按在调出单位的实际工作时间兑现基础性绩效工资，并清算兑现奖励性绩效工资，严禁重复发放，一经发现将严肃追究有关人员责任。4.年度考核基本合格的人员，岗位津贴在考核结果确定后，从次月起停发3个月；年度考核不合格或未参加年度考核以及因受处分等原因而未定等次的人员，停发6个月。停发期满经考核合格后，按规定发放。生活补贴按原标准发放。岗位津贴停发期间奖励性绩效工资原则上不得发放（病假、事假、非单位派出外出学习培训累计超过考核年度半年的事业单位工作人员，参加年度考核，不确定档次）。5.病假人员奖励性绩效工资由单位根据实际情况自主确定分配方案。癌症、精神病等重大疾病患者在病假期间，应按规定计发病假工资。6.工作人员被停职审查期间，生活补贴按原标准发放，岗位津贴暂停发放，奖励性绩效工资暂停发放。待审查结束后，绩效工资根据实际情况多退少补。7.政务处分的种类为：警告(期间为6个月,在作出处分决定的当年，年度考核不能确定为优秀等次)、记过（期间为12个月,年度考核不得确定为合格及以上等次）、记大过（期间为18个月,当年及第二年，参加年度考核，只写评语不确定档次）、降级（期间为24个月,当年及第二年，参加年度考核，只写评语不确定档次）、降低岗位等级或撤职（期间为24个月,年度考核不得确定为基本合格及以上等次）、开除。`
+  ws.getCell(noteRow, 1).font = { name: '宋体', size: 9 }
+  ws.getCell(noteRow, 1).alignment = { horizontal: 'left', vertical: 'top', wrapText: true }
+  ws.getRow(noteRow).height = 110
+
+  // 附加「核对差异与提醒」工作表
   const diffSheet = workbook.addWorksheet('核对差异与提醒')
   diffSheet.addRow([...diffHeaders])
   for (const item of diffLogs) {

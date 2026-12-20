@@ -520,6 +520,8 @@ export type PerformancePayrollGenerateInput = {
     name: string
     workStartYm: string
     appointmentYm: string
+    /** true 表示 appointmentYm 已是花名册「起薪年月」（当月执行）；false/省略表示简表「任职时间」（次月执行）。 */
+    appointmentIsEffectiveYm?: boolean
     amounts: Record<string, number>
   }>
   /** 可选：官方《奖励性绩效工资计算过渡表》.xlsx 模板路径，套用并保留原样表与签字说明。 */

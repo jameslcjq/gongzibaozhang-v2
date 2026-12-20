@@ -418,6 +418,7 @@ export function extractBriefRecordsFromArchiveBatches(
     name: string
     workStartYm: string
     appointmentYm: string
+    appointmentIsEffectiveYm?: boolean
     amounts: Record<string, number>
   }>
   summaries: ArchiveBatchPayrollSummary[]
@@ -433,6 +434,7 @@ export function extractBriefRecordsFromArchiveBatches(
       name: string
       workStartYm: string
       appointmentYm: string
+      appointmentIsEffectiveYm?: boolean
       amounts: Record<string, number>
     }
   >()
@@ -471,6 +473,7 @@ export function extractBriefRecordsFromArchiveBatches(
         name: entry.name,
         workStartYm: entry.workStartYm || existing?.workStartYm || '',
         appointmentYm: nextAppt,
+        appointmentIsEffectiveYm: true,
         amounts: nextAmounts
       })
     }
