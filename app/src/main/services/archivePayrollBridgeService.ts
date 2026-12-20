@@ -419,6 +419,8 @@ export function extractBriefRecordsFromArchiveBatches(
     workStartYm: string
     appointmentYm: string
     appointmentIsEffectiveYm?: boolean
+    prePromotionPostAllowance?: number
+    janPostAllowance?: number
     amounts: Record<string, number>
   }>
   summaries: ArchiveBatchPayrollSummary[]
@@ -435,6 +437,8 @@ export function extractBriefRecordsFromArchiveBatches(
       workStartYm: string
       appointmentYm: string
       appointmentIsEffectiveYm?: boolean
+      prePromotionPostAllowance?: number
+      janPostAllowance?: number
       amounts: Record<string, number>
     }
   >()
@@ -467,6 +471,26 @@ export function extractBriefRecordsFromArchiveBatches(
         (!existing?.appointmentYm || compareYm(entry.effectiveYm, existing.appointmentYm) >= 0)
           ? entry.effectiveYm
           : existing?.appointmentYm || ''
+      const beforePostAllow = entry.before['岗位津贴']
+      const afterPostAllow = entry.after['岗位津贴']
+      const isMidYearPostChange =
+        isValidYm(entry.effectiveYm) &&
+        !entry.effectiveYm.endsWith('-01') &&
+        entry.before['岗位工资'] !== undefined &&
+        entry.after['岗位工资'] !== undefined &&
+        Math.abs(entry.after['岗位工资'] - entry.before['岗位工资']) > 0.005
+      const nextPrePromotionPostAllowance =
+        isMidYearPostChange && beforePostAllow !== undefined && Number.isFinite(beforePostAllow) && beforePostAllow > 0
+          ? beforePostAllow
+          : existing?.prePromotionPostAllowance
+      const nextJanPostAllowance =
+        isValidYm(entry.effectiveYm) &&
+        entry.effectiveYm.endsWith('-01') &&
+        afterPostAllow !== undefined &&
+        Number.isFinite(afterPostAllow) &&
+        afterPostAllow > 0
+          ? afterPostAllow
+          : existing?.janPostAllowance
       byIdentity.set(key, {
         rowNumber: existing?.rowNumber ?? seq++,
         personCode: entry.personCode || existing?.personCode || '',
@@ -474,6 +498,10 @@ export function extractBriefRecordsFromArchiveBatches(
         workStartYm: entry.workStartYm || existing?.workStartYm || '',
         appointmentYm: nextAppt,
         appointmentIsEffectiveYm: true,
+        ...(nextPrePromotionPostAllowance !== undefined
+          ? { prePromotionPostAllowance: nextPrePromotionPostAllowance }
+          : {}),
+        ...(nextJanPostAllowance !== undefined ? { janPostAllowance: nextJanPostAllowance } : {}),
         amounts: nextAmounts
       })
     }

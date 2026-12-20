@@ -483,4 +483,54 @@ describe('绩效工资表序号与基础口径', () => {
       ['梁调入', 3]
     ])
   })
+
+  it('1月满整十年/薪级先带涨岗位津贴、年中职称再涨津贴时，段一自动取1月涨后标准(如972)，不影响普通年中晋级人员', () => {
+    const first = dataset(2025, 12, [
+      { name: '周东舰', idCard: '321322198701221823', jobSalary: 2404, salaryLevel: 1570, postAllowance: 882, livingAllowance: 985, departmentSequence: 8 },
+      { name: '赵丽', idCard: '321322198805101824', jobSalary: 2404, salaryLevel: 1106, postAllowance: 882, livingAllowance: 985, departmentSequence: 52 }
+    ])
+    const second = dataset(2026, 12, [
+      { name: '周东舰', idCard: '321322198701221823', jobSalary: 2651, salaryLevel: 1764, postAllowance: 1024, livingAllowance: 985, departmentSequence: 8 },
+      { name: '赵丽', idCard: '321322198805101824', jobSalary: 2651, salaryLevel: 1196, postAllowance: 934, livingAllowance: 985, departmentSequence: 52 }
+    ])
+
+    const result = generatePerformancePayroll({
+      unitName: '测试中学',
+      first,
+      second,
+      targetYear: 2026,
+      briefRecords: [
+        {
+          rowNumber: 8,
+          personCode: '0008',
+          name: '周东舰',
+          workStartYm: '2011-12',
+          appointmentYm: '2026-03',
+          appointmentIsEffectiveYm: true,
+          prePromotionPostAllowance: 972,
+          janPostAllowance: 972,
+          amounts: { 岗位工资: 2651, 薪级工资: 1764, 岗位津贴: 1024, 生活补贴: 985 }
+        },
+        {
+          rowNumber: 52,
+          personCode: '0052',
+          name: '赵丽',
+          workStartYm: '2014-09',
+          appointmentYm: '2026-03',
+          appointmentIsEffectiveYm: true,
+          prePromotionPostAllowance: 882,
+          janPostAllowance: 882,
+          amounts: { 岗位工资: 2651, 薪级工资: 1196, 岗位津贴: 934, 生活补贴: 985 }
+        }
+      ]
+    })
+    const rows = readSheet(result.filePath).slice(1, -1)
+
+    expect(rows.map((row) => [row[1], row[6], row[10]])).toEqual([
+      ['周东舰', 972, 2],
+      ['', 1024, 10],
+      ['赵丽', 882, 2],
+      ['', 934, 10]
+    ])
+  })
 })

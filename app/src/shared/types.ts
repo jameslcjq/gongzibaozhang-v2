@@ -522,6 +522,10 @@ export type PerformancePayrollGenerateInput = {
     appointmentYm: string
     /** true 表示 appointmentYm 已是花名册「起薪年月」（当月执行）；false/省略表示简表「任职时间」（次月执行）。 */
     appointmentIsEffectiveYm?: boolean
+    /** 年中职称晋升前（如当年1月薪级/满年头先带涨后）的岗位津贴标准，来自工资档案花名册变动前金额。 */
+    prePromotionPostAllowance?: number
+    /** 当年1月年度晋级/满年头后的岗位津贴标准（用于1月先涨、年中再涨场景）。 */
+    janPostAllowance?: number
     amounts: Record<string, number>
   }>
   /** 可选：官方《奖励性绩效工资计算过渡表》.xlsx 模板路径，套用并保留原样表与签字说明。 */

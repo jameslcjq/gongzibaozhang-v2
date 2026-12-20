@@ -159,6 +159,8 @@ export async function generatePerformancePayrollFromHistory(
             ? rec.appointmentIsEffectiveYm
             : prev.appointmentIsEffectiveYm,
           workStartYm: prev.workStartYm || rec.workStartYm,
+          prePromotionPostAllowance: rec.prePromotionPostAllowance ?? prev.prePromotionPostAllowance,
+          janPostAllowance: rec.janPostAllowance ?? prev.janPostAllowance,
           amounts: { ...rec.amounts, ...prev.amounts }
         })
       }
@@ -430,9 +432,22 @@ function buildPerformancePlan(
     secondById.delete(first.idCard)
 
     if (bRec) {
-      const postOld = first.postAllowance
-      const livingOld = first.livingAllowance
       const postNew = roundMoney(num(bRec.amounts['岗位津贴']))
+      // 兼容“当年1月薪级/满整十年先带涨岗位津贴，年中职称晋升再涨岗位津贴”的双重变动（如 882 -> 972 -> 1024）：
+      // 仅当档案记录的年中晋升前津贴（或1月年度晋级后津贴）严格介于去年12月原津贴与最终新津贴之间时，段一取该值，绝不影响其他人员。
+      const archivePrePromoPost =
+        bRec.prePromotionPostAllowance !== undefined && bRec.prePromotionPostAllowance > 0
+          ? roundMoney(bRec.prePromotionPostAllowance)
+          : bRec.janPostAllowance !== undefined && bRec.janPostAllowance > 0
+            ? roundMoney(bRec.janPostAllowance)
+            : undefined
+      const postOld =
+        archivePrePromoPost !== undefined &&
+        archivePrePromoPost > first.postAllowance &&
+        archivePrePromoPost < postNew
+          ? archivePrePromoPost
+          : first.postAllowance
+      const livingOld = first.livingAllowance
       const livingNew = roundMoney(num(bRec.amounts['生活补贴']))
       const briefJob = roundMoney(num(bRec.amounts['岗位工资']))
       const jobChanged = roundMoney(briefJob - first.jobSalary) !== 0
