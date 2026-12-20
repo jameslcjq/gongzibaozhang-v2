@@ -91,12 +91,15 @@ const applyStandards = ref(false)
 const applyBasicBackpay = ref(false)
 const basicBackpayMode = ref<SalaryBriefBackpayApplyMode>('overwrite')
 const exportAllLoading = ref(false)
-const exportDetailLoading = ref(false)
-const exportFiscalLoading = ref(false)
 const applyLoading = ref(false)
 const revertLoading = ref(false)
-const exportResults = ref<SalaryBriefExportResult[]>([])
+const latestDetailExport = ref<SalaryBriefExportResult | null>(null)
+const latestFiscalExport = ref<SalaryBriefExportResult | null>(null)
 const applyResult = ref<SalaryBriefBackpayApplyResult | null>(null)
+const latestOutputDir = computed(() => {
+  const p = latestFiscalExport.value?.filePath || latestDetailExport.value?.filePath || ''
+  return p ? p.replace(/[\\/][^\\/]+$/, '') : ''
+})
 
 watch(
   () => props.filePath,
@@ -113,7 +116,8 @@ watch(
     archiveBatchSummaries.value = {}
     dismissedBatchIds.value = new Set()
     rosterAnomalyAcknowledged.value = false
-    exportResults.value = []
+    latestDetailExport.value = null
+    latestFiscalExport.value = null
     applyResult.value = null
     activeStep.value = 0
     if (nextPath) {
@@ -743,7 +747,7 @@ function openMonthlyDrawer(person: PersonAdjustmentPreview): void {
 }
 
 async function handleExportAll(): Promise<void> {
-  if (!preview.value) return
+  if (!preview.value || exportAllLoading.value) return
   exportAllLoading.value = true
   try {
     const detailRes = await window.salaryApi.exportSalaryAdjustmentChangeDetail(buildPreviewPayload())
@@ -751,8 +755,9 @@ async function handleExportAll(): Promise<void> {
       ...buildPreviewPayload(),
       selectedPersonKeys: selectedActiveItems.value.map((i) => i.personKey)
     })
-    exportResults.value = [fiscalRes, detailRes, ...exportResults.value]
-    ElMessage.success('已一键导出《工资变动人员明细表》与《财政补发工资.xls》至当天日期文件夹')
+    latestDetailExport.value = detailRes
+    latestFiscalExport.value = fiscalRes
+    ElMessage.success('已自动生成《工资变动人员明细表》与《财政补发工资.xls》至当天日期文件夹')
   } catch (error) {
     ElMessage.error(error instanceof Error ? error.message : String(error))
   } finally {
@@ -760,34 +765,11 @@ async function handleExportAll(): Promise<void> {
   }
 }
 
-async function handleExportChangeDetail(): Promise<void> {
+async function goToStep2AndGenerate(forceRegenerate = true): Promise<void> {
+  activeStep.value = 1
   if (!preview.value) return
-  exportDetailLoading.value = true
-  try {
-    const res = await window.salaryApi.exportSalaryAdjustmentChangeDetail(buildPreviewPayload())
-    exportResults.value = [res, ...exportResults.value]
-    ElMessage.success(res.messages[0] ?? '已导出 20 列公式版明细表')
-  } catch (error) {
-    ElMessage.error(error instanceof Error ? error.message : String(error))
-  } finally {
-    exportDetailLoading.value = false
-  }
-}
-
-async function handleExportFiscalBackpay(): Promise<void> {
-  if (!preview.value) return
-  exportFiscalLoading.value = true
-  try {
-    const res = await window.salaryApi.exportFiscalBackpayWorkbook({
-      ...buildPreviewPayload(),
-      selectedPersonKeys: selectedActiveItems.value.map((i) => i.personKey)
-    })
-    exportResults.value = [res, ...exportResults.value]
-    ElMessage.success(res.messages[0] ?? '已导出财政导入版补发工资.xls')
-  } catch (error) {
-    ElMessage.error(error instanceof Error ? error.message : String(error))
-  } finally {
-    exportFiscalLoading.value = false
+  if (forceRegenerate || (!latestDetailExport.value && !latestFiscalExport.value)) {
+    await handleExportAll()
   }
 }
 
@@ -923,11 +905,11 @@ function round2(value: number): number {
     </header>
 
     <el-steps :active="activeStep" finish-status="success" simple class="wizard-steps">
-      <el-step title="1. 测算核对与导出表格" @click="activeStep = 0" />
-      <el-step title="2. 写入本地系统（可选）" @click="activeStep = 1" />
+      <el-step title="1. 测算核对与微调" @click="activeStep = 0" />
+      <el-step title="2. 生成表格与可选落账" @click="goToStep2AndGenerate(false)" />
     </el-steps>
 
-    <!-- ==================== 步骤 1：参数导入、测算核对与导出表格 ==================== -->
+    <!-- ==================== 步骤 1：参数导入、测算核对与微调 ==================== -->
     <div v-show="activeStep === 0" class="step-body">
       <!-- 调资档案 / 数据导入自动就绪提示条 -->
       <div
@@ -1253,28 +1235,6 @@ function round2(value: number): number {
       </div>
 
       <template v-if="preview">
-        <!-- 表格齐全即可直接导出 Excel（不修改本地在职工资） -->
-        <div class="action-card">
-          <h3>生成年度调资与补发 Excel 表格（自动保存至「数据输出\当天日期」，不修改本地在职工资）</h3>
-          <div class="export-buttons">
-            <el-button type="primary" :loading="exportAllLoading" @click="handleExportAll">
-              一键导出全部表格（变动明细表 + 财政补发工资）
-            </el-button>
-            <el-button type="primary" plain :loading="exportDetailLoading" @click="handleExportChangeDetail">
-              单独导出变动明细表（20列公式版）.xlsx
-            </el-button>
-            <el-button type="success" plain :loading="exportFiscalLoading" @click="handleExportFiscalBackpay">
-              单独导出财政补发工资.xls（已选 {{ selectedActiveItems.length }} 人）
-            </el-button>
-          </div>
-          <div v-if="exportResults.length" class="output-list">
-            <div v-for="item in exportResults" :key="item.filePath" class="output-item">
-              <button @click="openPath(item.filePath)">打开文件：{{ item.filePath }}</button>
-              <small>{{ item.messages.join(' ｜ ') }}</small>
-            </div>
-          </div>
-        </div>
-
         <!-- 顶部汇总 KPI 卡 -->
         <div class="kpi-grid">
           <div class="kpi-card">
@@ -1419,18 +1379,68 @@ function round2(value: number): number {
         </div>
 
         <div class="step-footer">
-          <el-button type="primary" plain @click="activeStep = 1">
-            下一步：写入本地系统（可选） →
+          <el-button type="primary" :loading="exportAllLoading" @click="goToStep2AndGenerate(true)">
+            下一步：自动生成表格 →
           </el-button>
         </div>
       </template>
     </div>
 
-    <!-- ==================== 步骤 2：写入本地系统（可选） ==================== -->
+    <!-- ==================== 步骤 2：生成表格与可选落账 ==================== -->
     <div v-show="activeStep === 1" class="step-body">
       <template v-if="preview">
         <div class="action-card">
-          <h3>写入本地在职工资（可选，默认不写入）</h3>
+          <h3>一、已生成的年度调资与补发 Excel 表格（不修改本地在职工资）</h3>
+          <div v-if="exportAllLoading" class="muted">
+            正在自动生成《{{ cashOutYm }}工资变动人员明细表（含身份证号）.xlsx》与《补发工资.xls》，请稍候…
+          </div>
+          <template v-else-if="latestDetailExport || latestFiscalExport">
+            <div class="export-buttons">
+              <el-button
+                v-if="latestDetailExport"
+                type="primary"
+                @click="openPath(latestDetailExport.filePath)"
+              >
+                打开变动明细表（20列公式版）.xlsx
+              </el-button>
+              <el-button
+                v-if="latestFiscalExport"
+                type="success"
+                @click="openPath(latestFiscalExport.filePath)"
+              >
+                打开财政补发工资.xls（{{ selectedActiveItems.length }} 人）
+              </el-button>
+              <el-button
+                v-if="latestOutputDir"
+                :icon="FolderOpened"
+                @click="openPath(latestOutputDir)"
+              >
+                打开输出目录
+              </el-button>
+              <el-button plain :loading="exportAllLoading" @click="handleExportAll">
+                重新生成
+              </el-button>
+            </div>
+            <div class="output-list">
+              <div v-if="latestDetailExport" class="output-item">
+                <button @click="openPath(latestDetailExport.filePath)">{{ latestDetailExport.filePath }}</button>
+                <small>{{ latestDetailExport.messages.join(' ｜ ') }}</small>
+              </div>
+              <div v-if="latestFiscalExport" class="output-item">
+                <button @click="openPath(latestFiscalExport.filePath)">{{ latestFiscalExport.filePath }}</button>
+                <small>{{ latestFiscalExport.messages.join(' ｜ ') }}</small>
+              </div>
+            </div>
+          </template>
+          <div v-else class="export-buttons">
+            <el-button type="primary" :loading="exportAllLoading" @click="handleExportAll">
+              立即生成变动明细表 + 财政补发工资
+            </el-button>
+          </div>
+        </div>
+
+        <div class="action-card">
+          <h3>二、写入本地在职工资（可选，默认不写入）</h3>
           <p class="muted">
             如仅需导出 Excel 表格，无需执行本步骤。确需将本次调资结果同步写入本地「在职工资」台账时，请手动勾选写入项并点击确认（支持一键撤销）。
           </p>
