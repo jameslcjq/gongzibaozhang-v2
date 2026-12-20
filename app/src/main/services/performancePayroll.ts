@@ -1049,10 +1049,12 @@ async function writeTemplateTransitionWorkbook(
 
   const newTotalRow = dataStartRow + outCount
   const lastDataRow = newTotalRow - 1
+  const templateDataRowHeight = worksheet.getRow(dataStartRow).height
 
   let personSeq = 0
   rows.forEach((row, idx) => {
     const r = dataStartRow + idx
+    if (templateDataRowHeight) worksheet.getRow(r).height = templateDataRowHeight
     for (let c = 1; c <= 16; c += 1) {
       worksheet.getCell(r, c).value = null
     }
@@ -1167,23 +1169,24 @@ async function writeBuiltinTransitionWorkbook(
     }
   })
 
+  // 列宽与官方《2026年度中小学奖励性绩效过渡表.xls》（奖励性绩效工资空表）完全一致
   ws.columns = [
-    { width: 6 },  // A 序号
-    { width: 10 }, // B 姓名
-    { width: 10 }, // C 岗位工资
-    { width: 10 }, // D 薪级工资
-    { width: 10 }, // E 小计
-    { width: 10 }, // F 义教津贴
-    { width: 10 }, // G 义教补贴
-    { width: 12 }, // H 农村学校教师补贴
-    { width: 11 }, // I 月标准小计
-    { width: 9 },  // J 计发月份
-    { width: 12 }, // K 全年金额
-    { width: 16 }, // L 处分/停职审查
-    { width: 12 }, // M 年度考核结果
-    { width: 9 },  // N 病假2-6个月
-    { width: 10 }, // O 病假6个月以上
-    { width: 28 }  // P 备注
+    { width: 4.25 },  // A 序号
+    { width: 8.5 },   // B 姓名
+    { width: 8.875 }, // C 岗位工资
+    { width: 8.5 },   // D 薪级工资
+    { width: 7.5 },   // E 小计
+    { width: 10 },    // F 义教津贴
+    { width: 8.875 }, // G 义教补贴
+    { width: 8.625 }, // H 农村学校教师补贴
+    { width: 7.875 }, // I 月标准小计
+    { width: 6.375 }, // J 计发月份
+    { width: 9.125 }, // K 全年金额
+    { width: 13.25 }, // L 处分/停职审查
+    { width: 9.75 },  // M 年度考核结果
+    { width: 5.375 }, // N 病假2-6个月
+    { width: 6.75 },  // O 病假6个月以上
+    { width: 8.875 }  // P 备注
   ]
 
   const thinBorder: Partial<ExcelJS.Borders> = {
@@ -1197,14 +1200,14 @@ async function writeBuiltinTransitionWorkbook(
   // 第 1 行：附件1
   ws.getCell('A1').value = '附件1'
   ws.getCell('A1').font = { name: '黑体', size: 11 }
-  ws.getRow(1).height = 20
+  ws.getRow(1).height = 18
 
   // 第 2 行：大标题
   ws.mergeCells('A2:P2')
   ws.getCell('A2').value = `沭阳县中小学${targetYear}年度奖励性绩效工资计算过渡表`
   ws.getCell('A2').font = { name: '宋体', size: 18, bold: true }
   ws.getCell('A2').alignment = { horizontal: 'center', vertical: 'middle' }
-  ws.getRow(2).height = 32
+  ws.getRow(2).height = 38.25
 
   // 第 3 行：盖章栏
   ws.mergeCells('A3:E3')
@@ -1215,7 +1218,7 @@ async function writeBuiltinTransitionWorkbook(
   ws.getCell('F3').value = '主管部门（盖章）：'
   ws.getCell('F3').font = { name: '宋体', size: 11 }
   ws.getCell('F3').alignment = { horizontal: 'left', vertical: 'middle' }
-  ws.getRow(3).height = 22
+  ws.getRow(3).height = 22.5
 
   // 第 4~5 行：双层合并表头
   ws.getCell('A4').value = '序号'
@@ -1248,8 +1251,8 @@ async function writeBuiltinTransitionWorkbook(
   ws.mergeCells('N4:O4')
   ws.mergeCells('P4:P5')
 
-  ws.getRow(4).height = 24
-  ws.getRow(5).height = 30
+  ws.getRow(4).height = 25.5
+  ws.getRow(5).height = 32
   for (let r = 4; r <= 5; r += 1) {
     for (let c = 1; c <= 16; c += 1) {
       const cell = ws.getCell(r, c)
@@ -1264,7 +1267,7 @@ async function writeBuiltinTransitionWorkbook(
   let personSeq = 0
   rows.forEach((row, idx) => {
     const r = dataStartRow + idx
-    ws.getRow(r).height = 22
+    ws.getRow(r).height = 27.75
     for (let c = 1; c <= 16; c += 1) {
       const cell = ws.getCell(r, c)
       cell.font = baseFont
@@ -1333,7 +1336,7 @@ async function writeBuiltinTransitionWorkbook(
   // 合计行
   const totalRow = dataStartRow + rows.length
   const lastDataRow = totalRow - 1
-  ws.getRow(totalRow).height = 24
+  ws.getRow(totalRow).height = 20.25
   for (let c = 1; c <= 16; c += 1) {
     const cell = ws.getCell(totalRow, c)
     cell.font = { name: '宋体', size: 10, bold: true }
@@ -1360,7 +1363,7 @@ async function writeBuiltinTransitionWorkbook(
 
   // 签字栏
   const signRow = totalRow + 1
-  ws.getRow(signRow).height = 24
+  ws.getRow(signRow).height = 21
   ws.getCell(signRow, 1).value = '单位主要负责人签字：'
   ws.getCell(signRow, 6).value = '填报人签字：'
   ws.getCell(signRow, 11).value = '填报人联系电话：'
@@ -1377,7 +1380,7 @@ async function writeBuiltinTransitionWorkbook(
     `1.此表一式两份（见分进元）。2.各单位、主管部门负责核实工作人员的基本工资、基础性绩效工资、${disciplineStartYear}年—${prevYear}年党纪（政务）处分、停职审查和病假情况（请如实上报，对填报错误造成单位奖励性绩效工资发放错误的，后果由单位自行承担）。3.调出人员按在调出单位的实际工作时间兑现基础性绩效工资，并清算兑现奖励性绩效工资，严禁重复发放，一经发现将严肃追究有关人员责任。4.年度考核基本合格的人员，岗位津贴在考核结果确定后，从次月起停发3个月；年度考核不合格或未参加年度考核以及因受处分等原因而未定等次的人员，停发6个月。停发期满经考核合格后，按规定发放。生活补贴按原标准发放。岗位津贴停发期间奖励性绩效工资原则上不得发放（病假、事假、非单位派出外出学习培训累计超过考核年度半年的事业单位工作人员，参加年度考核，不确定档次）。5.病假人员奖励性绩效工资由单位根据实际情况自主确定分配方案。癌症、精神病等重大疾病患者在病假期间，应按规定计发病假工资。6.工作人员被停职审查期间，生活补贴按原标准发放，岗位津贴暂停发放，奖励性绩效工资暂停发放。待审查结束后，绩效工资根据实际情况多退少补。7.政务处分的种类为：警告(期间为6个月,在作出处分决定的当年，年度考核不能确定为优秀等次)、记过（期间为12个月,年度考核不得确定为合格及以上等次）、记大过（期间为18个月,当年及第二年，参加年度考核，只写评语不确定档次）、降级（期间为24个月,当年及第二年，参加年度考核，只写评语不确定档次）、降低岗位等级或撤职（期间为24个月,年度考核不得确定为基本合格及以上等次）、开除。`
   ws.getCell(noteRow, 1).font = { name: '宋体', size: 9 }
   ws.getCell(noteRow, 1).alignment = { horizontal: 'left', vertical: 'top', wrapText: true }
-  ws.getRow(noteRow).height = 110
+  ws.getRow(noteRow).height = 169
 
   // 附加「核对差异与提醒」工作表
   const diffSheet = workbook.addWorksheet('核对差异与提醒')
