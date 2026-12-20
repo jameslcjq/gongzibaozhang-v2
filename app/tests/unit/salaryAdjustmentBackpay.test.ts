@@ -583,11 +583,12 @@ describe('年度调资补发测算引擎（T1~T8 矩阵）', () => {
       calculation: res,
       warnings: []
     })
-    const sheet = wb.Sheets['在职人员变动明细']
-    expect(sheet['Q4'].f).toBe('ROUND((90*12)+(52*10),2)')
-    expect(sheet['Q4'].v).toBe(1600)
-    expect(sheet['S4'].f).toBe('ROUND(I4+N4+Q4+R4,2)')
-    expect(sheet['S4'].v).toBe(4830)
+    const sheet = wb.Sheets[wb.SheetNames[0]]
+    expect(sheet['Q4'].f).toBe('G4+K4+O4')
+    expect(sheet['R4'].f).toContain('90*12+52*10')
+    expect(sheet['R4'].v).toBe(4830)
+    expect(sheet['S4'].f).toBe('Q4+R4')
+    expect(sheet['T4'].v).toContain('岗位津贴+142元含')
   })
 
   it('T5：无花名册降级路径（简表推定 + 双重津贴标黄 + 手动拆段重算）', () => {
@@ -1013,12 +1014,17 @@ describe('年度调资补发落账与双导出集成（T9 & T10）', () => {
       cashOutYm: '2027-01'
     })
     const detailWb = XLSX.readFile(detailExport.filePath, { cellFormula: true })
-    expect(detailWb.SheetNames).toEqual(['在职人员变动明细', '非在职及未匹配人员明细'])
-    const activeSheet = detailWb.Sheets['在职人员变动明细']
+    expect(detailWb.SheetNames).toEqual(['1月在编工资变动明细(2人)', '未进1月统发调资补充(1人)'])
+    const activeSheet = detailWb.Sheets['1月在编工资变动明细(2人)']
     expect(activeSheet['C4'].t).toBe('s')
     expect(activeSheet['C4'].v).toBe('320101199001010011')
-    expect(activeSheet['S4'].f).toBe('ROUND(I4+N4+Q4+R4,2)')
-    expect(activeSheet['S6'].f).toBe('ROUND(SUM(S4:S5),2)')
+    expect(activeSheet['G4'].f).toBe('F4-E4')
+    expect(activeSheet['K4'].f).toBe('J4-I4')
+    expect(activeSheet['O4'].f).toBe('N4-M4')
+    expect(activeSheet['Q4'].f).toBe('G4+K4+O4')
+    expect(activeSheet['S4'].f).toBe('Q4+R4')
+    expect(activeSheet['B6'].f).toBe('COUNTA(B4:B5)')
+    expect(activeSheet['S6'].f).toBe('SUM(S4:S5)')
 
     const fiscalExport = await exportFiscalBackpayWorkbook({
       filePath: briefPath,
@@ -1027,7 +1033,7 @@ describe('年度调资补发落账与双导出集成（T9 & T10）', () => {
       selectedPersonKeys: [jia.personKey, yi.personKey]
     })
     const fiscalWb = XLSX.readFile(fiscalExport.filePath)
-    expect(fiscalWb.SheetNames).toEqual(['补发工资'])
+    expect(fiscalWb.SheetNames).toEqual(['补发工资', '工资类别'])
     const fiscalRows = XLSX.utils.sheet_to_json<Array<string | number>>(fiscalWb.Sheets['补发工资'], {
       header: 1,
       defval: ''
@@ -1050,5 +1056,135 @@ describe('年度调资补发落账与双导出集成（T9 & T10）', () => {
     // 6. 确认历史工资库 12 个月快照记录数零增删改（严格只读）
     const histCount = state.db!.prepare('SELECT COUNT(*) AS c FROM history_salary_records').get() as { c: number }
     expect(histCount.c).toBe(30) // 12*2 + 6*1 = 30
+  })
+
+  it('T11：在职表已更新后复算不生成反向负分段、Sheet2 按去前缀编号/姓名去重、高中不误补教护津贴、按简表行序排列', () => {
+    const brief = parseSalaryBrief([
+      ['测试高中（截止：2026.12）'],
+      BRIEF_HEADER,
+      // 故意让叶志中排在包叶前面（验证按简表顺序而非拼音排序）
+      makeBriefRow({ no: 1, code: '6182010001', name: '叶志中', post: 2404, scale: 1286, allowance: 882, subsidy: 985 }),
+      makeBriefRow({ no: 2, code: '6182010002', name: '包叶', post: 2145, scale: 1196, allowance: 814, subsidy: 985 }),
+      // 离校人员高传玲：简表是带前缀长码 6182010085，花名册是短码 0085
+      makeBriefRow({ no: 3, code: '6182010085', name: '高传玲', appointment: '2023.09', post: 2145, scale: 1028, allowance: 814, subsidy: 985 })
+    ])
+
+    const roster = parseSalaryRoster(
+      makeAnnualPromotionRosterAoa([
+        {
+          seq: 1,
+          code: '0001',
+          name: '叶志中',
+          workStart: '2008.09',
+          before: [2404, 1196, 0, 882, 985],
+          after: [2404, 1286, 7, 882, 985], // 花名册误带教护津贴 +7，但高中在职表和历史库均无教护津贴
+          effectiveYm: '2026.01'
+        },
+        {
+          seq: 2,
+          code: '0002',
+          name: '包叶',
+          workStart: '2017.09',
+          before: [2145, 1106, 0, 814, 985],
+          after: [2145, 1196, 0, 814, 985],
+          effectiveYm: '2026.01'
+        },
+        {
+          seq: 3,
+          code: '0085',
+          name: '高传玲',
+          workStart: '2018.09',
+          before: [2145, 963, 0, 814, 985],
+          after: [2145, 1028, 0, 814, 985],
+          effectiveYm: '2026.01'
+        }
+      ]),
+      '年度晋级.xlsx'
+    )
+
+    // 模拟 12 月发完后：当期在职表已经是新标准（叶志中 scale=1286, 包叶 scale=1196）
+    const activePeople: BackpayActivePerson[] = [
+      {
+        idCard: '321322198406034013',
+        name: '叶志中',
+        deptOrder: 20, // 故意给更大的 deptOrder，确认优先按简表行序排第一
+        salaryType: '事业',
+        basicBackpay: 0,
+        rowId: 1,
+        amounts: { 岗位工资: 2404, 薪级工资: 1286, 岗位津贴: 882, 生活补贴: 985, 教护津贴: 0 }
+      },
+      {
+        idCard: '321322199510020628',
+        name: '包叶',
+        deptOrder: 1,
+        salaryType: '事业',
+        basicBackpay: 0,
+        rowId: 2,
+        amounts: { 岗位工资: 2145, 薪级工资: 1196, 岗位津贴: 814, 生活补贴: 985, 教护津贴: 0 }
+      }
+    ]
+
+    // 1-11 月历史是旧标准，12 月历史已是新标准；选 2027-01 兑现 → 应精准补 11 个月
+    const months2026 = enumerateMonthsInclusive('2026-01', '2026-12')
+    const recordsByMonth: Record<string, HistoryPersonMonthRecord[]> = {}
+    for (const ym of months2026) {
+      const isDec = ym === '2026-12'
+      recordsByMonth[ym] = [
+        {
+          idCard: '321322198406034013',
+          name: '叶志中',
+          amounts: { 岗位工资: 2404, 薪级工资: isDec ? 1286 : 1196, 岗位津贴: 882, 生活补贴: 985, 教护津贴: 0 }
+        },
+        {
+          idCard: '321322199510020628',
+          name: '包叶',
+          amounts: { 岗位工资: 2145, 薪级工资: isDec ? 1196 : 1106, 岗位津贴: 814, 生活补贴: 985, 教护津贴: 0 }
+        }
+      ]
+      if (ym <= '2026-10') {
+        recordsByMonth[ym].push({
+          idCard: '321322199901010085',
+          name: '高传玲',
+          amounts: { 岗位工资: 2145, 薪级工资: 963, 岗位津贴: 814, 生活补贴: 985, 教护津贴: 0 }
+        })
+      }
+    }
+
+    const res = calculateAnnualAdjustmentBackpay({
+      adjustmentYear: 2026,
+      cashOutYm: '2027-01',
+      defaultPromotionEffectiveYm: '2026-01',
+      enginePreference: 'auto',
+      briefRecords: brief.records,
+      briefHasTeachingAllowanceColumn: true,
+      activePeople,
+      assignments: {},
+      rosters: [roster],
+      historyRange: {
+        startYm: '2026-01',
+        endYm: '2026-12',
+        availableMonths: months2026,
+        missingMonths: [],
+        recordsByMonth
+      },
+      overrides: []
+    })
+
+    // 1. 按简表顺序排列：叶志中在第 1 位，包叶在第 2 位
+    expect(res.activeItems.map((i) => i.name)).toEqual(['叶志中', '包叶'])
+
+    // 2. 在职表已更新为新标准，但不会产生反向负分段；12 月历史已是新标准，精确补 11 个月（90*11=990），且高中不补教护津贴 +7
+    const ye = res.activeItems[0]
+    expect(ye.rosterVerified).toBe(true)
+    expect(ye.segments.some((s) => s.field === '教护津贴')).toBe(false)
+    expect(ye.totalBackpay).toBe(990)
+    expect(ye.beforeAmounts?.['岗位工资']).toBe(2404)
+    expect(ye.afterAmounts?.['岗位工资']).toBe(2404)
+
+    // 3. Sheet 2 离校人员高传玲去重：只出现 1 次，且合并了简表中的任职时间 2023-09
+    expect(res.isolatedItems).toHaveLength(1)
+    expect(res.isolatedItems[0].name).toBe('高传玲')
+    expect(res.isolatedItems[0].appointmentYm).toBe('2023-09')
+    expect(res.isolatedItems[0].totalBackpay).toBe(650) // 65 * 10个月
   })
 })

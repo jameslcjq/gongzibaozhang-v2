@@ -14,27 +14,46 @@ import type {
   SalaryBriefExportResult
 } from '../../../shared/types'
 
-/** 20 列《工资变动人员明细表（含身份证号）.xlsx》标准表头。 */
-export const CHANGE_DETAIL_HEADERS = [
+/** 20 列《工资变动人员明细表（含身份证号）.xlsx》标准表头（动态带兑现月标签）。 */
+export function buildChangeDetailHeaders(cashOutMonthLabel: string): string[] {
+  return [
+    '序号',
+    '姓名',
+    '身份证号码',
+    '变动类别',
+    '岗位工资\n(变动前)',
+    '岗位工资\n(变动后)',
+    '岗位工资\n变动(元/月)',
+    `岗位变动\n月数(含${cashOutMonthLabel})`,
+    '薪级工资\n(变动前)',
+    '薪级工资\n(变动后)',
+    '薪级工资\n变动(元/月)',
+    `薪级变动\n月数(含${cashOutMonthLabel})`,
+    '岗位津贴\n(变动前)',
+    '岗位津贴\n(变动后)',
+    '岗位津贴\n变动(元/月)',
+    `岗位津贴变动\n月数(含${cashOutMonthLabel})`,
+    `${cashOutMonthLabel}当月\n月增减额`,
+    `${cashOutMonthLabel}以前\n补发/补扣额`,
+    `本次变动\n总金额(含${cashOutMonthLabel})`,
+    '备注'
+  ]
+}
+
+export const CHANGE_DETAIL_HEADERS = buildChangeDetailHeaders('当月')
+
+/** Sheet 2（未纳入统发/非在职补充明细）11 列标准表头。 */
+export const ISOLATED_DETAIL_HEADERS = [
   '序号',
   '姓名',
-  '身份证号码',
-  '变动类别/来源说明',
-  '岗位工资变动前',
-  '岗位工资变动后',
-  '岗位工资月增减',
-  '岗位补发月数',
-  '岗位补发金额',
-  '薪级工资变动前',
-  '薪级工资变动后',
-  '薪级工资月增减',
-  '薪级补发月数',
-  '薪级补发金额',
-  '岗位津贴月增减',
-  '岗位津贴补发月数',
-  '岗位津贴补发金额',
-  '生活补贴/教护津贴补发金额',
-  '补发合计',
+  '任职时间',
+  '薪级月增资',
+  '薪级月数',
+  '薪级金额',
+  '职称月增资',
+  '职称月数',
+  '职称金额',
+  '调资总金额',
   '备注'
 ] as const
 
@@ -66,29 +85,54 @@ export const FISCAL_BACKPAY_HEADERS = [
   '支出一'
 ] as const
 
+export const FISCAL_SALARY_TYPES = [
+  '行政',
+  '事业',
+  '行政离休',
+  '行政退休',
+  '事业离休',
+  '事业退休'
+] as const
+
 export const FISCAL_COL_POST_SALARY = 5 // 岗位工资（正数补发金额）
 export const FISCAL_COL_SCALE_SALARY = 6 // 薪级工资（负数补扣金额，按方案 6.3）
+
+function parseCashOutMonthLabel(cashOutYm: string): string {
+  const m = Number(cashOutYm.split('-')[1])
+  return Number.isInteger(m) && m >= 1 && m <= 12 ? `${m}月` : '当月'
+}
 
 /**
  * 构建 20 列全原生公式版《工资变动人员明细表（含身份证号）.xlsx》工作簿对象（纯函数，便于测试校验公式）。
  */
 export function buildChangeDetailWorkbook(preview: SalaryBriefBackpayPreview): XLSX.WorkBook {
   const workbook = XLSX.utils.book_new()
-  const subtitle = buildSubtitle(preview)
+  const cashOutMonthLabel = parseCashOutMonthLabel(preview.calculation.cashOutYm)
+  const subtitle = buildSubtitle(preview, cashOutMonthLabel)
+  const activeCount = preview.calculation.activeItems.length
+  const isolatedCount = preview.calculation.isolatedItems.length
 
-  const activeSheet = buildDetailWorksheet({
-    title: `${preview.calculation.adjustmentYear}年度工资变动人员明细表（兑现月份：${preview.calculation.cashOutYm}）`,
+  const activeSheet = buildActiveDetailWorksheet({
+    title: `${preview.calculation.adjustmentYear}年${cashOutMonthLabel}在编人员工资变动明细表（${activeCount}人，按工资简表顺序）`,
     subtitle,
+    cashOutMonthLabel,
     items: preview.calculation.activeItems
   })
-  XLSX.utils.book_append_sheet(workbook, activeSheet, '在职人员变动明细')
+  XLSX.utils.book_append_sheet(
+    workbook,
+    activeSheet,
+    `${cashOutMonthLabel}在编工资变动明细(${activeCount}人)`
+  )
 
-  const isolatedSheet = buildDetailWorksheet({
-    title: `${preview.calculation.adjustmentYear}年度非在职及未匹配人员明细表（兑现月份：${preview.calculation.cashOutYm}）`,
-    subtitle: `${subtitle}；本页仅作隔离留档与单独补发依据，不计入在职合计`,
+  const isolatedSheet = buildIsolatedDetailWorksheet({
+    title: `未纳入${cashOutMonthLabel}统发表的调资人员补充明细（${isolatedCount}人）`,
     items: preview.calculation.isolatedItems
   })
-  XLSX.utils.book_append_sheet(workbook, isolatedSheet, '非在职及未匹配人员明细')
+  XLSX.utils.book_append_sheet(
+    workbook,
+    isolatedSheet,
+    `未进${cashOutMonthLabel}统发调资补充(${isolatedCount}人)`
+  )
 
   return workbook
 }
@@ -98,7 +142,7 @@ export function buildChangeDetailWorkbook(preview: SalaryBriefBackpayPreview): X
  * - 正数补发金额填入「岗位工资」列（索引 5）；
  * - 负数补扣金额以负值填入「薪级工资」列（索引 6）；
  * - 严禁写入末端不参与汇总计算的备注性「补发工资 / 补扣工资」列（索引 17 / 18）；
- * - 保留全员在职行序与「工资类别」列（索引 3），兼容 splitBackpayWorkbookBySalaryType 自动拆分。
+ * - 按《工资简表》/在职表序号排列，保留「工资类别」列（索引 3）与第 2 工作表「工资类别」。
  */
 export function buildFiscalBackpayWorkbook(
   preview: SalaryBriefBackpayPreview,
@@ -192,8 +236,20 @@ export function buildFiscalBackpayWorkbook(
     { wch: 9 }
   ]
 
+  // 第 2 工作表「工资类别」（与财政导出原模板保持一致）
+  const typeSheet: XLSX.WorkSheet = {}
+  FISCAL_SALARY_TYPES.forEach((label, idx) => {
+    setCell(typeSheet, idx, 0, { t: 's', v: label })
+  })
+  typeSheet['!ref'] = XLSX.utils.encode_range({
+    s: { r: 0, c: 0 },
+    e: { r: FISCAL_SALARY_TYPES.length - 1, c: 0 }
+  })
+  typeSheet['!cols'] = [{ wch: 12 }]
+
   const workbook = XLSX.utils.book_new()
   XLSX.utils.book_append_sheet(workbook, sheet, '补发工资')
+  XLSX.utils.book_append_sheet(workbook, typeSheet, '工资类别')
   return { workbook, nonzeroRowCount, totalBackpay }
 }
 
@@ -228,7 +284,7 @@ export async function exportSalaryAdjustmentChangeDetail(
     totalBackpay: preview.calculation.summary.netBackpayTotal,
     messages: [
       `已导出 20 列纯公式版明细表：${outputPath}`,
-      `在职变动 ${preview.calculation.activeItems.length} 人（净补发 ${preview.calculation.summary.netBackpayTotal.toFixed(2)} 元），非在职/未匹配隔离 ${preview.calculation.isolatedItems.length} 人`
+      `在职变动 ${preview.calculation.activeItems.length} 人（净补发 ${preview.calculation.summary.netBackpayTotal.toFixed(2)} 元），未进统发补充 ${preview.calculation.isolatedItems.length} 人`
     ]
   }
 }
@@ -253,11 +309,25 @@ export async function exportFiscalBackpayWorkbook(
     warnings: ctx.warnings
   }
 
-  const orderedPeople = ctx.activePeople.map((p) => ({
-    idCard: p.idCard,
-    name: p.name,
-    salaryType: p.salaryType || '事业'
-  }))
+  // 按《工资简表》行号优先，其次按在职表序号排序（与变动明细表及主工资表一致）
+  const briefRowByIdCard = new Map<string, number>()
+  for (const item of preview.calculation.activeItems) {
+    if (item.briefRowNumber !== undefined) {
+      briefRowByIdCard.set(item.idCard, item.briefRowNumber)
+    }
+  }
+  const orderedPeople = [...ctx.activePeople]
+    .sort(
+      (a, b) =>
+        (briefRowByIdCard.get(a.idCard) ?? 999999) - (briefRowByIdCard.get(b.idCard) ?? 999999) ||
+        a.deptOrder - b.deptOrder ||
+        a.name.localeCompare(b.name, 'zh-CN')
+    )
+    .map((p) => ({
+      idCard: p.idCard,
+      name: p.name,
+      salaryType: p.salaryType || '事业'
+    }))
 
   const { workbook, nonzeroRowCount, totalBackpay } = buildFiscalBackpayWorkbook(
     preview,
@@ -275,29 +345,69 @@ export async function exportFiscalBackpayWorkbook(
     totalBackpay,
     messages: [
       `已导出财政系统导入版补发工资：${outputPath}`,
-      `含有效补发/补扣 ${nonzeroRowCount} 人（净额 ${totalBackpay.toFixed(2)} 元；正数入岗位工资列，负数入薪级工资列，保留全员在职行序与工资类别）`
+      `含有效补发/补扣 ${nonzeroRowCount} 人（净额 ${totalBackpay.toFixed(2)} 元；按工资简表顺序排列，正数入岗位工资列，负数入薪级工资列）`
     ]
   }
 }
 
 // ---------------------------------------------------------------------------
-// Sheet 构建细节（纯公式，无硬编码死数）
+// Sheet 1：20 列在编工资变动明细（完全对齐 D 盘标准表结构与纯公式）
 // ---------------------------------------------------------------------------
 
-function buildDetailWorksheet(params: {
+function computeInclusiveMonths(segments: BackpaySegment[], hasDelta: boolean): number {
+  if (!segments.length) return hasDelta ? 1 : 0
+  if (segments.length === 1) {
+    return round2(segments[0].monthsCount + 1)
+  }
+  // 多段（如双重岗位津贴）：列 P 显示主/最晚晋升段含兑现月数，同时在 R 列按拆段公式与 T 列备注说明
+  const latest = [...segments].sort((a, b) => b.effectiveYm.localeCompare(a.effectiveYm))[0]
+  return round2(latest.monthsCount + 1)
+}
+
+function buildFieldPriorTerm(
+  deltaColRef: string,
+  monthsColRef: string,
+  segments: BackpaySegment[],
+  fieldDelta: number
+): string | null {
+  if (!segments.length) {
+    return Math.abs(fieldDelta) > 0.005 ? `${deltaColRef}*MAX(${monthsColRef}-1,0)` : null
+  }
+  if (segments.length === 1) {
+    const seg = segments[0]
+    const expected = round2(fieldDelta * seg.monthsCount)
+    if (Math.abs(expected - seg.backpayAmount) <= 0.02) {
+      return `${deltaColRef}*MAX(${monthsColRef}-1,0)`
+    }
+    return `${round2(seg.monthlyDelta)}*${round2(seg.monthsCount)}`
+  }
+  // 多段拆解（如周东舰：90*11+52*9）
+  const parts = segments
+    .filter((s) => Math.abs(s.backpayAmount) > 0.005 || Math.abs(s.monthlyDelta) > 0.005)
+    .map((s) => {
+      const d = round2(s.monthlyDelta)
+      const m = round2(s.monthsCount)
+      return d < 0 ? `(${d})*${m}` : `${d}*${m}`
+    })
+  return parts.length ? parts.join('+') : null
+}
+
+function buildActiveDetailWorksheet(params: {
   title: string
   subtitle: string
+  cashOutMonthLabel: string
   items: PersonAdjustmentPreview[]
 }): XLSX.WorkSheet {
   const sheet: XLSX.WorkSheet = {}
-  const colCount = CHANGE_DETAIL_HEADERS.length
+  const headers = buildChangeDetailHeaders(params.cashOutMonthLabel)
+  const colCount = headers.length
 
   // 第 1 行（索引 0）：主标题
   setCell(sheet, 0, 0, { t: 's', v: params.title })
-  // 第 2 行（索引 1）：数据源与估算提示副标题
+  // 第 2 行（索引 1）：说明副标题
   setCell(sheet, 1, 0, { t: 's', v: params.subtitle })
   // 第 3 行（索引 2）：20 列标准表头
-  CHANGE_DETAIL_HEADERS.forEach((header, c) => {
+  headers.forEach((header, c) => {
     setCell(sheet, 2, c, { t: 's', v: header })
   })
 
@@ -306,91 +416,161 @@ function buildDetailWorksheet(params: {
     const r = dataStartRow + index
     const excelRow = r + 1
 
-    const postDiff = item.standardDiff['岗位工资']
-    const scaleDiff = item.standardDiff['薪级工资']
-    const allowanceDiff = item.standardDiff['岗位津贴']
-
     const postSegs = item.segments.filter((s) => s.field === '岗位工资')
     const scaleSegs = item.segments.filter((s) => s.field === '薪级工资')
     const allowanceSegs = item.segments.filter((s) => s.field === '岗位津贴')
     const otherSegs = item.segments.filter((s) => s.field === '生活补贴' || s.field === '教护津贴')
 
-    const postBefore = round2(postDiff?.before ?? postSegs[0]?.beforeAmount ?? 0)
-    const postAfter = round2(postDiff?.after ?? postSegs[postSegs.length - 1]?.afterAmount ?? postBefore)
+    const postBefore = round2(
+      item.beforeAmounts?.['岗位工资'] ?? item.standardDiff['岗位工资']?.before ?? postSegs[0]?.beforeAmount ?? 0
+    )
+    const postAfter = round2(
+      item.afterAmounts?.['岗位工资'] ?? item.standardDiff['岗位工资']?.after ?? postSegs[postSegs.length - 1]?.afterAmount ?? postBefore
+    )
     const postDelta = round2(postAfter - postBefore)
 
-    const scaleBefore = round2(scaleDiff?.before ?? scaleSegs[0]?.beforeAmount ?? 0)
-    const scaleAfter = round2(scaleDiff?.after ?? scaleSegs[scaleSegs.length - 1]?.afterAmount ?? scaleBefore)
+    const scaleBefore = round2(
+      item.beforeAmounts?.['薪级工资'] ?? item.standardDiff['薪级工资']?.before ?? scaleSegs[0]?.beforeAmount ?? 0
+    )
+    const scaleAfter = round2(
+      item.afterAmounts?.['薪级工资'] ?? item.standardDiff['薪级工资']?.after ?? scaleSegs[scaleSegs.length - 1]?.afterAmount ?? scaleBefore
+    )
     const scaleDelta = round2(scaleAfter - scaleBefore)
 
-    const allowanceDelta = round2(
-      allowanceDiff?.delta ?? allowanceSegs.reduce((acc, s) => acc + s.monthlyDelta, 0)
+    const allowanceBefore = round2(
+      item.beforeAmounts?.['岗位津贴'] ?? item.standardDiff['岗位津贴']?.before ?? allowanceSegs[0]?.beforeAmount ?? 0
     )
+    const allowanceAfter = round2(
+      item.afterAmounts?.['岗位津贴'] ?? item.standardDiff['岗位津贴']?.after ?? allowanceSegs[allowanceSegs.length - 1]?.afterAmount ?? allowanceBefore
+    )
+    const allowanceDelta = round2(allowanceAfter - allowanceBefore)
 
-    // 1..4 身份与来源说明
+    const postMonths = computeInclusiveMonths(postSegs, Math.abs(postDelta) > 0.005)
+    const scaleMonths = computeInclusiveMonths(scaleSegs, Math.abs(scaleDelta) > 0.005)
+    const allowanceMonths = computeInclusiveMonths(allowanceSegs, Math.abs(allowanceDelta) > 0.005)
+
+    // A..D：序号、姓名、身份证号码、变动类别
     setCell(sheet, r, 0, { t: 'n', v: index + 1 })
     setCell(sheet, r, 1, { t: 's', v: item.name })
     setCell(sheet, r, 2, { t: 's', v: item.idCard, z: '@' })
-    setCell(sheet, r, 3, { t: 's', v: buildSourceLabel(item) })
+    setCell(sheet, r, 3, { t: 's', v: buildChangeCategory(item, postDelta, scaleDelta, allowanceDelta) })
 
-    // 5..9 岗位工资
+    // E..H：岗位工资
     setCell(sheet, r, 4, { t: 'n', v: postBefore, z: '0.00' })
     setCell(sheet, r, 5, { t: 'n', v: postAfter, z: '0.00' })
-    setCell(sheet, r, 6, { t: 'n', f: `ROUND(F${excelRow}-E${excelRow},2)`, v: postDelta, z: '0.00' })
-    writeSegmentMonthsAndAmount(sheet, r, 7, 8, `G${excelRow}`, postSegs)
+    setCell(sheet, r, 6, { t: 'n', f: `F${excelRow}-E${excelRow}`, v: postDelta, z: '0.00' })
+    setCell(sheet, r, 7, { t: 'n', v: postMonths })
 
-    // 10..14 薪级工资
-    setCell(sheet, r, 9, { t: 'n', v: scaleBefore, z: '0.00' })
-    setCell(sheet, r, 10, { t: 'n', v: scaleAfter, z: '0.00' })
-    setCell(sheet, r, 11, { t: 'n', f: `ROUND(K${excelRow}-J${excelRow},2)`, v: scaleDelta, z: '0.00' })
-    writeSegmentMonthsAndAmount(sheet, r, 12, 13, `L${excelRow}`, scaleSegs)
+    // I..L：薪级工资
+    setCell(sheet, r, 8, { t: 'n', v: scaleBefore, z: '0.00' })
+    setCell(sheet, r, 9, { t: 'n', v: scaleAfter, z: '0.00' })
+    setCell(sheet, r, 10, { t: 'n', f: `J${excelRow}-I${excelRow}`, v: scaleDelta, z: '0.00' })
+    setCell(sheet, r, 11, { t: 'n', v: scaleMonths })
 
-    // 15..17 岗位津贴（支持多段拆分公式，如 =ROUND(90*12+52*10,2)）
-    setCell(sheet, r, 14, { t: 'n', v: allowanceDelta, z: '0.00' })
-    writeSegmentMonthsAndAmount(sheet, r, 15, 16, `O${excelRow}`, allowanceSegs)
+    // M..P：岗位津贴
+    setCell(sheet, r, 12, { t: 'n', v: allowanceBefore, z: '0.00' })
+    setCell(sheet, r, 13, { t: 'n', v: allowanceAfter, z: '0.00' })
+    setCell(sheet, r, 14, { t: 'n', f: `N${excelRow}-M${excelRow}`, v: allowanceDelta, z: '0.00' })
+    setCell(sheet, r, 15, { t: 'n', v: allowanceMonths })
 
-    // 18 生活补贴/教护津贴补发金额
-    const otherTotal = round2(otherSegs.reduce((acc, s) => acc + s.backpayAmount, 0))
-    if (otherSegs.length > 0) {
-      const formula = buildMultiSegmentFormula(otherSegs)
-      setCell(sheet, r, 17, { t: 'n', f: formula, v: otherTotal, z: '0.00' })
-    } else {
-      setCell(sheet, r, 17, { t: 'n', v: 0, z: '0.00' })
-    }
-
-    // 19 补发合计 =I+N+Q+R
-    const rowTotal = round2(
-      postSegs.reduce((acc, s) => acc + s.backpayAmount, 0) +
-        scaleSegs.reduce((acc, s) => acc + s.backpayAmount, 0) +
-        allowanceSegs.reduce((acc, s) => acc + s.backpayAmount, 0) +
-        otherTotal
-    )
-    setCell(sheet, r, 18, {
+    // Q：当月月增减额 = G+K+O
+    const monthlyTotalDelta = round2(postDelta + scaleDelta + allowanceDelta)
+    setCell(sheet, r, 16, {
       t: 'n',
-      f: `ROUND(I${excelRow}+N${excelRow}+Q${excelRow}+R${excelRow},2)`,
-      v: rowTotal,
+      f: `G${excelRow}+K${excelRow}+O${excelRow}`,
+      v: monthlyTotalDelta,
       z: '0.00'
     })
 
-    // 20 备注
-    setCell(sheet, r, 19, { t: 's', v: buildRemarkText(item) })
+    // R：当月以前补发/补扣额（一一对应《补发工资.xls》金额）
+    const priorBackpay = round2(item.totalBackpay)
+    const isSimpleRow =
+      postSegs.length <= 1 &&
+      scaleSegs.length <= 1 &&
+      allowanceSegs.length <= 1 &&
+      otherSegs.length === 0
+    let priorFormula: string
+    if (isSimpleRow) {
+      const pCheck =
+        postSegs.length === 0 ||
+        Math.abs(round2(postDelta * postSegs[0].monthsCount) - postSegs[0].backpayAmount) <= 0.02
+      const sCheck =
+        scaleSegs.length === 0 ||
+        Math.abs(round2(scaleDelta * scaleSegs[0].monthsCount) - scaleSegs[0].backpayAmount) <= 0.02
+      const aCheck =
+        allowanceSegs.length === 0 ||
+        Math.abs(round2(allowanceDelta * allowanceSegs[0].monthsCount) - allowanceSegs[0].backpayAmount) <= 0.02
+      if (pCheck && sCheck && aCheck) {
+        priorFormula = `G${excelRow}*MAX(H${excelRow}-1,0)+K${excelRow}*MAX(L${excelRow}-1,0)+O${excelRow}*MAX(P${excelRow}-1,0)`
+      } else {
+        const terms = [
+          buildFieldPriorTerm(`G${excelRow}`, `H${excelRow}`, postSegs, postDelta),
+          buildFieldPriorTerm(`K${excelRow}`, `L${excelRow}`, scaleSegs, scaleDelta),
+          buildFieldPriorTerm(`O${excelRow}`, `P${excelRow}`, allowanceSegs, allowanceDelta)
+        ].filter(Boolean)
+        priorFormula = terms.length ? terms.join('+') : '0'
+      }
+    } else {
+      const terms = [
+        buildFieldPriorTerm(`G${excelRow}`, `H${excelRow}`, postSegs, postDelta),
+        buildFieldPriorTerm(`K${excelRow}`, `L${excelRow}`, scaleSegs, scaleDelta),
+        buildFieldPriorTerm(`O${excelRow}`, `P${excelRow}`, allowanceSegs, allowanceDelta),
+        ...otherSegs
+          .filter((s) => Math.abs(s.backpayAmount) > 0.005)
+          .map((s) => {
+            const d = round2(s.monthlyDelta)
+            const m = round2(s.monthsCount)
+            return d < 0 ? `(${d})*${m}` : `${d}*${m}`
+          })
+      ].filter(Boolean)
+      priorFormula = terms.length ? terms.join('+') : '0'
+    }
+    setCell(sheet, r, 17, {
+      t: 'n',
+      f: priorFormula,
+      v: priorBackpay,
+      z: '0.00'
+    })
+
+    // S：本次变动总金额(含兑现月) = Q+R
+    const grandTotal = round2(monthlyTotalDelta + priorBackpay)
+    setCell(sheet, r, 18, {
+      t: 'n',
+      f: `Q${excelRow}+R${excelRow}`,
+      v: grandTotal,
+      z: '0.00'
+    })
+
+    // T：简明备注
+    setCell(sheet, r, 19, {
+      t: 's',
+      v: buildConciseRemark(item, allowanceSegs, allowanceDelta)
+    })
   })
 
-  // 末行动态 SUM 合计
+  // 末行动态 SUM / COUNTA 合计（月数列 H/L/P 不汇总）
   const totalRow = dataStartRow + params.items.length
-  setCell(sheet, totalRow, 0, { t: 's', v: '合计' })
-  setCell(sheet, totalRow, 1, { t: 's', v: `${params.items.length}人` })
-
-  const sumCols = [4, 5, 6, 8, 9, 10, 11, 13, 14, 16, 17, 18]
   const firstExcelRow = dataStartRow + 1
   const lastExcelRow = dataStartRow + params.items.length
+  setCell(sheet, totalRow, 0, { t: 's', v: '合计' })
+  if (params.items.length > 0) {
+    setCell(sheet, totalRow, 1, {
+      t: 'n',
+      f: `COUNTA(B${firstExcelRow}:B${lastExcelRow})`,
+      v: params.items.length
+    })
+  } else {
+    setCell(sheet, totalRow, 1, { t: 'n', v: 0 })
+  }
+
+  const sumCols = [4, 5, 6, 8, 9, 10, 12, 13, 14, 16, 17, 18]
   for (const colIdx of sumCols) {
     const colLetter = XLSX.utils.encode_col(colIdx)
     if (params.items.length > 0) {
       const cachedSum = round2(sumColumnValues(sheet, colIdx, dataStartRow, totalRow - 1))
       setCell(sheet, totalRow, colIdx, {
         t: 'n',
-        f: `ROUND(SUM(${colLetter}${firstExcelRow}:${colLetter}${lastExcelRow}),2)`,
+        f: `SUM(${colLetter}${firstExcelRow}:${colLetter}${lastExcelRow})`,
         v: cachedSum,
         z: '0.00'
       })
@@ -411,121 +591,208 @@ function buildDetailWorksheet(params: {
     { wch: 6 },
     { wch: 10 },
     { wch: 21 },
-    { wch: 20 },
+    { wch: 15 },
     { wch: 12 },
     { wch: 12 },
+    { wch: 12 },
+    { wch: 12 },
+    { wch: 12 },
+    { wch: 12 },
+    { wch: 12 },
+    { wch: 12 },
+    { wch: 12 },
+    { wch: 12 },
+    { wch: 12 },
+    { wch: 12 },
+    { wch: 13 },
+    { wch: 14 },
+    { wch: 15 },
+    { wch: 40 }
+  ]
+  return sheet
+}
+
+// ---------------------------------------------------------------------------
+// Sheet 2：11 列未纳入统发/非在职补充明细（对齐 D 盘标准表）
+// ---------------------------------------------------------------------------
+
+function buildIsolatedDetailWorksheet(params: {
+  title: string
+  items: PersonAdjustmentPreview[]
+}): XLSX.WorkSheet {
+  const sheet: XLSX.WorkSheet = {}
+  const colCount = ISOLATED_DETAIL_HEADERS.length
+
+  // 第 1 行：标题
+  setCell(sheet, 0, 0, { t: 's', v: params.title })
+  // 第 2 行：11 列表头
+  ISOLATED_DETAIL_HEADERS.forEach((header, c) => {
+    setCell(sheet, 1, c, { t: 's', v: header })
+  })
+
+  const dataStartRow = 2 // Excel 第 3 行
+  params.items.forEach((item, index) => {
+    const r = dataStartRow + index
+    const excelRow = r + 1
+
+    const scaleSegs = item.segments.filter(
+      (s) => s.field === '薪级工资' || (s.field === '岗位津贴' && s.rosterType === 'annual_promotion')
+    )
+    const titleSegs = item.segments.filter(
+      (s) => s.field === '岗位工资' || (s.field === '岗位津贴' && s.rosterType !== 'annual_promotion')
+    )
+
+    const scaleDelta = round2(scaleSegs.reduce((acc, s) => acc + s.monthlyDelta, 0))
+    const scaleMonths = scaleSegs.length ? round2(Math.max(...scaleSegs.map((s) => s.monthsCount))) : 0
+    const scaleAmount = round2(scaleDelta * scaleMonths)
+
+    const titleDelta = round2(titleSegs.reduce((acc, s) => acc + s.monthlyDelta, 0))
+    const titleMonths = titleSegs.length ? round2(Math.max(...titleSegs.map((s) => s.monthsCount))) : 0
+    const titleAmount = round2(titleDelta * titleMonths)
+
+    const totalAmount = round2(scaleAmount + titleAmount)
+
+    setCell(sheet, r, 0, { t: 'n', v: index + 1 })
+    setCell(sheet, r, 1, { t: 's', v: item.name })
+    setCell(sheet, r, 2, { t: 's', v: item.appointmentYm ? item.appointmentYm.replace('-', '.') : '' })
+    setCell(sheet, r, 3, { t: 'n', v: scaleDelta, z: '0.00' })
+    setCell(sheet, r, 4, { t: 'n', v: scaleMonths })
+    setCell(sheet, r, 5, { t: 'n', f: `D${excelRow}*E${excelRow}`, v: scaleAmount, z: '0.00' })
+    setCell(sheet, r, 6, { t: 'n', v: titleDelta, z: '0.00' })
+    setCell(sheet, r, 7, { t: 'n', v: titleMonths })
+    setCell(sheet, r, 8, { t: 'n', f: `G${excelRow}*H${excelRow}`, v: titleAmount, z: '0.00' })
+    setCell(sheet, r, 9, { t: 'n', f: `F${excelRow}+I${excelRow}`, v: totalAmount, z: '0.00' })
+
+    const noteParts: string[] = []
+    if (item.remark) noteParts.push(item.remark)
+    if (item.status === 'departed_or_inactive') {
+      const m = Math.max(scaleMonths, titleMonths)
+      noteParts.push(m > 0 ? `年内离校/停发（按在岗 ${m} 个月补发，不在当月统发表）` : '非在职/停发（不在当月统发表）')
+    } else if (item.status === 'unmatched' && !item.remark) {
+      noteParts.push('未匹配到当期在职工资表')
+    }
+    setCell(sheet, r, 10, { t: 's', v: noteParts.join('；') })
+  })
+
+  const totalRow = dataStartRow + params.items.length
+  const firstExcelRow = dataStartRow + 1
+  const lastExcelRow = dataStartRow + params.items.length
+  setCell(sheet, totalRow, 0, { t: 's', v: '合计' })
+  if (params.items.length > 0) {
+    setCell(sheet, totalRow, 1, {
+      t: 'n',
+      f: `COUNTA(B${firstExcelRow}:B${lastExcelRow})`,
+      v: params.items.length
+    })
+  } else {
+    setCell(sheet, totalRow, 1, { t: 'n', v: 0 })
+  }
+  for (const colIdx of [3, 5, 6, 8, 9]) {
+    const colLetter = XLSX.utils.encode_col(colIdx)
+    if (params.items.length > 0) {
+      const cachedSum = round2(sumColumnValues(sheet, colIdx, dataStartRow, totalRow - 1))
+      setCell(sheet, totalRow, colIdx, {
+        t: 'n',
+        f: `SUM(${colLetter}${firstExcelRow}:${colLetter}${lastExcelRow})`,
+        v: cachedSum,
+        z: '0.00'
+      })
+    } else {
+      setCell(sheet, totalRow, colIdx, { t: 'n', v: 0, z: '0.00' })
+    }
+  }
+
+  sheet['!ref'] = XLSX.utils.encode_range({
+    s: { r: 0, c: 0 },
+    e: { r: totalRow, c: colCount - 1 }
+  })
+  sheet['!merges'] = [{ s: { r: 0, c: 0 }, e: { r: 0, c: colCount - 1 } }]
+  sheet['!cols'] = [
+    { wch: 6 },
+    { wch: 10 },
+    { wch: 11 },
+    { wch: 11 },
+    { wch: 10 },
     { wch: 12 },
     { wch: 11 },
+    { wch: 10 },
+    { wch: 12 },
     { wch: 13 },
-    { wch: 12 },
-    { wch: 12 },
-    { wch: 12 },
-    { wch: 11 },
-    { wch: 13 },
-    { wch: 12 },
-    { wch: 16 },
-    { wch: 14 },
-    { wch: 16 },
-    { wch: 14 },
     { wch: 36 }
   ]
   return sheet
 }
 
-function writeSegmentMonthsAndAmount(
-  sheet: XLSX.WorkSheet,
-  rowIdx: number,
-  monthsCol: number,
-  amountCol: number,
-  deltaCellRef: string,
-  segments: BackpaySegment[]
-): void {
-  const excelRow = rowIdx + 1
-  const monthsCellRef = `${XLSX.utils.encode_col(monthsCol)}${excelRow}`
-  const totalAmount = round2(segments.reduce((acc, s) => acc + s.backpayAmount, 0))
-
-  if (segments.length === 0) {
-    setCell(sheet, rowIdx, monthsCol, { t: 'n', v: 0 })
-    setCell(sheet, rowIdx, amountCol, { t: 'n', f: `ROUND(${deltaCellRef}*${monthsCellRef},2)`, v: 0, z: '0.00' })
-    return
-  }
-
-  if (segments.length === 1) {
-    const seg = segments[0]
-    setCell(sheet, rowIdx, monthsCol, { t: 'n', v: seg.monthsCount })
-    const expected = round2(seg.monthlyDelta * seg.monthsCount)
-    const formula =
-      Math.abs(expected - totalAmount) <= 0.02
-        ? `ROUND(${deltaCellRef}*${monthsCellRef},2)`
-        : `ROUND(${seg.monthlyDelta}*${seg.monthsCount},2)`
-    setCell(sheet, rowIdx, amountCol, { t: 'n', f: formula, v: totalAmount, z: '0.00' })
-    return
-  }
-
-  // 多段拆分（例如双重津贴：90×12 + 52×10）
-  const splitLabel = segments.map((s) => `${s.effectiveYm}:${s.monthsCount}月`).join(' + ')
-  setCell(sheet, rowIdx, monthsCol, { t: 's', v: splitLabel })
-  setCell(sheet, rowIdx, amountCol, {
-    t: 'n',
-    f: buildMultiSegmentFormula(segments),
-    v: totalAmount,
-    z: '0.00'
-  })
-}
-
-function buildMultiSegmentFormula(segments: BackpaySegment[]): string {
-  const terms = segments.map((s) => {
-    const delta = round2(s.monthlyDelta)
-    const months = round2(s.monthsCount)
-    return `(${delta}*${months})`
-  })
-  return `ROUND(${terms.join('+')},2)`
-}
-
-function buildSubtitle(preview: SalaryBriefBackpayPreview): string {
-  const parts: string[] = [`数据源：简表（${preview.fileName}）`]
+function buildSubtitle(preview: SalaryBriefBackpayPreview, cashOutMonthLabel: string): string {
+  const parts: string[] = [
+    `说明：变动月数均含${cashOutMonthLabel}当月（其中${cashOutMonthLabel}当月进工资表，以前月进补发工资表）；数据源：简表（${preview.fileName}）`
+  ]
   if (preview.rosters.length > 0) {
     parts.push(`${preview.rosters.length}份人社花名册`)
-  } else {
-    parts.push('未上传花名册（简表智能推定）')
   }
   const missing = preview.calculation.windowReadiness.missingMonths
   if (preview.calculation.effectiveCalcMode === 'history_exact') {
     parts.push('历史工资逐月实算')
   } else if (missing.length > 0) {
-    parts.push(`含降级估算（缺失历史月份：${formatMissingMonthsRange(missing)}），请核对实发基数`)
-  } else {
-    parts.push('手动切换降级估算模式，请核对实发基数')
+    parts.push(`含降级估算（缺${formatMissingMonthsRange(missing)}）`)
   }
-  return parts.join(' + ')
+  return parts.join(' · ') + '。单位：元'
 }
 
-function buildSourceLabel(item: PersonAdjustmentPreview): string {
-  if (item.status === 'departed_or_inactive') return '非在职/已离校隔离'
-  if (item.status === 'unmatched') return '未匹配在职台账'
-  const tags: string[] = []
-  if (item.rosterVerified) tags.push('花名册已核')
-  else if (item.segments.some((s) => s.source === 'roster')) tags.push('花名册+差额待核')
-  else tags.push('简表推定')
-  if (item.isProbationConversion) tags.push('见习转正')
-  if (item.manualAdjusted) tags.push('人工微调')
-  if (item.missingHistoryMonths.length > 0) tags.push(`降级估算·缺${item.missingHistoryMonths.length}月`)
-  return tags.join(' / ')
+function buildChangeCategory(
+  item: PersonAdjustmentPreview,
+  postDelta: number,
+  scaleDelta: number,
+  allowanceDelta: number
+): string {
+  if (item.isProbationConversion || item.segments.some((s) => s.rosterType === 'new_hire_grade')) {
+    return '转正定级'
+  }
+  const hasPost = Math.abs(postDelta) > 0.005
+  const hasScale = Math.abs(scaleDelta) > 0.005
+  if (hasPost && hasScale) return '薪级+职称晋升'
+  if (hasPost) return '职称晋升'
+  if (hasScale) return '薪级普调'
+  if (Math.abs(allowanceDelta) > 0.005) return '津贴调整'
+  return '标准修正'
 }
 
-function buildRemarkText(item: PersonAdjustmentPreview): string {
+function buildConciseRemark(
+  item: PersonAdjustmentPreview,
+  allowanceSegs: BackpaySegment[],
+  allowanceDelta: number
+): string {
   const parts: string[] = []
-  const effSummary = item.segments
-    .map((s) => `${s.field}${s.effectiveYm}起(${s.monthsCount}月)`)
-    .join('；')
-  if (effSummary) parts.push(effSummary)
-  const rosterFiles = [...new Set(item.segments.map((s) => s.sourceFileName).filter(Boolean))]
-  if (rosterFiles.length > 0) parts.push(`依据：${rosterFiles.join('、')}`)
-  if (item.missingHistoryMonths.length > 0) {
-    parts.push(`含降级估算（缺失历史月份：${formatMissingMonthsRange(item.missingHistoryMonths)}），请核对实发基数`)
+  if (allowanceSegs.length > 1) {
+    const detail = allowanceSegs
+      .map((s) => {
+        const tag = s.rosterType === 'annual_promotion' ? '薪级带动' : '职称带动'
+        const sign = s.monthlyDelta >= 0 ? '+' : ''
+        return `${tag}${sign}${round2(s.monthlyDelta)}元×${round2(s.monthsCount + 1)}个月(${s.effectiveYm}起)`
+      })
+      .join('、')
+    parts.push(`岗位津贴${allowanceDelta >= 0 ? '+' : ''}${round2(allowanceDelta)}元含：${detail}`)
   }
-  if (item.remark) parts.push(`简表备注：${item.remark}`)
-  return parts.join(' | ')
+  if (item.isProbationConversion) {
+    const eff = item.segments[0]?.effectiveYm
+    parts.push(eff ? `见习转正(${eff}起薪)` : '见习转正')
+  } else if (item.appointmentYm) {
+    const crossYearSeg = item.segments.find(
+      (s) => s.effectiveYm && s.effectiveYm < `${item.appointmentYm.slice(0, 4)}-01`
+    )
+    if (crossYearSeg) {
+      parts.push(`跨年补发(${crossYearSeg.effectiveYm}起薪)`)
+    } else if (item.segments.some((s) => s.field === '岗位工资' && Math.abs(s.monthlyDelta) > 0.005)) {
+      parts.push(`任职时间${item.appointmentYm.replace('-', '.')}`)
+    }
+  }
+  if (item.missingHistoryMonths.length > 0) {
+    parts.push(`缺历史${formatMissingMonthsRange(item.missingHistoryMonths)}`)
+  }
+  if (item.remark) {
+    parts.push(item.remark)
+  }
+  return parts.join('；')
 }
 
 function setCell(sheet: XLSX.WorkSheet, r: number, c: number, cell: XLSX.CellObject): void {

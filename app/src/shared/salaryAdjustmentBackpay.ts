@@ -54,6 +54,8 @@ export interface PersonAdjustmentPreview {
   rank: string
   salaryType: string
   deptOrder: number
+  /** 《工资相关数据简表》行号（用于按简表顺序排列导出表格）。 */
+  briefRowNumber?: number
   workStartYm: string
   appointmentYm: string
   remark: string
@@ -66,6 +68,10 @@ export interface PersonAdjustmentPreview {
   warnings: string[]
   missingHistoryMonths: string[]
   standardDiff: Partial<Record<PayFieldKey, StandardFieldDiff>>
+  /** 变动前各项标准（保留未变动项原标准，用于 20 列变动明细表）。 */
+  beforeAmounts?: Partial<Record<PayFieldKey, number>>
+  /** 变动后各项标准（保留未变动项原标准，用于 20 列变动明细表）。 */
+  afterAmounts?: Partial<Record<PayFieldKey, number>>
   currentBasicBackpay: number
   segments: BackpaySegment[]
   totalBackpay: number
@@ -373,6 +379,13 @@ export function calculateAnnualAdjustmentBackpay(input: BackpayCalculationInput)
 
   const overrideByKey = new Map((input.overrides ?? []).map((patch) => [patch.personKey, patch]))
 
+  // 判断本单位是否在当期在职表或历史工资库中实际发放「教护津贴」（如高中无此项，避免因花名册带 +7 误补）
+  const unitHasTeachingAllowance =
+    input.activePeople.some((p) => Math.abs(p.amounts['教护津贴'] ?? 0) > 0.005) ||
+    Object.values(input.historyRange?.recordsByMonth ?? {}).some((records) =>
+      records.some((r) => Math.abs(r.amounts['教护津贴'] ?? 0) > 0.005)
+    )
+
   // 4. 逐个处理在职人员（来自简表匹配或花名册直接匹配到在职）
   const activeCandidateIds = new Set<string>([...matchedByIdCard.keys(), ...rosterEntriesByIdCard.keys()])
   const activeItems: PersonAdjustmentPreview[] = []
@@ -436,9 +449,7 @@ export function calculateAnnualAdjustmentBackpay(input: BackpayCalculationInput)
 
     const standardDiff: Partial<Record<PayFieldKey, StandardFieldDiff>> = {}
     const fieldsToCheck: PayFieldKey[] =
-      input.briefHasTeachingAllowanceColumn ||
-      (activeLocalAmounts['教护津贴'] ?? 0) !== 0 ||
-      personRosterEntries.some((e) => (e.before['教护津贴'] ?? 0) !== 0 || (e.after['教护津贴'] ?? 0) !== 0)
+      unitHasTeachingAllowance || Math.abs(activeLocalAmounts['教护津贴'] ?? 0) > 0.005
         ? [...ALL_PAY_FIELDS]
         : [...CORE_PAY_FIELDS]
 
@@ -460,6 +471,8 @@ export function calculateAnnualAdjustmentBackpay(input: BackpayCalculationInput)
     let isProbationConversion = false
     let hasDualAllowanceWarning = false
     let rawSegments: BackpaySegment[] = []
+    const rosterBeforeByField: Partial<Record<PayFieldKey, number>> = {}
+    const rosterAfterByField: Partial<Record<PayFieldKey, number>> = {}
 
     if (hasRosterEntries) {
       // 路径 A：已上传花名册（高精度自动拆段）
@@ -467,11 +480,13 @@ export function calculateAnnualAdjustmentBackpay(input: BackpayCalculationInput)
       const rosterDeltaByField: Partial<Record<PayFieldKey, number>> = {}
       for (const entry of personRosterEntries) {
         const effYm = isValidYm(entry.effectiveYm) ? entry.effectiveYm : defaultPromotionEffectiveYm
-        for (const field of ALL_PAY_FIELDS) {
+        for (const field of fieldsToCheck) {
           const bVal = round2(entry.before[field] ?? 0)
           const aVal = round2(entry.after[field] ?? 0)
           const delta = round2(aVal - bVal)
           if (Math.abs(delta) <= 0.005) continue
+          if (rosterBeforeByField[field] === undefined) rosterBeforeByField[field] = bVal
+          rosterAfterByField[field] = aVal
           segIndex += 1
           rosterDeltaByField[field] = round2((rosterDeltaByField[field] ?? 0) + delta)
           rawSegments.push({
@@ -492,13 +507,20 @@ export function calculateAnnualAdjustmentBackpay(input: BackpayCalculationInput)
         }
       }
 
-      // 与简表总差额交叉核对
+      // 与简表目标值交叉核对：
+      // 必须用「简表目标值」对比「花名册变动后最终值」，严禁拿「简表 - 当期在职」去减花名册，
+      // 否则在职表已提前更新为新标准（如 12 月发完后复算/测试）时会生成反向负分段抵消花名册。
       let hasUnexplainedDiff = false
       if (briefRecord) {
         for (const field of fieldsToCheck) {
-          const briefDelta = round2(standardDiff[field]?.delta ?? 0)
-          const rosterDelta = round2(rosterDeltaByField[field] ?? 0)
-          const remainder = round2(briefDelta - rosterDelta)
+          const hasRosterField = rosterAfterByField[field] !== undefined
+          const briefTarget = round2(
+            briefTargetAmounts[field] ?? (hasRosterField ? rosterAfterByField[field]! : activeLocalAmounts[field] ?? 0)
+          )
+          const expectedAfter = hasRosterField
+            ? round2(rosterAfterByField[field]!)
+            : round2(activeLocalAmounts[field] ?? 0)
+          const remainder = round2(briefTarget - expectedAfter)
           if (Math.abs(remainder) > 0.01) {
             hasUnexplainedDiff = true
             segIndex += 1
@@ -507,8 +529,8 @@ export function calculateAnnualAdjustmentBackpay(input: BackpayCalculationInput)
               field,
               source: 'brief_inferred',
               effectiveYm: defaultPromotionEffectiveYm,
-              beforeAmount: round2((activeLocalAmounts[field] ?? 0) + rosterDelta),
-              afterAmount: round2(briefTargetAmounts[field] ?? 0),
+              beforeAmount: expectedAfter,
+              afterAmount: briefTarget,
               monthlyDelta: remainder,
               monthsCount: 0,
               backpayAmount: 0,
@@ -516,8 +538,21 @@ export function calculateAnnualAdjustmentBackpay(input: BackpayCalculationInput)
               missingHistoryMonths: []
             })
             itemWarnings.push(
-              `${field} 与花名册存在未解释差额 ${remainder > 0 ? '+' : ''}${remainder.toFixed(2)} 元（简表差额 ${briefDelta.toFixed(2)}，花名册合计 ${rosterDelta.toFixed(2)}），请核对是否漏传花名册`
+              `${field} 简表目标值（${briefTarget.toFixed(2)}）与花名册变动后标准（${expectedAfter.toFixed(2)}）存在未解释差额 ${remainder > 0 ? '+' : ''}${remainder.toFixed(2)} 元，请核对是否漏传花名册`
             )
+          }
+        }
+      }
+
+      // 花名册场景下补全 standardDiff（以花名册变动前为 before、简表目标或花名册变动后为 after），
+      // 保证在职表已更新后复算时，standardDiff 与 20 列变动明细表依然完整准确。
+      for (const field of fieldsToCheck) {
+        if (rosterBeforeByField[field] !== undefined) {
+          const bVal = round2(rosterBeforeByField[field]!)
+          const aVal = round2(briefRecord ? (briefTargetAmounts[field] ?? rosterAfterByField[field]!) : rosterAfterByField[field]!)
+          const delta = round2(aVal - bVal)
+          if (Math.abs(delta) > 0.005) {
+            standardDiff[field] = { before: bVal, after: aVal, delta }
           }
         }
       }
@@ -640,12 +675,34 @@ export function calculateAnnualAdjustmentBackpay(input: BackpayCalculationInput)
       )
     }
 
+    const hasFractionalMonthsUnverified =
+      !rosterVerified &&
+      computed.segments.some((seg) => Math.abs(seg.monthsCount - Math.round(seg.monthsCount)) > 0.05)
+
+    if (hasFractionalMonthsUnverified) {
+      itemWarnings.push('存在非整数补发月数（工资结构异常），默认不纳入财政补发表，请人工核对')
+    }
+
     const hasUnverifiedNegativeOrZeroing =
       !rosterVerified &&
       !isProbationConversion &&
       Object.values(standardDiff).some((d) => d && (d.delta < -0.005 || (d.after === 0 && d.before !== 0)))
 
-    const defaultSelected = !hasUnverifiedNegativeOrZeroing
+    const defaultSelected = !hasUnverifiedNegativeOrZeroing && !hasFractionalMonthsUnverified
+
+    const beforeAmounts: Partial<Record<PayFieldKey, number>> = {}
+    const afterAmounts: Partial<Record<PayFieldKey, number>> = {}
+    for (const field of ALL_PAY_FIELDS) {
+      beforeAmounts[field] = round2(
+        standardDiff[field]?.before ?? rosterBeforeByField[field] ?? activeLocalAmounts[field] ?? 0
+      )
+      afterAmounts[field] = round2(
+        standardDiff[field]?.after ??
+          (briefRecord ? briefTargetAmounts[field] : rosterAfterByField[field]) ??
+          activeLocalAmounts[field] ??
+          0
+      )
+    }
 
     activeItems.push({
       personKey,
@@ -655,6 +712,7 @@ export function calculateAnnualAdjustmentBackpay(input: BackpayCalculationInput)
       rank: briefRecord?.rank || '',
       salaryType: activePerson.salaryType || '事业',
       deptOrder: activePerson.deptOrder,
+      ...(briefRecord?.rowNumber !== undefined ? { briefRowNumber: briefRecord.rowNumber } : {}),
       workStartYm: briefRecord?.workStartYm || activePerson.workStartYm || '',
       appointmentYm: briefRecord?.appointmentYm || '',
       remark: briefRecord?.remark || '',
@@ -667,6 +725,8 @@ export function calculateAnnualAdjustmentBackpay(input: BackpayCalculationInput)
       warnings: itemWarnings,
       missingHistoryMonths: computed.missingHistoryMonths,
       standardDiff,
+      beforeAmounts,
+      afterAmounts,
       currentBasicBackpay: round2(activePerson.basicBackpay),
       segments: computed.segments,
       totalBackpay: computed.totalBackpay,
@@ -676,16 +736,32 @@ export function calculateAnnualAdjustmentBackpay(input: BackpayCalculationInput)
     })
   }
 
-  // 按在职工资序号/部门序排序
-  activeItems.sort((a, b) => a.deptOrder - b.deptOrder || a.name.localeCompare(b.name, 'zh-CN'))
+  // 按《工资简表》行号优先，其次按在职工资序号/部门序排序（不再按姓名拼音排序）
+  activeItems.sort(
+    (a, b) =>
+      (a.briefRowNumber ?? 999999) - (b.briefRowNumber ?? 999999) ||
+      a.deptOrder - b.deptOrder ||
+      a.name.localeCompare(b.name, 'zh-CN')
+  )
 
   // 5. 构建非在职/离校/未匹配隔离列表（严禁落账写入在职工资）
   const isolatedItems: PersonAdjustmentPreview[] = []
   const handledIsolatedCodes = new Set<string>()
+  const handledIsolatedItemByName = new Map<string, PersonAdjustmentPreview>()
+
+  const normalizeShortCode = (code: string): string => {
+    const cleaned = String(code ?? '').replace(/\s+/g, '')
+    if (!cleaned) return ''
+    const stripped = cleaned.replace(/^0+/, '')
+    return stripped || cleaned
+  }
 
   // 5a. 花名册中未匹配到在职的人员
   for (const [key, group] of isolatedRosterGroups) {
-    if (group.personCode) handledIsolatedCodes.add(group.personCode)
+    if (group.personCode) {
+      handledIsolatedCodes.add(group.personCode)
+      handledIsolatedCodes.add(normalizeShortCode(group.personCode))
+    }
     const inHistory = historyNamesSet.has(normalizeName(group.name))
     const historyIds = historyIdCardsByName.get(normalizeName(group.name))
     const inferredIdCard = historyIds && historyIds.size === 1 ? [...historyIds][0] : ''
@@ -698,9 +774,10 @@ export function calculateAnnualAdjustmentBackpay(input: BackpayCalculationInput)
     const rawSegments: BackpaySegment[] = []
     let segIdx = 0
 
+    const isolatedFields: PayFieldKey[] = unitHasTeachingAllowance ? [...ALL_PAY_FIELDS] : [...CORE_PAY_FIELDS]
     for (const entry of sortedEntries) {
       const effYm = isValidYm(entry.effectiveYm) ? entry.effectiveYm : defaultPromotionEffectiveYm
-      for (const field of ALL_PAY_FIELDS) {
+      for (const field of isolatedFields) {
         const bVal = round2(entry.before[field] ?? 0)
         const aVal = round2(entry.after[field] ?? 0)
         const delta = round2(aVal - bVal)
@@ -725,7 +802,7 @@ export function calculateAnnualAdjustmentBackpay(input: BackpayCalculationInput)
         })
       }
     }
-    for (const field of ALL_PAY_FIELDS) {
+    for (const field of isolatedFields) {
       if (baseBefore[field] !== undefined && finalAfter[field] !== undefined) {
         const delta = round2((finalAfter[field] ?? 0) - (baseBefore[field] ?? 0))
         if (Math.abs(delta) > 0.005) {
@@ -759,7 +836,7 @@ export function calculateAnnualAdjustmentBackpay(input: BackpayCalculationInput)
       )
     }
 
-    isolatedItems.push({
+    const isolatedItem: PersonAdjustmentPreview = {
       personKey: key,
       idCard: inferredIdCard,
       personCode: group.personCode,
@@ -779,22 +856,54 @@ export function calculateAnnualAdjustmentBackpay(input: BackpayCalculationInput)
       warnings: itemWarnings,
       missingHistoryMonths: computed.missingHistoryMonths,
       standardDiff,
+      beforeAmounts: baseBefore,
+      afterAmounts: finalAfter,
       currentBasicBackpay: 0,
       segments: computed.segments,
       totalBackpay: computed.totalBackpay,
       monthlyBreakdown: computed.monthlyBreakdown,
       selectedForApply: false
-    })
+    }
+    isolatedItems.push(isolatedItem)
+    const normIsolatedName = normalizeName(group.name)
+    if (normIsolatedName && !handledIsolatedItemByName.has(normIsolatedName)) {
+      handledIsolatedItemByName.set(normIsolatedName, isolatedItem)
+    }
   }
 
-  // 5b. 简表中未匹配到在职且未被花名册隔离记录覆盖的人员
+  // 5b. 简表中未匹配到在职且未被花名册隔离记录覆盖的人员（按姓名及去前缀编号统一去重）
   for (const unmatched of match.unmatched) {
-    if (handledIsolatedCodes.has(unmatched.record.personCode)) continue
-    const inHistory = historyNamesSet.has(normalizeName(unmatched.record.name))
-    const historyIds = historyIdCardsByName.get(normalizeName(unmatched.record.name))
+    const recCode = unmatched.record.personCode
+    const recShort = normalizeShortCode(recCode)
+    const normName = normalizeName(unmatched.record.name)
+    const existingByName = normName ? handledIsolatedItemByName.get(normName) : undefined
+    const matchedCodeSuffix =
+      handledIsolatedCodes.has(recCode) ||
+      handledIsolatedCodes.has(recShort) ||
+      [...handledIsolatedCodes].some((c) => c.length >= 3 && recCode.endsWith(c))
+    if (existingByName || matchedCodeSuffix) {
+      // 合并简表中的任职时间/备注/职级信息到已存在的花名册隔离项中，不重复新增行
+      if (existingByName) {
+        if (!existingByName.appointmentYm && unmatched.record.appointmentYm) {
+          existingByName.appointmentYm = unmatched.record.appointmentYm
+        }
+        if (!existingByName.remark && unmatched.record.remark) {
+          existingByName.remark = unmatched.record.remark
+        }
+        if (!existingByName.rank && unmatched.record.rank) {
+          existingByName.rank = unmatched.record.rank
+        }
+        if (existingByName.briefRowNumber === undefined) {
+          existingByName.briefRowNumber = unmatched.record.rowNumber
+        }
+      }
+      continue
+    }
+    const inHistory = historyNamesSet.has(normName)
+    const historyIds = historyIdCardsByName.get(normName)
     const inferredIdCard = historyIds && historyIds.size === 1 ? [...historyIds][0] : ''
     const status: PersonAdjustmentPreview['status'] = inHistory ? 'departed_or_inactive' : 'unmatched'
-    isolatedItems.push({
+    const briefOnlyItem: PersonAdjustmentPreview = {
       personKey: `brief-unmatched:${unmatched.record.personCode}`,
       idCard: inferredIdCard,
       personCode: unmatched.record.personCode,
@@ -802,6 +911,7 @@ export function calculateAnnualAdjustmentBackpay(input: BackpayCalculationInput)
       rank: unmatched.record.rank,
       salaryType: '事业',
       deptOrder: 99999,
+      briefRowNumber: unmatched.record.rowNumber,
       workStartYm: unmatched.record.workStartYm,
       appointmentYm: unmatched.record.appointmentYm,
       remark: unmatched.record.remark,
@@ -819,7 +929,11 @@ export function calculateAnnualAdjustmentBackpay(input: BackpayCalculationInput)
       totalBackpay: 0,
       monthlyBreakdown: [],
       selectedForApply: false
-    })
+    }
+    isolatedItems.push(briefOnlyItem)
+    if (normName && !handledIsolatedItemByName.has(normName)) {
+      handledIsolatedItemByName.set(normName, briefOnlyItem)
+    }
   }
 
   // 6. 计算全局追溯窗口历史就绪度与汇总 KPI
@@ -992,10 +1106,12 @@ function computeSegmentsWithDualEngine(params: {
   }
 
   // 每个字段变动前基准值（用于在月度 m 构造阶梯目标标准 Target(m)）
+  // 优先取花名册最早分段的 beforeAmount，避免当期在职表已更新后基准偏移。
   const baseStandardByField: Partial<Record<PayFieldKey, number>> = {}
   for (const [field, segs] of engineSegmentsByField) {
-    if (segs[0].source === 'roster') {
-      baseStandardByField[field] = segs[0].beforeAmount
+    const firstRosterSeg = segs.find((s) => s.source === 'roster')
+    if (firstRosterSeg) {
+      baseStandardByField[field] = firstRosterSeg.beforeAmount
     } else {
       const totalSegDelta = round2(segs.reduce((acc, s) => acc + s.monthlyDelta, 0))
       const finalTarget = params.targetAmounts[field] ?? round2((params.localAmounts[field] ?? 0) + totalSegDelta)
