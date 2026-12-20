@@ -522,6 +522,10 @@ const salaryApi = {
     ipcRenderer.invoke('salary-brief:export-change-detail', input),
   exportFiscalBackpayWorkbook: (input: SalaryBriefExportFiscalBackpayInput): Promise<SalaryBriefExportResult> =>
     ipcRenderer.invoke('salary-brief:export-fiscal-backpay', input),
+  exportAnnualPromotionStatsWorkbook: (input: SalaryBriefExportFiscalBackpayInput): Promise<SalaryBriefExportResult> =>
+    ipcRenderer.invoke('salary-brief:export-annual-stats', input),
+  exportAdjustedIntegratedSalaryWorkbook: (input: SalaryBriefExportFiscalBackpayInput): Promise<SalaryBriefExportResult> =>
+    ipcRenderer.invoke('salary-brief:export-integrated-salary', input),
   listSavedSalaryBriefs: (): Promise<SavedSalaryBriefSummary[]> =>
     ipcRenderer.invoke('salary-brief:store-list'),
   saveSalaryBriefToStore: (filePath: string): Promise<SavedSalaryBriefSummary> =>

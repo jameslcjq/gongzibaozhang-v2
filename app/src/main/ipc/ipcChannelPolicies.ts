@@ -21,6 +21,8 @@ export const IPC_CHANNEL_POLICIES: Record<string, IpcChannelPolicy> = {
   "salary-brief:apply-with-backpay": {"module":"payroll","action":"salary-brief:apply-with-backpay","permission":"payroll.edit","audit":true,"sensitiveLevel":"sensitive"},
   "salary-brief:export-change-detail": {"module":"payroll","action":"salary-brief:export-change-detail","permission":"payroll.export","audit":true,"sensitiveLevel":"restricted"},
   "salary-brief:export-fiscal-backpay": {"module":"payroll","action":"salary-brief:export-fiscal-backpay","permission":"payroll.export","audit":true,"sensitiveLevel":"restricted"},
+  "salary-brief:export-annual-stats": {"module":"payroll","action":"salary-brief:export-annual-stats","permission":"payroll.export","audit":true,"sensitiveLevel":"restricted"},
+  "salary-brief:export-integrated-salary": {"module":"payroll","action":"salary-brief:export-integrated-salary","permission":"payroll.export","audit":true,"sensitiveLevel":"restricted"},
   "salary-brief:store-list": {"module":"payroll","action":"salary-brief:store-list","permission":"payroll.view","sensitiveLevel":"sensitive"},
   "salary-brief:store-save": {"module":"payroll","action":"salary-brief:store-save","permission":"payroll.edit","audit":true,"sensitiveLevel":"sensitive"},
   "salary-brief:store-set-current": {"module":"payroll","action":"salary-brief:store-set-current","permission":"payroll.edit","audit":true,"sensitiveLevel":"sensitive"},

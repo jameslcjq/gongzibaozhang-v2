@@ -48,6 +48,8 @@ import {
   revertLastSalaryBrief
 } from '../../services/salaryBrief/salaryBriefAdjustment'
 import {
+  exportAdjustedIntegratedSalaryWorkbook,
+  exportAnnualPromotionStatsWorkbook,
   exportFiscalBackpayWorkbook,
   exportSalaryAdjustmentChangeDetail
 } from '../../services/salaryBrief/salaryAdjustmentExport'
@@ -138,6 +140,26 @@ export function registerAdjustmentIpc(ipcMain: Pick<IpcMain, 'handle'>): void {
     'salary-brief:export-fiscal-backpay',
     (_event, input: SalaryBriefExportFiscalBackpayInput): Promise<SalaryBriefExportResult> =>
       exportFiscalBackpayWorkbook({
+        ...assertBackpayPreviewInput(input),
+        ...(Array.isArray(input?.selectedPersonKeys)
+          ? { selectedPersonKeys: input.selectedPersonKeys.map(String) }
+          : {})
+      })
+  )
+  ipcMain.handle(
+    'salary-brief:export-annual-stats',
+    (_event, input: SalaryBriefExportFiscalBackpayInput): Promise<SalaryBriefExportResult> =>
+      exportAnnualPromotionStatsWorkbook({
+        ...assertBackpayPreviewInput(input),
+        ...(Array.isArray(input?.selectedPersonKeys)
+          ? { selectedPersonKeys: input.selectedPersonKeys.map(String) }
+          : {})
+      })
+  )
+  ipcMain.handle(
+    'salary-brief:export-integrated-salary',
+    (_event, input: SalaryBriefExportFiscalBackpayInput): Promise<SalaryBriefExportResult> =>
+      exportAdjustedIntegratedSalaryWorkbook({
         ...assertBackpayPreviewInput(input),
         ...(Array.isArray(input?.selectedPersonKeys)
           ? { selectedPersonKeys: input.selectedPersonKeys.map(String) }

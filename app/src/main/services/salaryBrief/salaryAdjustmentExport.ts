@@ -1,6 +1,16 @@
 import { basename } from 'node:path'
+import { writeFileSync } from 'node:fs'
+import ExcelJS from 'exceljs'
 import * as XLSX from 'xlsx'
 import { getUniqueDataOutputPath } from '../../config/paths'
+import { getWorksheetLocalColumns } from '../../db/schema'
+import { readUnitSettings } from '../unitSettings'
+import {
+  activeSalaryImportHeaders,
+  buildLookupSheets,
+  writeSalaryImportWorkbookSheets,
+  type SalaryImportWorkbookSheet
+} from '../monthly-payroll/salaryImportWorkbook'
 import { buildBackpayContext } from './salaryBriefAdjustment'
 import {
   formatMissingMonthsRange,
@@ -544,7 +554,7 @@ function buildActiveDetailWorksheet(params: {
     // T：简明备注
     setCell(sheet, r, 19, {
       t: 's',
-      v: buildConciseRemark(item, allowanceSegs, allowanceDelta)
+      v: buildConciseRemark(item, postSegs, scaleSegs, allowanceSegs, allowanceDelta)
     })
   })
 
@@ -745,7 +755,11 @@ function buildChangeCategory(
   scaleDelta: number,
   allowanceDelta: number
 ): string {
-  if (item.isProbationConversion || item.segments.some((s) => s.rosterType === 'new_hire_grade')) {
+  if (
+    item.isProbationConversion ||
+    item.segments.some((s) => s.rosterType === 'new_hire_grade') ||
+    (postDelta < -0.005 && scaleDelta > 0.005)
+  ) {
     return '转正定级'
   }
   const hasPost = Math.abs(postDelta) > 0.005
@@ -757,16 +771,33 @@ function buildChangeCategory(
   return '标准修正'
 }
 
+function isScaleDrivenAllowanceSegment(
+  seg: BackpaySegment,
+  postSegs: BackpaySegment[],
+  scaleSegs: BackpaySegment[]
+): boolean {
+  if (seg.rosterType === 'annual_promotion') return true
+  if (seg.rosterType === 'title_change') return false
+  const matchesScaleYm = scaleSegs.some((s) => s.effectiveYm === seg.effectiveYm)
+  const matchesPostYm = postSegs.some((s) => s.effectiveYm === seg.effectiveYm)
+  if (matchesScaleYm && !matchesPostYm) return true
+  if (seg.effectiveYm.endsWith('-01') && !matchesPostYm) return true
+  return false
+}
+
 function buildConciseRemark(
   item: PersonAdjustmentPreview,
+  postSegs: BackpaySegment[],
+  scaleSegs: BackpaySegment[],
   allowanceSegs: BackpaySegment[],
   allowanceDelta: number
 ): string {
   const parts: string[] = []
   if (allowanceSegs.length > 1) {
-    const detail = allowanceSegs
+    const sortedAllow = [...allowanceSegs].sort((a, b) => a.effectiveYm.localeCompare(b.effectiveYm))
+    const detail = sortedAllow
       .map((s) => {
-        const tag = s.rosterType === 'annual_promotion' ? '薪级带动' : '职称带动'
+        const tag = isScaleDrivenAllowanceSegment(s, postSegs, scaleSegs) ? '薪级带动' : '职称带动'
         const sign = s.monthlyDelta >= 0 ? '+' : ''
         return `${tag}${sign}${round2(s.monthlyDelta)}元×${round2(s.monthsCount + 1)}个月(${s.effectiveYm}起)`
       })
@@ -818,4 +849,479 @@ function stamp(): string {
   const now = new Date()
   const pad = (value: number) => String(value).padStart(2, '0')
   return `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}_${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`
+}
+
+// ---------------------------------------------------------------------------
+// 导出表 3：32 列《XX学校YYYY年一年一档、晋级等兑现补发统计表.xlsx》
+// ---------------------------------------------------------------------------
+
+export async function buildAnnualPromotionStatsWorkbook(
+  preview: SalaryBriefBackpayPreview,
+  unitName: string,
+  selectedPersonKeys?: string[]
+): Promise<ExcelJS.Workbook> {
+  const year = preview.calculation.adjustmentYear
+  const cashOutMonthLabel = parseCashOutMonthLabel(preview.calculation.cashOutYm)
+  const selectedSet = selectedPersonKeys ? new Set(selectedPersonKeys) : null
+  const items = preview.calculation.activeItems.filter(
+    (item) => item.status === 'active' && (!selectedSet || selectedSet.has(item.personKey))
+  )
+
+  const wb = new ExcelJS.Workbook()
+  const ws = wb.addWorksheet('Sheet1', {
+    pageSetup: {
+      paperSize: 9,
+      orientation: 'landscape',
+      fitToPage: true,
+      fitToWidth: 1,
+      fitToHeight: 0
+    }
+  })
+
+  const thinBorder: Partial<ExcelJS.Borders> = {
+    top: { style: 'thin' },
+    left: { style: 'thin' },
+    bottom: { style: 'thin' },
+    right: { style: 'thin' }
+  }
+  const baseFont: Partial<ExcelJS.Font> = { name: '宋体', size: 10 }
+
+  ws.columns = [
+    { width: 9 },  // A 序号
+    { width: 10 }, // B 姓名
+    { width: 9 },  // C 岗位原
+    { width: 9 },  // D 薪级原
+    { width: 9 },  // E 津贴原
+    { width: 9 },  // F 岗位现
+    { width: 9 },  // G 薪级现
+    { width: 9 },  // H 津贴现
+    { width: 6 },  // I 月数
+    { width: 10 }, // J 补发金额
+    { width: 8 },  // K 教龄原
+    { width: 8 },  // L 教龄现
+    { width: 6 },  // M 月数
+    { width: 9 },  // N 补发金额
+    { width: 8 },  // O 农村原
+    { width: 8 },  // P 农村现
+    { width: 6 },  // Q 月数
+    { width: 9 },  // R 补发金额
+    { width: 9 },  // S 职称原岗位
+    { width: 9 },  // T 职称原薪级
+    { width: 9 },  // U 职称原津贴
+    { width: 9 },  // V 职称现岗位
+    { width: 9 },  // W 职称现薪级
+    { width: 9 },  // X 职称现津贴
+    { width: 6 },  // Y 月数
+    { width: 10 }, // Z 补发金额
+    { width: 9 },  // AA 调整后岗位
+    { width: 9 },  // AB 调整后薪级
+    { width: 7 },  // AC 教龄
+    { width: 9 },  // AD 岗位津贴
+    { width: 8 },  // AE 农村补贴
+    { width: 11 }  // AF 补发合计
+  ]
+
+  // 第 1 行：上报说明
+  ws.mergeCells('A1:AF1')
+  ws.getCell('A1').value = `  注：此表电子档以《${unitName || 'XX学校'}${year}年一年一档、晋级等兑现补发统计表》命名，同时带调资表（复印件盖章）到会计核算中心核对。`
+  ws.getCell('A1').font = { name: '宋体', size: 10, color: { argb: 'FFFF0000' } }
+  ws.getCell('A1').alignment = { horizontal: 'left', vertical: 'middle' }
+  ws.getRow(1).height = 22
+
+  // 第 2 行：大标题
+  ws.mergeCells('A2:AF2')
+  ws.getCell('A2').value = `沭阳县中小学${year}年一年一档、晋级等兑现补发统计表`
+  ws.getCell('A2').font = { name: '宋体', size: 16, bold: true }
+  ws.getCell('A2').alignment = { horizontal: 'center', vertical: 'middle' }
+  ws.getRow(2).height = 30
+
+  // 第 3 行：签章与日期
+  const today = new Date()
+  ws.mergeCells('A3:AF3')
+  ws.getCell('A3').value = `   填报单位(盖章)：${unitName || ''}                                                校长(签字)：                       会计(签字)：                                  ${today.getFullYear()}年${today.getMonth() + 1}月${today.getDate()}日  `
+  ws.getCell('A3').font = { name: '宋体', size: 11 }
+  ws.getCell('A3').alignment = { horizontal: 'left', vertical: 'middle' }
+  ws.getRow(3).height = 22
+
+  // 第 4~7 行：4 层合并表头（严格对齐模板 A4:AF7）
+  ws.getCell('A4').value = `${year}年${cashOutMonthLabel}工资表序号`
+  ws.getCell('B4').value = '姓  名'
+  ws.getCell('C4').value = '晋  级  等'
+  ws.getCell('S4').value = '职称晋级（只填变动人员）'
+  ws.getCell('AA4').value = '调整后工资情况'
+
+  ws.getCell('C5').value = '每年晋级（含满年头）'
+  ws.getCell('I5').value = '月\n\n数'
+  ws.getCell('J5').value = '补\n发\n金\n额'
+  ws.getCell('K5').value = '教龄津贴'
+  ws.getCell('M5').value = '月\n\n数'
+  ws.getCell('N5').value = '补\n发\n金\n额'
+  ws.getCell('O5').value = '农村工作\n补贴'
+  ws.getCell('Q5').value = '月\n\n数'
+  ws.getCell('R5').value = '补\n发\n金\n额'
+  ws.getCell('S5').value = '原标准'
+  ws.getCell('V5').value = '现标准'
+  ws.getCell('Y5').value = '月\n\n数'
+  ws.getCell('Z5').value = '补发\n金额'
+  ws.getCell('AA5').value = '岗位\n工资'
+  ws.getCell('AB5').value = '薪级\n工资'
+  ws.getCell('AC5').value = '教龄'
+  ws.getCell('AD5').value = '岗位\n津贴'
+  ws.getCell('AE5').value = '农村\n工作\n补贴'
+  ws.getCell('AF5').value = '补发\n合计'
+
+  ws.getCell('C6').value = '原标准'
+  ws.getCell('F6').value = '现标准'
+  ws.getCell('K6').value = '原标准'
+  ws.getCell('L6').value = '现标准'
+  ws.getCell('O6').value = '原标准'
+  ws.getCell('P6').value = '现标准'
+  ws.getCell('S6').value = '岗位\n工资'
+  ws.getCell('T6').value = '薪级\n工资'
+  ws.getCell('U6').value = '岗位\n津贴'
+  ws.getCell('V6').value = '岗位\n工资'
+  ws.getCell('W6').value = '薪级\n工资'
+  ws.getCell('X6').value = '岗位\n津贴'
+
+  ws.getCell('C7').value = '岗位工资'
+  ws.getCell('D7').value = '薪级\n工资'
+  ws.getCell('E7').value = '岗位\n津贴'
+  ws.getCell('F7').value = '岗位工资'
+  ws.getCell('G7').value = '薪级\n工资'
+  ws.getCell('H7').value = '岗位\n津贴'
+
+  const headerMerges = [
+    'A4:A7', 'B4:B7', 'C4:R4', 'S4:Z4', 'AA4:AF4',
+    'C5:H5', 'I5:I7', 'J5:J7', 'K5:L5', 'M5:M7', 'N5:N7', 'O5:P5', 'Q5:Q7', 'R5:R7',
+    'S5:U5', 'V5:X5', 'Y5:Y7', 'Z5:Z7',
+    'AA5:AA7', 'AB5:AB7', 'AC5:AC7', 'AD5:AD7', 'AE5:AE7', 'AF5:AF7',
+    'C6:E6', 'F6:H6', 'K6:K7', 'L6:L7', 'O6:O7', 'P6:P7',
+    'S6:S7', 'T6:T7', 'U6:U7', 'V6:V7', 'W6:W7', 'X6:X7'
+  ]
+  for (const m of headerMerges) ws.mergeCells(m)
+  ws.getRow(4).height = 20
+  ws.getRow(5).height = 22
+  ws.getRow(6).height = 20
+  ws.getRow(7).height = 26
+
+  for (let r = 4; r <= 7; r += 1) {
+    for (let c = 1; c <= 32; c += 1) {
+      const cell = ws.getCell(r, c)
+      cell.font = { name: '宋体', size: 10, bold: true }
+      cell.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true }
+      cell.border = thinBorder
+    }
+  }
+
+  // 第 8 行：来源提示行（含绿 #99CC00 / 黄 #FFFF00 高亮）
+  ws.mergeCells('A8:B8')
+  ws.getCell('A8').value = `复制${cashOutMonthLabel}份工资表`
+  ws.mergeCells('G8:H8')
+  ws.getCell('G8').value = '摘抄<事业单位工作人员每年一次晋级花名册>'
+  ws.mergeCells('S8:U8')
+  ws.mergeCells('V8:X8')
+  ws.getCell('V8').value = '摘抄人事局核定调资表'
+  ws.mergeCells('AA8:AE8')
+  ws.getCell('AA8').value = '与最新调资表核对是否相符'
+  ws.getRow(8).height = 22
+  for (let c = 1; c <= 32; c += 1) {
+    const cell = ws.getCell(8, c)
+    cell.font = { name: '宋体', size: 9 }
+    cell.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true }
+    cell.border = thinBorder
+  }
+  ws.getCell('G8').fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF99CC00' } }
+  ws.getCell('V8').fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF99CC00' } }
+  ws.getCell('AA8').fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFFFF00' } }
+
+  // 第 9 行：合计行（先占位，数据写完后填动态 SUM 公式）
+  const dataStartRow = 10
+  const lastDataRow = Math.max(dataStartRow, dataStartRow + items.length - 1)
+  ws.mergeCells('A9:B9')
+  ws.getCell('A9').value = '合计'
+  ws.getRow(9).height = 22
+  for (let c = 1; c <= 32; c += 1) {
+    const cell = ws.getCell(9, c)
+    cell.font = { name: '宋体', size: 10, bold: true }
+    cell.alignment = { horizontal: 'center', vertical: 'middle' }
+    cell.border = thinBorder
+    if (c >= 3) {
+      const colLetter = XLSX.utils.encode_col(c - 1)
+      cell.value = items.length > 0 ? { formula: `SUM(${colLetter}${dataStartRow}:${colLetter}${lastDataRow})` } : 0
+      cell.numFmt = 'General;-General;--_ '
+    }
+  }
+
+  // 第 10 行起：逐人填充数据与原生公式
+  items.forEach((item, idx) => {
+    const r = dataStartRow + idx
+    ws.getRow(r).height = 20
+
+    const postSegs = item.segments.filter((s) => s.field === '岗位工资')
+    const scaleSegs = item.segments.filter((s) => s.field === '薪级工资')
+    const allowanceSegs = item.segments.filter((s) => s.field === '岗位津贴')
+    const teachingSegs = item.segments.filter((s) => s.field === '教护津贴')
+
+    const postBefore = round2(item.beforeAmounts?.['岗位工资'] ?? item.standardDiff['岗位工资']?.before ?? 0)
+    const postAfter = round2(item.afterAmounts?.['岗位工资'] ?? item.standardDiff['岗位工资']?.after ?? postBefore)
+    const postDelta = round2(postAfter - postBefore)
+
+    const scaleBefore = round2(item.beforeAmounts?.['薪级工资'] ?? item.standardDiff['薪级工资']?.before ?? 0)
+    const scaleAfter = round2(item.afterAmounts?.['薪级工资'] ?? item.standardDiff['薪级工资']?.after ?? scaleBefore)
+    const scaleDelta = round2(scaleAfter - scaleBefore)
+
+    const allowBefore = round2(item.beforeAmounts?.['岗位津贴'] ?? item.standardDiff['岗位津贴']?.before ?? 0)
+    const allowAfter = round2(item.afterAmounts?.['岗位津贴'] ?? item.standardDiff['岗位津贴']?.after ?? allowBefore)
+
+    const isProbation =
+      item.isProbationConversion || (postDelta < -0.005 && scaleDelta > 0.005)
+    const isTitlePromo = !isProbation && postDelta > 0.005
+
+    // 区分薪级带动津贴 vs 职称带动津贴
+    let scaleAllowDelta = 0
+    for (const s of allowanceSegs) {
+      if (isProbation || !isTitlePromo || isScaleDrivenAllowanceSegment(s, postSegs, scaleSegs)) {
+        scaleAllowDelta = round2(scaleAllowDelta + s.monthlyDelta)
+      }
+    }
+    const allowAfterAnnual = round2(allowBefore + scaleAllowDelta)
+    const hasAnnualPromo = Math.abs(scaleDelta) > 0.005 || Math.abs(scaleAllowDelta) > 0.005 || isProbation
+
+    const annualMonths = scaleSegs.length
+      ? round2(scaleSegs[0].monthsCount)
+      : isProbation && postSegs.length
+        ? round2(postSegs[0].monthsCount)
+        : 0
+    const titleMonths = isTitlePromo && postSegs.length ? round2(postSegs[0].monthsCount) : 0
+
+    ws.getCell(r, 1).value = idx + 1
+    ws.getCell(r, 2).value = item.name
+
+    // 每年晋级（含满年头 / 转正定级）C..J
+    if (hasAnnualPromo) {
+      ws.getCell(r, 3).value = postBefore
+      ws.getCell(r, 4).value = scaleBefore
+      ws.getCell(r, 5).value = allowBefore
+      ws.getCell(r, 6).value = isProbation ? postAfter : postBefore
+      ws.getCell(r, 7).value = scaleAfter
+      ws.getCell(r, 8).value = isProbation ? allowAfter : allowAfterAnnual
+      ws.getCell(r, 9).value = annualMonths
+    }
+    const annualBackpayVal = hasAnnualPromo
+      ? round2(
+          ((isProbation ? postAfter : postBefore) +
+            scaleAfter +
+            (isProbation ? allowAfter : allowAfterAnnual) -
+            postBefore -
+            scaleBefore -
+            allowBefore) *
+            annualMonths
+        )
+      : 0
+    ws.getCell(r, 10).value = {
+      formula: `(F${r}+G${r}+H${r}-C${r}-D${r}-E${r})*I${r}`,
+      result: annualBackpayVal
+    }
+
+    // 教龄津贴 K..N
+    let teachingBackpayVal = 0
+    if (teachingSegs.length > 0) {
+      const tb = round2(item.beforeAmounts?.['教护津贴'] ?? teachingSegs[0].beforeAmount)
+      const ta = round2(item.afterAmounts?.['教护津贴'] ?? teachingSegs[teachingSegs.length - 1].afterAmount)
+      const tm = round2(teachingSegs[0].monthsCount)
+      ws.getCell(r, 11).value = tb
+      ws.getCell(r, 12).value = ta
+      ws.getCell(r, 13).value = tm
+      teachingBackpayVal = round2((ta - tb) * tm)
+    }
+    ws.getCell(r, 14).value = { formula: `(L${r}-K${r})*M${r}`, result: teachingBackpayVal }
+
+    // 农村工作补贴 O..R（留空公式占位）
+    ws.getCell(r, 18).value = { formula: `(P${r}-O${r})*Q${r}`, result: 0 }
+
+    // 职称晋级（只填变动人员）S..Z
+    let titleBackpayVal = 0
+    if (isTitlePromo) {
+      ws.getCell(r, 19).value = postBefore
+      ws.getCell(r, 20).value = scaleAfter
+      ws.getCell(r, 21).value = allowAfterAnnual
+      ws.getCell(r, 22).value = postAfter
+      ws.getCell(r, 23).value = scaleAfter
+      ws.getCell(r, 24).value = allowAfter
+      ws.getCell(r, 25).value = titleMonths
+      titleBackpayVal = round2((postAfter + scaleAfter + allowAfter - postBefore - scaleAfter - allowAfterAnnual) * titleMonths)
+    }
+    ws.getCell(r, 26).value = {
+      formula: `(V${r}+W${r}+X${r}-S${r}-T${r}-U${r})*Y${r}`,
+      result: titleBackpayVal
+    }
+
+    // 调整后工资情况 AA..AF
+    ws.getCell(r, 27).value = postAfter
+    ws.getCell(r, 28).value = scaleAfter
+    ws.getCell(r, 29).value = { formula: `L${r}`, result: teachingSegs.length ? round2(item.afterAmounts?.['教护津贴'] ?? 0) : 0 }
+    ws.getCell(r, 30).value = allowAfter
+    ws.getCell(r, 31).value = { formula: `P${r}`, result: 0 }
+    ws.getCell(r, 32).value = {
+      formula: `J${r}+N${r}+R${r}+Z${r}`,
+      result: round2(annualBackpayVal + teachingBackpayVal + titleBackpayVal)
+    }
+
+    for (let c = 1; c <= 32; c += 1) {
+      const cell = ws.getCell(r, c)
+      cell.font = baseFont
+      cell.border = thinBorder
+      cell.alignment = { horizontal: 'center', vertical: 'middle' }
+    }
+  })
+
+  return wb
+}
+
+export async function exportAnnualPromotionStatsWorkbook(
+  input: SalaryBriefExportFiscalBackpayInput
+): Promise<SalaryBriefExportResult> {
+  const ctx = await buildBackpayContext(input)
+  const unit = await readUnitSettings()
+  const preview: SalaryBriefBackpayPreview = {
+    filePath: input.filePath,
+    fileName: input.filePath ? basename(input.filePath) : ctx.parsed.title || '照片/工资档案调资',
+    title: ctx.parsed.title,
+    cutoff: ctx.parsed.cutoff,
+    mode: ctx.dataSourceMode,
+    period: ctx.period,
+    briefCount: ctx.parsed.records.length,
+    matchedCount: ctx.matchedCount,
+    matchedByName: ctx.matchedByName,
+    snapshotHash: ctx.snapshotHash,
+    rosters: ctx.rosters,
+    calculation: ctx.calculation,
+    warnings: ctx.warnings
+  }
+  const unitName = String(unit.unitFullName || '').trim()
+  const safeUnit = unitName.replace(/[\\/:*?"<>|\s]/g, '') || '学校'
+  const wb = await buildAnnualPromotionStatsWorkbook(preview, unitName, input.selectedPersonKeys)
+  const outputPath = getUniqueDataOutputPath(
+    `${safeUnit}${preview.calculation.adjustmentYear}年一年一档、晋级等兑现补发统计表_${stamp()}.xlsx`
+  )
+  const buf = await wb.xlsx.writeBuffer()
+  writeFileSync(outputPath, Buffer.from(buf as ArrayBuffer))
+
+  const selectedSet = input.selectedPersonKeys ? new Set(input.selectedPersonKeys) : null
+  const activeSelected = preview.calculation.activeItems.filter(
+    (item) => item.status === 'active' && (!selectedSet || selectedSet.has(item.personKey))
+  )
+  const totalBackpay = round2(activeSelected.reduce((acc, i) => acc + i.totalBackpay, 0))
+  return {
+    filePath: outputPath,
+    fileName: basename(outputPath),
+    rowCount: activeSelected.length,
+    totalBackpay,
+    messages: [
+      `已导出一年一档、晋级等兑现补发统计表：${outputPath}`,
+      `共 ${activeSelected.length} 人（补发合计 ${totalBackpay.toFixed(2)} 元，含 32 列原生公式）`
+    ]
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 导出表 4：一体化系统导入版《工资-事业_{兑现月}.xls》（50 列 002 表 + 6 张隐藏字典表）
+// ---------------------------------------------------------------------------
+
+export async function exportAdjustedIntegratedSalaryWorkbook(
+  input: SalaryBriefExportFiscalBackpayInput
+): Promise<SalaryBriefExportResult> {
+  const ctx = await buildBackpayContext(input)
+  const [yearStr, monthStr] = ctx.calculation.cashOutYm.split('-')
+  const targetYear = Number(yearStr) || ctx.period.year
+  const targetMonth = Number(monthStr) || ctx.period.month
+  const selectedSet = input.selectedPersonKeys ? new Set(input.selectedPersonKeys) : null
+
+  const adjByIdCard = new Map<string, PersonAdjustmentPreview>()
+  const briefRowByIdCard = new Map<string, number>()
+  for (const item of ctx.calculation.activeItems) {
+    if (item.briefRowNumber !== undefined) briefRowByIdCard.set(item.idCard, item.briefRowNumber)
+    if (item.status !== 'active') continue
+    if (selectedSet && !selectedSet.has(item.personKey)) continue
+    adjByIdCard.set(item.idCard, item)
+  }
+
+  const headers = activeSalaryImportHeaders()
+  const localCols = getWorksheetLocalColumns(ctx.active)
+  const colNameByHeader = new Map<string, string>()
+  for (const col of localCols) {
+    colNameByHeader.set(col.field.importSource || col.field.name, col.columnName)
+    colNameByHeader.set(col.field.name, col.columnName)
+  }
+
+  const orderedPeople = [...ctx.activePeople].sort(
+    (a, b) =>
+      (briefRowByIdCard.get(a.idCard) ?? 999999) - (briefRowByIdCard.get(b.idCard) ?? 999999) ||
+      a.deptOrder - b.deptOrder ||
+      a.name.localeCompare(b.name, 'zh-CN')
+  )
+
+  const aoa: Array<Array<string | number>> = [headers]
+  let updatedCount = 0
+  let totalBackpay = 0
+  let firstTemplateRow: Array<string | number> = []
+
+  orderedPeople.forEach((person, idx) => {
+    const rawRow = ctx.rowByIdCard.get(person.idCard)
+    if (!rawRow) return
+    const adj = adjByIdCard.get(person.idCard)
+    const rowValues: Array<string | number> = headers.map((header) => {
+      const colName = colNameByHeader.get(header)
+      const rawVal = colName ? rawRow[colName] : ''
+      if (header === '业务年度') return targetYear
+      if (header === '月份') return targetMonth
+      if (header === '部门内序号') return idx + 1
+      if (adj) {
+        if (header === '岗位工资' && adj.afterAmounts?.['岗位工资'] !== undefined) {
+          return round2(adj.afterAmounts['岗位工资'])
+        }
+        if (header === '薪级工资' && adj.afterAmounts?.['薪级工资'] !== undefined) {
+          return round2(adj.afterAmounts['薪级工资'])
+        }
+        if (header === '岗位津贴' && adj.afterAmounts?.['岗位津贴'] !== undefined) {
+          return round2(adj.afterAmounts['岗位津贴'])
+        }
+        if (header === '生活补贴' && adj.afterAmounts?.['生活补贴'] !== undefined) {
+          return round2(adj.afterAmounts['生活补贴'])
+        }
+        if (header === '补发工资') {
+          return round2(adj.totalBackpay)
+        }
+      }
+      if (rawVal === null || rawVal === undefined) return ''
+      if (typeof rawVal === 'number') return Number.isFinite(rawVal) ? rawVal : 0
+      return String(rawVal)
+    })
+
+    if (adj) {
+      updatedCount += 1
+      totalBackpay = round2(totalBackpay + adj.totalBackpay)
+    }
+    if (!firstTemplateRow.length) firstTemplateRow = rowValues
+    aoa.push(rowValues)
+  })
+
+  const sheets: SalaryImportWorkbookSheet[] = [
+    { name: '002', aoa },
+    ...buildLookupSheets(firstTemplateRow)
+  ]
+  const outputPath = getUniqueDataOutputPath(
+    `工资-事业_${ctx.calculation.cashOutYm}_${stamp()}.xls`
+  )
+  const rowCount = writeSalaryImportWorkbookSheets(outputPath, sheets)
+  return {
+    filePath: outputPath,
+    fileName: basename(outputPath),
+    rowCount,
+    totalBackpay,
+    messages: [
+      `已导出一体化导入版工资-事业表：${outputPath}`,
+      `共 ${rowCount} 人（其中更新调资标准与补发 ${updatedCount} 人，补发净额 ${totalBackpay.toFixed(2)} 元；含 002 主表及 6 张字典表）`
+    ]
+  }
 }

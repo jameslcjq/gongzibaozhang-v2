@@ -95,9 +95,27 @@ const applyLoading = ref(false)
 const revertLoading = ref(false)
 const latestDetailExport = ref<SalaryBriefExportResult | null>(null)
 const latestFiscalExport = ref<SalaryBriefExportResult | null>(null)
+const latestAnnualStatsExport = ref<SalaryBriefExportResult | null>(null)
+const latestIntegratedSalaryExport = ref<SalaryBriefExportResult | null>(null)
 const applyResult = ref<SalaryBriefBackpayApplyResult | null>(null)
+const hasGeneratedExports = computed(() =>
+  Boolean(
+    latestDetailExport.value ||
+      latestFiscalExport.value ||
+      latestAnnualStatsExport.value ||
+      latestIntegratedSalaryExport.value
+  )
+)
+const stepDisplayActive = computed(() =>
+  activeStep.value === 1 && !exportAllLoading.value && hasGeneratedExports.value ? 2 : activeStep.value
+)
 const latestOutputDir = computed(() => {
-  const p = latestFiscalExport.value?.filePath || latestDetailExport.value?.filePath || ''
+  const p =
+    latestIntegratedSalaryExport.value?.filePath ||
+    latestAnnualStatsExport.value?.filePath ||
+    latestFiscalExport.value?.filePath ||
+    latestDetailExport.value?.filePath ||
+    ''
   return p ? p.replace(/[\\/][^\\/]+$/, '') : ''
 })
 
@@ -118,6 +136,8 @@ watch(
     rosterAnomalyAcknowledged.value = false
     latestDetailExport.value = null
     latestFiscalExport.value = null
+    latestAnnualStatsExport.value = null
+    latestIntegratedSalaryExport.value = null
     applyResult.value = null
     activeStep.value = 0
     if (nextPath) {
@@ -750,14 +770,20 @@ async function handleExportAll(): Promise<void> {
   if (!preview.value || exportAllLoading.value) return
   exportAllLoading.value = true
   try {
-    const detailRes = await window.salaryApi.exportSalaryAdjustmentChangeDetail(buildPreviewPayload())
-    const fiscalRes = await window.salaryApi.exportFiscalBackpayWorkbook({
-      ...buildPreviewPayload(),
+    const basePayload = buildPreviewPayload()
+    const selectedPayload = {
+      ...basePayload,
       selectedPersonKeys: selectedActiveItems.value.map((i) => i.personKey)
-    })
+    }
+    const detailRes = await window.salaryApi.exportSalaryAdjustmentChangeDetail(basePayload)
+    const fiscalRes = await window.salaryApi.exportFiscalBackpayWorkbook(selectedPayload)
+    const statsRes = await window.salaryApi.exportAnnualPromotionStatsWorkbook(selectedPayload)
+    const integratedRes = await window.salaryApi.exportAdjustedIntegratedSalaryWorkbook(selectedPayload)
     latestDetailExport.value = detailRes
     latestFiscalExport.value = fiscalRes
-    ElMessage.success('已自动生成《工资变动人员明细表》与《财政补发工资.xls》至当天日期文件夹')
+    latestAnnualStatsExport.value = statsRes
+    latestIntegratedSalaryExport.value = integratedRes
+    ElMessage.success('已自动生成全部 4 份年度调资表格至当天日期文件夹')
   } catch (error) {
     ElMessage.error(error instanceof Error ? error.message : String(error))
   } finally {
@@ -768,7 +794,7 @@ async function handleExportAll(): Promise<void> {
 async function goToStep2AndGenerate(forceRegenerate = true): Promise<void> {
   activeStep.value = 1
   if (!preview.value) return
-  if (forceRegenerate || (!latestDetailExport.value && !latestFiscalExport.value)) {
+  if (forceRegenerate || !hasGeneratedExports.value) {
     await handleExportAll()
   }
 }
@@ -904,7 +930,7 @@ function round2(value: number): number {
       </div>
     </header>
 
-    <el-steps :active="activeStep" finish-status="success" simple class="wizard-steps">
+    <el-steps :active="stepDisplayActive" finish-status="success" simple class="wizard-steps">
       <el-step title="1. 测算核对与微调" @click="activeStep = 0" />
       <el-step title="2. 生成表格与可选落账" @click="goToStep2AndGenerate(false)" />
     </el-steps>
@@ -1392,16 +1418,16 @@ function round2(value: number): number {
         <div class="action-card">
           <h3>一、已生成的年度调资与补发 Excel 表格（不修改本地在职工资）</h3>
           <div v-if="exportAllLoading" class="muted">
-            正在自动生成《{{ cashOutYm }}工资变动人员明细表（含身份证号）.xlsx》与《补发工资.xls》，请稍候…
+            正在自动生成变动明细表、财政补发工资.xls、一年一档兑现补发统计表及一体化工资-事业表，请稍候…
           </div>
-          <template v-else-if="latestDetailExport || latestFiscalExport">
+          <template v-else-if="hasGeneratedExports">
             <div class="export-buttons">
               <el-button
                 v-if="latestDetailExport"
                 type="primary"
                 @click="openPath(latestDetailExport.filePath)"
               >
-                打开变动明细表（20列公式版）.xlsx
+                打开变动明细表.xlsx
               </el-button>
               <el-button
                 v-if="latestFiscalExport"
@@ -1409,6 +1435,21 @@ function round2(value: number): number {
                 @click="openPath(latestFiscalExport.filePath)"
               >
                 打开财政补发工资.xls（{{ selectedActiveItems.length }} 人）
+              </el-button>
+              <el-button
+                v-if="latestAnnualStatsExport"
+                type="warning"
+                @click="openPath(latestAnnualStatsExport.filePath)"
+              >
+                打开一年一档统计表.xlsx
+              </el-button>
+              <el-button
+                v-if="latestIntegratedSalaryExport"
+                type="primary"
+                plain
+                @click="openPath(latestIntegratedSalaryExport.filePath)"
+              >
+                打开一体化工资-事业表.xls
               </el-button>
               <el-button
                 v-if="latestOutputDir"
@@ -1429,6 +1470,14 @@ function round2(value: number): number {
               <div v-if="latestFiscalExport" class="output-item">
                 <button @click="openPath(latestFiscalExport.filePath)">{{ latestFiscalExport.filePath }}</button>
                 <small>{{ latestFiscalExport.messages.join(' ｜ ') }}</small>
+              </div>
+              <div v-if="latestAnnualStatsExport" class="output-item">
+                <button @click="openPath(latestAnnualStatsExport.filePath)">{{ latestAnnualStatsExport.filePath }}</button>
+                <small>{{ latestAnnualStatsExport.messages.join(' ｜ ') }}</small>
+              </div>
+              <div v-if="latestIntegratedSalaryExport" class="output-item">
+                <button @click="openPath(latestIntegratedSalaryExport.filePath)">{{ latestIntegratedSalaryExport.filePath }}</button>
+                <small>{{ latestIntegratedSalaryExport.messages.join(' ｜ ') }}</small>
               </div>
             </div>
           </template>

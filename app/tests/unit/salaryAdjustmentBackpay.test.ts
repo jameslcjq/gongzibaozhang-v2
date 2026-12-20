@@ -88,6 +88,7 @@ import {
 import {
   FISCAL_COL_POST_SALARY,
   FISCAL_COL_SCALE_SALARY,
+  buildAnnualPromotionStatsWorkbook,
   buildChangeDetailWorkbook,
   exportFiscalBackpayWorkbook,
   exportSalaryAdjustmentChangeDetail
@@ -1186,5 +1187,138 @@ describe('年度调资补发落账与双导出集成（T9 & T10）', () => {
     expect(res.isolatedItems[0].name).toBe('高传玲')
     expect(res.isolatedItems[0].appointmentYm).toBe('2023-09')
     expect(res.isolatedItems[0].totalBackpay).toBe(650) // 65 * 10个月
+  })
+
+  it('T12：起薪月晚于兑现月不计入当月增减额、胡峰结构异常自动移入Sheet2、32列统计表公式正确', async () => {
+    const brief = parseSalaryBrief([
+      ['测试高中（截止：2026.12）'],
+      BRIEF_HEADER,
+      // 许堂娥：2026.12 任职（2027-01 起薪），兑现月 2026-12 时岗位/津贴尚未生效，仅薪级普调生效
+      makeBriefRow({ no: 1, code: '0041', name: '许堂娥', appointment: '2026.12', post: 2651, scale: 1106, allowance: 934, subsidy: 985 }),
+      // 胡峰：历史岗位工资混入了总额，反算月数出现负数/异常小数
+      makeBriefRow({ no: 2, code: '0239', name: '胡峰', appointment: '2025.12', post: 2651, scale: 2071, allowance: 1076, subsidy: 985 })
+    ])
+
+    const scaleRoster = parseSalaryRoster(
+      makeAnnualPromotionRosterAoa([
+        {
+          seq: 1,
+          code: '0041',
+          name: '许堂娥',
+          workStart: '2015.09',
+          before: [2404, 1028, 0, 882, 985],
+          after: [2404, 1106, 0, 882, 985],
+          effectiveYm: '2026.01'
+        }
+      ]),
+      '年度晋级.xlsx'
+    )
+    const titleRoster = parseSalaryRoster(
+      [
+        ['事业单位专业技术人员职称等级变动花名册'],
+        ['', '', '', '', '', '', '', '', '变动前工资', '', '', '', '', '', '', '变动后工资', '', '', '', '', '', '', '', '', '', ''],
+        ['序号', '人员编号', '姓名', '性别', '工作时间', '工作年限', '应计学龄', '最高学历', '小计', '岗位', '岗位工资', '薪级', '薪级工资', '义教津贴', '义教补贴', '小计', '岗位', '岗位工资', '薪级', '薪级工资', '义教津贴', '义教补贴', '月增资额', '起薪年月', '月数', '金额'],
+        [1, '0041', '许堂娥', '女', '2015.09', '11年', '4年', '本科', 5377, '专技十级', 2404, '15级', 1106, 882, 985, 5676, '专技九级', 2651, '15级', 1106, 934, 985, 299, '2027.01', 0, 0]
+      ],
+      '职称变动.xlsx'
+    )
+
+    const activePeople: BackpayActivePerson[] = [
+      {
+        idCard: '321322199108291825',
+        name: '许堂娥',
+        deptOrder: 1,
+        salaryType: '事业',
+        basicBackpay: 0,
+        rowId: 1,
+        amounts: { 岗位工资: 2404, 薪级工资: 1028, 岗位津贴: 882, 生活补贴: 985, 教护津贴: 0 }
+      },
+      {
+        idCard: '321322198412285118',
+        name: '胡峰',
+        deptOrder: 2,
+        salaryType: '事业',
+        basicBackpay: 0,
+        rowId: 2,
+        amounts: { 岗位工资: 6931, 薪级工资: 0, 岗位津贴: 0, 生活补贴: 0, 教护津贴: 0 }
+      }
+    ]
+
+    const months2026 = enumerateMonthsInclusive('2026-01', '2026-11')
+    const recordsByMonth: Record<string, HistoryPersonMonthRecord[]> = {}
+    for (const ym of months2026) {
+      recordsByMonth[ym] = [
+        {
+          idCard: '321322199108291825',
+          name: '许堂娥',
+          amounts: { 岗位工资: 2404, 薪级工资: 1028, 岗位津贴: 882, 生活补贴: 985, 教护津贴: 0 }
+        },
+        {
+          idCard: '321322198412285118',
+          name: '胡峰',
+          amounts: { 岗位工资: 5123.45, 薪级工资: 0, 岗位津贴: 0, 生活补贴: 0, 教护津贴: 0 }
+        }
+      ]
+    }
+
+    const res = calculateAnnualAdjustmentBackpay({
+      adjustmentYear: 2026,
+      cashOutYm: '2026-12',
+      defaultPromotionEffectiveYm: '2026-01',
+      enginePreference: 'auto',
+      briefRecords: brief.records,
+      briefHasTeachingAllowanceColumn: false,
+      activePeople,
+      assignments: {},
+      rosters: [scaleRoster, titleRoster],
+      historyRange: {
+        startYm: '2026-01',
+        endYm: '2026-11',
+        availableMonths: months2026,
+        missingMonths: [],
+        recordsByMonth
+      },
+      overrides: []
+    })
+
+    // 胡峰因结构异常自动移出 Sheet 1，进入 Sheet 2 隔离
+    expect(res.activeItems.map((i) => i.name)).toEqual(['许堂娥'])
+    expect(res.isolatedItems.map((i) => i.name)).toEqual(['胡峰'])
+
+    // 许堂娥：2027-01 起薪的职称段在 2026-12 尚未生效，岗位/津贴保持原值，仅薪级 +78 生效
+    const xu = res.activeItems[0]
+    expect(xu.beforeAmounts?.['岗位工资']).toBe(2404)
+    expect(xu.afterAmounts?.['岗位工资']).toBe(2404)
+    expect(xu.beforeAmounts?.['岗位津贴']).toBe(882)
+    expect(xu.afterAmounts?.['岗位津贴']).toBe(882)
+    expect(xu.beforeAmounts?.['薪级工资']).toBe(1028)
+    expect(xu.afterAmounts?.['薪级工资']).toBe(1106)
+    expect(xu.totalBackpay).toBe(858) // 78 * 11
+
+    // 校验 32 列统计表公式
+    const statsWb = await buildAnnualPromotionStatsWorkbook(
+      {
+        filePath: 'brief.xls',
+        fileName: 'brief.xls',
+        title: brief.title,
+        cutoff: brief.cutoff,
+        mode: 'integrated',
+        period: { year: 2026, month: 12 },
+        briefCount: 2,
+        matchedCount: 2,
+        matchedByName: 2,
+        snapshotHash: 'test',
+        rosters: [scaleRoster, titleRoster],
+        calculation: res,
+        warnings: []
+      },
+      '沭阳塘沟高级中学'
+    )
+    const ws = statsWb.getWorksheet('Sheet1')!
+    expect(ws.getCell('B10').value).toBe('许堂娥')
+    expect((ws.getCell('J10').value as { formula?: string; result?: number }).formula).toBe('(F10+G10+H10-C10-D10-E10)*I10')
+    expect((ws.getCell('J10').value as { formula?: string; result?: number }).result).toBe(858)
+    expect((ws.getCell('AF10').value as { formula?: string; result?: number }).formula).toBe('J10+N10+R10+Z10')
+    expect((ws.getCell('AF9').value as { formula?: string }).formula).toBe('SUM(AF10:AF10)')
   })
 })
