@@ -427,4 +427,37 @@ describe('绩效工资表序号与基础口径', () => {
     expect(ws.getCell('A12').value).toBe('单位主要负责人签字：')
     expect(String(ws.getCell('A13').value)).toContain('1.此表一式两份（见分进元）')
   })
+
+  it('有年度历史工资时自动填入退休/调出/辞职人员计发月份，并按女55/男60岁以上默认标注退休', () => {
+    const first = dataset(2025, 12, [
+      // 女，1971年生（2026年满55岁）→ 默认判定退休
+      { name: '王女退', idCard: '321322197103150022', jobSalary: 2404, salaryLevel: 1500, postAllowance: 882, livingAllowance: 985, departmentSequence: 1 },
+      // 男，1966年生（2026年满60岁）→ 默认判定退休
+      { name: '张男退', idCard: '321322196605200011', jobSalary: 2651, salaryLevel: 1800, postAllowance: 1024, livingAllowance: 985, departmentSequence: 2 },
+      // 女，1992年生（34岁）→ 判定调出/辞职
+      { name: '李调出', idCard: '321322199208100024', jobSalary: 2145, salaryLevel: 1028, postAllowance: 814, livingAllowance: 985, departmentSequence: 3 },
+      // 男，1965年生（61岁），2026年全年未发过工资 → 0个月 + 退休（2026年未在岗）
+      { name: '赵早退', idCard: '321322196511010013', jobSalary: 2651, salaryLevel: 1800, postAllowance: 1024, livingAllowance: 985, departmentSequence: 4 }
+    ])
+    const second = dataset(2026, 12, [])
+    const historyMonthsByIdCard = new Map<string, number[]>([
+      ['321322197103150022', [1, 2, 3, 4, 5, 6, 7]],
+      ['321322196605200011', [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]],
+      ['321322199208100024', [1, 2, 3, 4, 5, 6, 7, 8]]
+    ])
+    const availableYearMonths = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+
+    const result = generatePerformancePayroll(
+      { unitName: '测试中学', first, second, targetYear: 2026 },
+      { historyMonthsByIdCard, availableYearMonths }
+    )
+    const rows = readSheet(result.filePath).slice(1, -1)
+
+    expect(rows.map((row) => [row[1], row[10], row[12]])).toEqual([
+      ['王女退', 7, '退休（1-7月在岗）'],
+      ['张男退', 10, '退休（1-10月在岗）'],
+      ['李调出', 8, '调出/辞职（1-8月在岗）'],
+      ['赵早退', 0, '退休（2026年未在岗）']
+    ])
+  })
 })

@@ -68,6 +68,10 @@ type BriefLiteRecord = NonNullable<PerformancePayrollGenerateInput['briefRecords
 type PerformancePayrollOptions = {
   personnelStatusByIdCard?: ReadonlyMap<string, string>
   resolveStatusByIdCard?: (idCard: string) => string
+  /** 目标年度（targetYear）各月本地历史工资中，每人（标准化身份证号）有“事业001基本工资”记录的月份列表（1..12，升序）。 */
+  historyMonthsByIdCard?: ReadonlyMap<string, number[]>
+  /** 目标年度本地历史工资库中已有数据的月份列表（1..12，升序）。 */
+  availableYearMonths?: readonly number[]
 }
 
 const headers = [
@@ -160,7 +164,11 @@ export async function generatePerformancePayrollFromHistory(
   } else if (archiveBriefRecords.length > 0) {
     briefRecords = archiveBriefRecords
   }
-  const resolveStatusByIdCard = await loadPersonnelStatusResolver()
+  const targetYear = input.secondPeriod.year
+  const [resolveStatusByIdCard, yearHistory] = await Promise.all([
+    loadPersonnelStatusResolver(),
+    loadTargetYearHistoryMonths(targetYear)
+  ])
   return generatePerformancePayrollAsync(
     {
       unitName: unit.unitFullName,
@@ -168,10 +176,42 @@ export async function generatePerformancePayrollFromHistory(
       second: localSecond!,
       briefRecords,
       templatePath: input.templatePath,
-      targetYear: input.secondPeriod.year
+      targetYear
     },
-    { resolveStatusByIdCard }
+    {
+      resolveStatusByIdCard,
+      historyMonthsByIdCard: yearHistory.monthsByIdCard,
+      availableYearMonths: yearHistory.availableMonths
+    }
   )
+}
+
+/** 扫描目标年度 1-12 月本地历史工资表，统计每名事业 001 在职人员的实际在岗计发月份。 */
+async function loadTargetYearHistoryMonths(
+  year: number
+): Promise<{ monthsByIdCard: Map<string, number[]>; availableMonths: number[] }> {
+  const monthNumbers = Array.from({ length: 12 }, (_, idx) => idx + 1)
+  const monthlyRecords = await Promise.all(
+    monthNumbers.map((month) => listHistorySalaryRecords({ year, month }))
+  )
+  const monthsByIdCard = new Map<string, number[]>()
+  const availableMonths: number[] = []
+  monthlyRecords.forEach((records, idx) => {
+    const month = idx + 1
+    if (!records.length) return
+    availableMonths.push(month)
+    const seenInMonth = new Set<string>()
+    for (const record of records) {
+      if (!isEligiblePerformanceSalaryRecord(record)) continue
+      const id = normalizeIdCard(record.idCard)
+      if (!id || seenInMonth.has(id)) continue
+      seenInMonth.add(id)
+      const list = monthsByIdCard.get(id) ?? []
+      list.push(month)
+      monthsByIdCard.set(id, list)
+    }
+  })
+  return { monthsByIdCard, availableMonths }
 }
 
 async function readBriefRecordsFromFile(briefPath: string): Promise<BriefLiteRecord[]> {
@@ -325,7 +365,27 @@ function buildPerformancePlan(
 
     if (!second) {
       secondMissingCount += 1
-      const statusRemark = secondMissingRemark(first.idCard, options)
+      const hasYearHistory = Boolean(options.historyMonthsByIdCard && (options.availableYearMonths?.length ?? 0) > 0)
+      const paidMonths = options.historyMonthsByIdCard?.get(normalizeIdCard(first.idCard)) ?? []
+      const baseStatus = secondMissingRemark(first.idCard, options, targetYear, hasYearHistory)
+      let months: number | '' = ''
+      let statusRemark = baseStatus
+      if (hasYearHistory) {
+        months = paidMonths.length
+        if (paidMonths.length > 0) {
+          const firstM = paidMonths[0]
+          const lastM = paidMonths[paidMonths.length - 1]
+          const spanText =
+            lastM - firstM + 1 === paidMonths.length
+              ? firstM === lastM
+                ? `${firstM}月在岗`
+                : `${firstM}-${lastM}月在岗`
+              : `${firstM}-${lastM}月共${paidMonths.length}个月在岗`
+          statusRemark = `${baseStatus}（${spanText}）`
+        } else {
+          statusRemark = `${baseStatus}（${targetYear}年未在岗）`
+        }
+      }
       const postV = bRec ? roundMoney(num(bRec.amounts['岗位津贴'])) : first.postAllowance
       const livingV = bRec ? roundMoney(num(bRec.amounts['生活补贴'])) : first.livingAllowance
       groups.push({
@@ -342,7 +402,7 @@ function buildPerformancePlan(
             salaryLevel: first.salaryLevel,
             postAllowance: postV,
             livingAllowance: livingV,
-            months: '',
+            months,
             remark: statusRemark
           })
         ]
@@ -353,7 +413,10 @@ function buildPerformancePlan(
         idCard: first.idCard,
         briefName: bRec?.name ?? '',
         appointmentYm: bRec?.appointmentYm ?? '',
-        description: `前月有此人但后月缺失（状态：${statusRemark}），计发月份已留空，填上月数后公式将自动计算小计与全年金额`
+        description:
+          months !== ''
+            ? `前月有此人但后月缺失（${statusRemark}），已按历史工资自动填入计发月份 ${months} 个月`
+            : `前月有此人但后月缺失（状态：${statusRemark}），计发月份已留空，填上月数后公式将自动计算小计与全年金额`
       })
       continue
     }
@@ -614,7 +677,13 @@ function buildPerformancePlan(
     const isTargetYearNewHire =
       isValidYm(workStartYm) && Number(workStartYm.slice(0, 4)) === targetYear
     const startMonth = isTargetYearNewHire ? Number(workStartYm.slice(5, 7)) : 0
-    const months = isTargetYearNewHire && startMonth >= 1 && startMonth <= 12 ? 12 - startMonth + 1 : 4
+    const paidMonthsInYear = options.historyMonthsByIdCard?.get(normalizeIdCard(second.idCard)) ?? []
+    const months =
+      isTargetYearNewHire && startMonth >= 1 && startMonth <= 12
+        ? 12 - startMonth + 1
+        : paidMonthsInYear.length > 0
+          ? paidMonthsInYear.length
+          : 4
     const suspectedTransfer = !isTargetYearNewHire && postV >= 700
     const remark = isTargetYearNewHire
       ? `${targetYear}.${startMonth}新参加工作人员，工龄从${targetYear}年${startMonth}月计算`
@@ -1413,9 +1482,23 @@ async function loadPersonnelStatusResolver(): Promise<(idCard: string) => string
   return (idCard: string) => resolvePersonnelStatus(normalizeIdentityValue(idCard), activeIds, retiredIds, otherIds)
 }
 
+/** 按 18 位身份证号测算法定退休年龄（女 55 岁及以上、男 60 岁及以上默认判定为退休）。 */
+export function isRetirementAgeByIdCard(idCard: string, targetYear: number): boolean {
+  const normalized = normalizeIdCard(idCard)
+  if (!/^\d{17}[\dX]$/.test(normalized)) return false
+  const birthYear = Number(normalized.slice(6, 10))
+  if (!Number.isInteger(birthYear) || birthYear < 1900 || birthYear > targetYear) return false
+  const genderDigit = Number(normalized[16])
+  const isMale = genderDigit % 2 === 1
+  const retireAge = isMale ? 60 : 55
+  return targetYear - birthYear >= retireAge
+}
+
 function secondMissingRemark(
   idCard: string,
-  options: PerformancePayrollOptions
+  options: PerformancePayrollOptions,
+  targetYear: number,
+  hasYearHistory = false
 ): string {
   const normalized = normalizeIdCard(idCard)
   const status = text(
@@ -1424,7 +1507,8 @@ function secondMissingRemark(
   )
   if (status.includes(retiredPersonnelStatus)) return retiredPersonnelStatus
   if (status.includes(transferredPersonnelStatus)) return transferredPersonnelStatus
-  return '缺失'
+  if (isRetirementAgeByIdCard(normalized, targetYear)) return retiredPersonnelStatus
+  return hasYearHistory ? '调出/辞职' : '缺失'
 }
 
 async function readLocalHistoryWorkbook(
