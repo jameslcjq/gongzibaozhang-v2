@@ -49,6 +49,8 @@ const emit = defineEmits<{
 
 const now = new Date()
 const activeStep = ref<0 | 1>(0)
+const showAdvancedConfig = ref(false)
+const showLocalApplyPanel = ref(false)
 const stagingBusy = ref(false)
 const isDraggingFiles = ref(false)
 let watcherPollTimer: number | null = null
@@ -918,14 +920,27 @@ function round2(value: number): number {
   >
     <!-- 顶栏标题与步骤条 -->
     <header class="wizard-header">
-      <div>
-        <h2>年度调资补发测算与落账</h2>
+      <div class="wizard-title-group">
+        <h2>年度调资补发</h2>
         <small class="subtitle" v-if="preview">
           {{ preview.title || preview.fileName }} ·
-          {{ preview.mode === 'integrated' ? '本地一体化模式（支持原子落账与导出）' : '工资表模式（导出财政补发与明细表）' }}
+          {{ preview.mode === 'integrated' ? '本地一体化模式' : '工资表模式' }}
         </small>
       </div>
       <div class="header-actions">
+        <el-button
+          size="small"
+          type="primary"
+          plain
+          :icon="Upload"
+          :loading="stagingBusy"
+          @click="uploadToUnifiedImportFolder"
+        >
+          上传 Excel / 照片
+        </el-button>
+        <el-button size="small" :icon="FolderOpened" @click="emit('openImportFolder')">
+          数据导入
+        </el-button>
         <el-button size="small" :loading="previewLoading" @click="runPreview()">重新测算</el-button>
       </div>
     </header>
@@ -937,48 +952,68 @@ function round2(value: number): number {
 
     <!-- ==================== 步骤 1：参数导入、测算核对与微调 ==================== -->
     <div v-show="activeStep === 0" class="step-body">
-      <!-- 调资档案 / 数据导入自动就绪提示条 -->
+      <!-- 紧凑一行核心参数 + 数据源状态条 -->
       <div
-        class="source-status-banner"
+        class="compact-toolbar"
         :class="
           watcherBusyCount > 0 || showArchiveIssueBanner
-            ? 'is-orange'
+            ? 'is-warn'
             : hasAnySource
-              ? 'is-green'
+              ? 'is-ok'
               : 'is-empty'
         "
       >
-        <div class="banner-main">
+        <div class="toolbar-params">
+          <label class="inline-param">
+            <span>年度</span>
+            <el-input-number
+              v-model="adjustmentYear"
+              :min="2020"
+              :max="2040"
+              size="small"
+              controls-position="right"
+              style="width: 96px"
+              @change="runPreview()"
+            />
+          </label>
+          <label class="inline-param">
+            <span>兑现月</span>
+            <el-date-picker
+              v-model="cashOutYm"
+              type="month"
+              value-format="YYYY-MM"
+              size="small"
+              style="width: 120px"
+              @change="runPreview()"
+            />
+          </label>
+          <span class="toolbar-divider" />
           <template v-if="watcherBusyCount > 0">
-            <span class="status-dot is-orange" />
-            <div class="banner-text">
-              <strong>正在后台识别「数据导入」中的审批表照片（剩余 {{ watcherBusyCount }} 项）…</strong>
-              <span>识别并按官方工资标准表校准完成后，将自动载入并计算补发金额。</span>
-            </div>
-          </template>
-          <template v-else-if="hasAnySource && showArchiveIssueBanner">
-            <span class="status-dot is-orange" />
-            <div class="banner-text">
-              <strong>已自动载入 {{ adjustmentYear }} 年调资数据（{{ mountedSourceSummary }}），其中 {{ totalArchiveIssueCount }} 条待校准</strong>
-              <span>个别识别数字与官方标准表不一致，建议先点「立即校准」核对后再落账或导出。</span>
-            </div>
+            <el-tag size="small" type="warning" effect="dark">识别中 ({{ watcherBusyCount }})</el-tag>
           </template>
           <template v-else-if="hasAnySource">
-            <span class="status-dot is-green" />
-            <div class="banner-text">
-              <strong>已自动载入 {{ adjustmentYear }} 年调资数据（{{ mountedSourceSummary }}）并自动完成测算</strong>
-              <span>若当年所有调资审批表均已扫描入库，可直接进入下一步核对生成/落账；如有漏扫可继续上传或放入「数据导入」文件夹。</span>
-            </div>
+            <el-tag size="small" :type="showArchiveIssueBanner ? 'warning' : 'success'" effect="plain">
+              {{ mountedSourceSummary }}
+            </el-tag>
+            <el-tag
+              v-if="preview"
+              size="small"
+              :type="preview.calculation.windowReadiness.missingMonths.length === 0 ? 'success' : 'warning'"
+              effect="plain"
+            >
+              {{
+                preview.calculation.windowReadiness.missingMonths.length === 0
+                  ? '历史库齐全'
+                  : `历史缺 ${preview.calculation.windowReadiness.missingMonths.length} 月`
+              }}
+            </el-tag>
           </template>
           <template v-else>
-            <div class="banner-text">
-              <strong>尚未检测到 {{ adjustmentYear }} 年调资档案或 Excel</strong>
-              <span>请直接在此上传 Excel（简表/花名册）或审批表照片，也可直接将文件放入「数据导入」文件夹（后台将自动识别入库并参与测算）。</span>
-            </div>
+            <el-tag size="small" type="info" effect="plain">未载入 {{ adjustmentYear }} 年调资数据（可拖拽上传）</el-tag>
           </template>
         </div>
 
-        <div class="banner-actions">
+        <div class="toolbar-actions">
           <el-button
             v-if="showArchiveIssueBanner && firstIssueBatchId"
             size="small"
@@ -987,46 +1022,15 @@ function round2(value: number): number {
           >
             立即校准 ({{ totalArchiveIssueCount }})
           </el-button>
-          <el-button
-            size="small"
-            type="primary"
-            :plain="hasAnySource"
-            :icon="Upload"
-            :loading="stagingBusy"
-            @click="uploadToUnifiedImportFolder"
-          >
-            上传 Excel / 照片
-          </el-button>
-          <el-button size="small" :icon="FolderOpened" @click="emit('openImportFolder')">
-            打开数据导入
+          <el-button size="small" link type="primary" @click="showAdvancedConfig = !showAdvancedConfig">
+            {{ showAdvancedConfig || !hasAnySource ? '收起数据源与参数 ▴' : '数据源与高级参数 ▾' }}
           </el-button>
         </div>
       </div>
 
-      <div class="param-card">
+      <!-- 可折叠高级参数、历史就绪度与数据源管理区（未载入数据源时默认展开） -->
+      <div v-if="showAdvancedConfig || !hasAnySource" class="advanced-config-box">
         <div class="param-grid">
-          <label class="param-item">
-            <span>调资归属年度</span>
-            <el-input-number
-              v-model="adjustmentYear"
-              :min="2020"
-              :max="2040"
-              size="small"
-              controls-position="right"
-              @change="runPreview()"
-            />
-          </label>
-          <label class="param-item">
-            <span>本次兑现月份 T</span>
-            <el-date-picker
-              v-model="cashOutYm"
-              type="month"
-              value-format="YYYY-MM"
-              size="small"
-              style="width: 140px"
-              @change="runPreview()"
-            />
-          </label>
           <label class="param-item">
             <span>默认晋级起薪月</span>
             <el-date-picker
@@ -1034,38 +1038,22 @@ function round2(value: number): number {
               type="month"
               value-format="YYYY-MM"
               size="small"
-              style="width: 140px"
+              style="width: 136px"
               @change="runPreview()"
             />
           </label>
           <label class="param-item">
             <span>核算引擎模式</span>
-            <el-select v-model="enginePreference" size="small" style="width: 220px" @change="runPreview()">
+            <el-select v-model="enginePreference" size="small" style="width: 210px" @change="runPreview()">
               <el-option value="auto" label="自动优先历史逐月实算（缺月降级）" />
               <el-option value="force_estimate" label="强制降级估算（全部打标）" />
             </el-select>
           </label>
+          <div class="window-hint" style="align-self: end">{{ traceWindowSummary }}</div>
         </div>
-        <div class="window-hint">{{ traceWindowSummary }}</div>
-      </div>
 
-      <!-- 历史工资库就绪度检查条 -->
-      <div v-if="preview" class="readiness-card">
-        <div class="readiness-head">
-          <strong>历史工资库就绪度（只读扫描 `history_salary_records`）</strong>
-          <el-tag
-            :type="preview.calculation.windowReadiness.missingMonths.length === 0 ? 'success' : 'warning'"
-            size="small"
-            effect="plain"
-          >
-            {{
-              preview.calculation.windowReadiness.missingMonths.length === 0
-                ? '追溯期历史齐全（逐月实算）'
-                : `缺失 ${preview.calculation.windowReadiness.missingMonths.length} 个月（缺月自动降级估算）`
-            }}
-          </el-tag>
-        </div>
-        <div class="month-badges">
+        <!-- 历史工资库 12 月就绪明细 -->
+        <div v-if="preview && preview.calculation.windowReadiness.months.length" class="month-badges">
           <span
             v-for="item in preview.calculation.windowReadiness.months"
             :key="item.ym"
@@ -1074,130 +1062,101 @@ function round2(value: number): number {
           >
             {{ item.ym }} {{ item.available ? '✓' : '缺' }}
           </span>
-          <span v-if="!preview.calculation.windowReadiness.months.length" class="muted">
-            当前参数无需追溯历史月份（补 0 月）
-          </span>
-        </div>
-      </div>
-
-      <!-- 双上传区 -->
-      <div class="upload-grid">
-        <div class="upload-box">
-          <div class="upload-head">
-            <strong>可选：最新《工资相关数据简表》</strong>
-            <div class="upload-head-btns">
-              <el-button size="small" :type="currentBriefPath ? 'default' : 'primary'" @click="pickBriefFile">
-                {{ currentBriefPath ? '更换简表' : '选择简表' }}
-              </el-button>
-              <el-button v-if="currentBriefPath" size="small" link type="danger" @click="clearBriefFile">
-                清除
-              </el-button>
-            </div>
-          </div>
-          <div v-if="savedBriefs.length" class="saved-brief-bar">
-            <el-select
-              v-model="selectedSavedBriefId"
-              size="small"
-              placeholder="从本机历史简表库切换"
-              style="flex: 1"
-              @change="onSelectSavedBrief"
-            >
-              <el-option
-                v-for="item in savedBriefs"
-                :key="item.id"
-                :label="formatSavedBriefLabel(item)"
-                :value="item.id"
-              />
-            </el-select>
-            <el-button
-              v-if="selectedSavedBriefId"
-              size="small"
-              link
-              type="danger"
-              @click="deleteCurrentSavedBrief"
-            >
-              移除归档
-            </el-button>
-          </div>
-          <div class="file-name">
-            {{
-              currentBriefPath
-                ? preview?.fileName || currentBriefPath
-                : archiveBatchIds.length || rosterPaths.length
-                  ? '未选简表（已直接按右侧花名册 / 档案照片参与测算）'
-                  : '尚未选择（无 Excel 时可直接从右侧引入工资档案或选照片识别）'
-            }}
-          </div>
-          <div v-if="preview" class="muted">
-            解析 {{ preview.briefCount }} 人 · 匹配在职 {{ preview.matchedCount }} 人（按姓名 {{ preview.matchedByName }} 人）
-          </div>
         </div>
 
-        <div class="upload-box">
-          <div class="upload-head">
-            <strong>人社审批《花名册》 / 已关联工资档案（可混用）</strong>
-            <div class="upload-head-btns">
-              <el-button size="small" type="primary" plain :loading="rosterLoading" @click="pickRosterFiles">
-                单独选花名册
-              </el-button>
-              <el-button size="small" plain @click="openArchivePicker">
-                从历史档案补选
+        <!-- 双上传区 -->
+        <div class="upload-grid">
+          <div class="upload-box">
+            <div class="upload-head">
+              <strong>工资简表（可选）</strong>
+              <div class="upload-head-btns">
+                <el-button size="small" :type="currentBriefPath ? 'default' : 'primary'" @click="pickBriefFile">
+                  {{ currentBriefPath ? '更换' : '选择简表' }}
+                </el-button>
+                <el-button v-if="currentBriefPath" size="small" link type="danger" @click="clearBriefFile">
+                  清除
+                </el-button>
+              </div>
+            </div>
+            <div v-if="savedBriefs.length" class="saved-brief-bar">
+              <el-select
+                v-model="selectedSavedBriefId"
+                size="small"
+                placeholder="从本机历史简表库切换"
+                style="flex: 1"
+                @change="onSelectSavedBrief"
+              >
+                <el-option
+                  v-for="item in savedBriefs"
+                  :key="item.id"
+                  :label="formatSavedBriefLabel(item)"
+                  :value="item.id"
+                />
+              </el-select>
+              <el-button
+                v-if="selectedSavedBriefId"
+                size="small"
+                link
+                type="danger"
+                @click="deleteCurrentSavedBrief"
+              >
+                移除
               </el-button>
             </div>
+            <div class="file-name">
+              {{
+                currentBriefPath
+                  ? preview?.fileName || currentBriefPath
+                  : archiveBatchIds.length || rosterPaths.length
+                    ? '未选简表（已按右侧花名册/档案测算）'
+                    : '未选择'
+              }}
+            </div>
           </div>
-          <div v-if="!rosterCards.length" class="muted">
-            将花名册 Excel 或审批表照片放入「数据导入」（或点上方「上传 Excel / 照片」）即可自动识别载入，无需手工逐份添加。
-          </div>
-          <div v-else class="roster-list">
-            <div
-              v-for="roster in rosterCards"
-              :key="roster.filePath || roster.sourceFileName"
-              class="roster-card"
-              :class="roster.approvalCheck.passed ? 'roster-ok' : 'roster-err'"
-            >
-              <div class="roster-card-head">
-                <div>
-                  <el-tag size="small" effect="plain">{{ roster.rosterTypeLabel }}</el-tag>
-                  <el-tag
-                    v-if="extractArchiveBatchId(roster.filePath)"
-                    size="small"
-                    type="info"
-                    effect="plain"
-                    style="margin-left: 4px"
-                  >
-                    档案/照片
-                  </el-tag>
-                  <strong class="roster-name">{{ roster.sourceFileName }}</strong>
-                </div>
-                <div class="roster-card-actions">
-                  <el-button
-                    v-if="extractArchiveBatchId(roster.filePath)"
-                    size="small"
-                    link
-                    :type="roster.approvalCheck.passed ? 'primary' : 'warning'"
-                    @click="calibrateArchiveBatch(extractArchiveBatchId(roster.filePath))"
-                  >
-                    {{ roster.approvalCheck.passed ? '查看/校准' : '立即校准' }}
-                  </el-button>
-                  <el-button size="small" link type="danger" @click="removeRoster(roster.filePath)">移除</el-button>
-                </div>
+
+          <div class="upload-box">
+            <div class="upload-head">
+              <strong>花名册 / 工资档案</strong>
+              <div class="upload-head-btns">
+                <el-button size="small" type="primary" plain :loading="rosterLoading" @click="pickRosterFiles">
+                  选花名册
+                </el-button>
+                <el-button size="small" plain @click="openArchivePicker">
+                  补选档案
+                </el-button>
               </div>
-              <div class="roster-meta">
-                <span>提取 {{ roster.approvalCheck.parsedCount }} 人</span>
-                <span>月增资 {{ roster.approvalCheck.parsedMonthlyTotal.toFixed(2) }} 元</span>
-                <el-tag :type="roster.approvalCheck.passed ? 'success' : 'danger'" size="small">
-                  {{
-                    extractArchiveBatchId(roster.filePath)
-                      ? roster.approvalCheck.passed
-                        ? '标准表校准 ✓ 通过'
-                        : '标准表校准 ✗ 待核对'
-                      : roster.approvalCheck.passed
-                        ? '审批闭环 ✓ 通过'
-                        : '审批闭环 ✗ 异常'
-                  }}
-                </el-tag>
+            </div>
+            <div v-if="!rosterCards.length" class="muted">
+              放入「数据导入」或点右上角「上传 Excel / 照片」即可自动识别载入。
+            </div>
+            <div v-else class="roster-list">
+              <div
+                v-for="roster in rosterCards"
+                :key="roster.filePath || roster.sourceFileName"
+                class="roster-card"
+                :class="roster.approvalCheck.passed ? 'roster-ok' : 'roster-err'"
+              >
+                <div class="roster-card-head">
+                  <div>
+                    <el-tag size="small" effect="plain">{{ roster.rosterTypeLabel }}</el-tag>
+                    <strong class="roster-name">{{ roster.sourceFileName }}</strong>
+                  </div>
+                  <div class="roster-card-actions">
+                    <span class="muted" style="font-size: 12px">{{ roster.approvalCheck.parsedCount }}人</span>
+                    <el-button
+                      v-if="extractArchiveBatchId(roster.filePath)"
+                      size="small"
+                      link
+                      :type="roster.approvalCheck.passed ? 'primary' : 'warning'"
+                      @click="calibrateArchiveBatch(extractArchiveBatchId(roster.filePath))"
+                    >
+                      {{ roster.approvalCheck.passed ? '校准' : '立即校准' }}
+                    </el-button>
+                    <el-button size="small" link type="danger" @click="removeRoster(roster.filePath)">移除</el-button>
+                  </div>
+                </div>
+                <div v-for="w in roster.approvalCheck.warnings" :key="w" class="roster-warn">{{ w }}</div>
               </div>
-              <div v-for="w in roster.approvalCheck.warnings" :key="w" class="roster-warn">{{ w }}</div>
             </div>
           </div>
         </div>
@@ -1489,46 +1448,52 @@ function round2(value: number): number {
         </div>
 
         <div class="action-card">
-          <h3>二、写入本地在职工资（可选，默认不写入）</h3>
-          <p class="muted">
-            如仅需导出 Excel 表格，无需执行本步骤。确需将本次调资结果同步写入本地「在职工资」台账时，请手动勾选写入项并点击确认（支持一键撤销）。
-          </p>
-          <template v-if="preview.mode === 'integrated'">
-            <div class="apply-options">
-              <el-checkbox v-model="applyStandards">更新在职工资四项标准（岗位工资、薪级工资、岗位津贴、生活补贴）</el-checkbox>
-              <el-checkbox v-model="applyBasicBackpay">写入补发金额至「基本补发 / 补发工资」列（绝不触碰补扣工资/个税与社保公积金）</el-checkbox>
-              <el-radio-group v-if="applyBasicBackpay" v-model="basicBackpayMode" size="small">
-                <el-radio value="overwrite">覆盖当前补发值</el-radio>
-                <el-radio value="accumulate">累加到当前补发值</el-radio>
-              </el-radio-group>
-            </div>
-            <div class="apply-summary">
-              <span>待落账在职人员：<strong>{{ selectedActiveItems.length }} 人</strong>（非在职 {{ preview.calculation.isolatedItems.length }} 人已自动隔离）</span>
-              <span>本次补发净额：<strong>{{ selectedBackpayNet >= 0 ? '+' : '' }}{{ selectedBackpayNet.toFixed(2) }} 元</strong></span>
-              <span class="muted">防陈旧签名：{{ preview.snapshotHash }}</span>
-            </div>
-            <div class="export-buttons">
-              <el-button
-                type="primary"
-                :loading="applyLoading"
-                :disabled="!canProceedApply || !selectedActiveItems.length || (!applyStandards && !applyBasicBackpay)"
-                @click="handleApplyAtomic"
-              >
-                确认单事务原子落账（{{ selectedActiveItems.length }} 人）
-              </el-button>
-              <el-button :loading="revertLoading" @click="handleRevertLast">一键撤销上次写入</el-button>
-            </div>
-            <div v-if="applyResult" class="apply-result-box">
-              <div v-for="msg in applyResult.messages" :key="msg">{{ msg }}</div>
-            </div>
+          <div class="apply-header-row">
+            <h3>二、写入本地在职工资（可选，默认不写入）</h3>
+            <el-button size="small" link type="primary" @click="showLocalApplyPanel = !showLocalApplyPanel">
+              {{ showLocalApplyPanel ? '收起 ▴' : '展开落账选项 ▾' }}
+            </el-button>
+          </div>
+          <template v-if="showLocalApplyPanel">
+            <p class="muted">
+              如仅需导出 Excel 表格，无需执行本步骤；确需同步本地「在职工资」台账时勾选写入项并确认（支持一键撤销）。
+            </p>
+            <template v-if="preview.mode === 'integrated'">
+              <div class="apply-options">
+                <el-checkbox v-model="applyStandards">更新在职工资四项标准（岗位工资、薪级工资、岗位津贴、生活补贴）</el-checkbox>
+                <el-checkbox v-model="applyBasicBackpay">写入补发金额至「基本补发 / 补发工资」列（不触碰补扣/个税/社保）</el-checkbox>
+                <el-radio-group v-if="applyBasicBackpay" v-model="basicBackpayMode" size="small">
+                  <el-radio value="overwrite">覆盖当前补发值</el-radio>
+                  <el-radio value="accumulate">累加到当前补发值</el-radio>
+                </el-radio-group>
+              </div>
+              <div class="apply-summary">
+                <span>待落账在职人员：<strong>{{ selectedActiveItems.length }} 人</strong>（非在职 {{ preview.calculation.isolatedItems.length }} 人已隔离）</span>
+                <span>本次补发净额：<strong>{{ selectedBackpayNet >= 0 ? '+' : '' }}{{ selectedBackpayNet.toFixed(2) }} 元</strong></span>
+              </div>
+              <div class="export-buttons">
+                <el-button
+                  type="primary"
+                  :loading="applyLoading"
+                  :disabled="!canProceedApply || !selectedActiveItems.length || (!applyStandards && !applyBasicBackpay)"
+                  @click="handleApplyAtomic"
+                >
+                  确认单事务原子落账（{{ selectedActiveItems.length }} 人）
+                </el-button>
+                <el-button :loading="revertLoading" @click="handleRevertLast">一键撤销上次写入</el-button>
+              </div>
+              <div v-if="applyResult" class="apply-result-box">
+                <div v-for="msg in applyResult.messages" :key="msg">{{ msg }}</div>
+              </div>
+            </template>
+            <el-alert
+              v-else
+              type="info"
+              :closable="false"
+              show-icon
+              title="当前为「工资表模式」：请直接导出上方 Excel 表格核验，无需写入本地台账。"
+            />
           </template>
-          <el-alert
-            v-else
-            type="info"
-            :closable="false"
-            show-icon
-            title="当前单位处于「工资表模式（salary-workbook）」：本地在职工资不可直接改写，请在步骤 1 导出 Excel 表格核验后更新源工资表。"
-          />
         </div>
 
         <div class="step-footer">
@@ -1560,7 +1525,79 @@ function round2(value: number): number {
 .annual-wizard {
   position: relative;
   display: grid;
-  gap: 14px;
+  gap: 10px;
+}
+
+.wizard-title-group {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.compact-toolbar {
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--el-border-color);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.compact-toolbar.is-ok {
+  background: #f0fdf4;
+  border-color: #bbf7d0;
+}
+
+.compact-toolbar.is-warn {
+  background: #fffbeb;
+  border-color: #fde68a;
+}
+
+.compact-toolbar.is-empty {
+  background: #f8fafc;
+  border-style: dashed;
+}
+
+.toolbar-params,
+.toolbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.inline-param {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--el-text-color-regular);
+}
+
+.toolbar-divider {
+  width: 1px;
+  height: 16px;
+  background: var(--el-border-color);
+  margin: 0 2px;
+}
+
+.advanced-config-box {
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--el-border-color-lighter);
+  background: #fafafa;
+  display: grid;
+  gap: 10px;
+}
+
+.apply-header-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
 }
 
 .source-status-banner {

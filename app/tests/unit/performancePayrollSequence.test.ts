@@ -669,4 +669,19 @@ describe('绩效工资表序号与基础口径', () => {
     await wbFixed.xlsx.load(fs.readFileSync(corrected.filePath) as never)
     expect(wbFixed.getWorksheet('奖励性绩效工资过渡表')!.getCell('D6').value).toBe(1667)
   })
+
+  it('当年历史工资中间缺月时，退休/调出人员计发月份留空待手填而不误填 0', () => {
+    const first = dataset(2025, 12, [
+      { name: '王退休', idCard: '321322196501010011', jobSalary: 3000, salaryLevel: 1500, postAllowance: 900, livingAllowance: 985, departmentSequence: 1 }
+    ])
+    const second = dataset(2026, 12, [])
+    // 仅同步了 12 月，缺少 1-11 月
+    const result = generatePerformancePayroll(
+      { unitName: '测试单位', first, second, targetYear: 2026 },
+      { historyMonthsByIdCard: new Map(), availableYearMonths: [12] }
+    )
+    const rows = readSheet(result.filePath).slice(1, -1)
+    expect(rows[0][1]).toBe('王退休')
+    expect(rows[0][10]).toBe('')
+  })
 })

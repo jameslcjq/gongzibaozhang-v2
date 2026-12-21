@@ -44,7 +44,8 @@ const dismissedBatchIds = ref<Set<string>>(new Set())
 const localReadiness = ref<ArchivePayrollYearReadiness | null>(null)
 const templatePath = ref('')
 const templateName = ref('')
-const preferArchivePriorDecBaseSalary = ref(false)
+const preferArchivePriorDecBaseSalary = ref(true)
+const showAdvancedSources = ref(false)
 const result = ref<PerformancePayrollGenerateResult | null>(null)
 
 let watcherPollTimer: number | null = null
@@ -90,6 +91,43 @@ const mountedSourceSummary = computed(() => {
 const firstIssueBatchId = computed(
   () => archiveBatches.value.find((b) => b.issueCount > 0)?.batchId ?? ''
 )
+
+const dataSourceTier = computed<{
+  level: 'preferred' | 'degraded' | 'basic'
+  tagType: 'success' | 'warning' | 'info'
+  label: string
+  hint: string
+}>(() => {
+  const hasBrief = Boolean(briefPath.value)
+  const hasArchive = archiveBatches.value.length > 0
+  if (hasBrief && hasArchive) {
+    return {
+      level: 'preferred',
+      tagType: 'success',
+      label: '首选完整模式',
+      hint: `${mountedSourceSummary.value}（档案定去年12月标准，简表+档案自动算分段）`
+    }
+  }
+  if (hasBrief || hasArchive) {
+    return {
+      level: 'degraded',
+      tagType: 'warning',
+      label: '降级模式',
+      hint: `${mountedSourceSummary.value}（已覆盖人员自动分段，未覆盖晋级行月数留空手填）`
+    }
+  }
+  return {
+    level: 'basic',
+    tagType: 'info',
+    label: '基础模式',
+    hint: '仅用前后两月历史工资（年中晋级与缺月退休/调出月数留空手填，填后公式自动重算）'
+  }
+})
+
+const resultOutputDir = computed(() => {
+  const p = result.value?.filePath || ''
+  return p ? p.replace(/[\\/][^\\/]+$/, '') : ''
+})
 
 function formatSavedBriefLabel(item: SavedSalaryBriefSummary): string {
   const cutoffText = item.cutoff ? `截止 ${item.cutoff}` : '未标截止'
@@ -425,7 +463,7 @@ async function generateFromIntegrated(): Promise<void> {
             ...(ignoreArchiveCalibrationIssues.value ? { ignoreArchiveCalibrationIssues: true } : {})
           }
         : {}),
-      ...(preferArchivePriorDecBaseSalary.value ? { preferArchivePriorDecBaseSalary: true } : {}),
+      preferArchivePriorDecBaseSalary: preferArchivePriorDecBaseSalary.value,
       ...(templatePath.value ? { templatePath: templatePath.value } : {})
     })
     result.value = next
@@ -442,6 +480,12 @@ async function openResult(): Promise<void> {
   const error = await window.salaryApi.openLocalPath(result.value.filePath)
   if (error) ElMessage.error(`无法打开：${error}`)
 }
+
+async function openResultDir(): Promise<void> {
+  if (!resultOutputDir.value) return
+  const error = await window.salaryApi.openLocalPath(resultOutputDir.value)
+  if (error) ElMessage.error(`无法打开目录：${error}`)
+}
 </script>
 
 <template>
@@ -455,66 +499,15 @@ async function openResult(): Promise<void> {
     <header class="performance-header">
       <div>
         <h1>绩效工资</h1>
-        <p class="performance-warning">
-          只含工资类别为“事业”的 001 基本工资批次；基本工资取前月，岗位津贴与生活补贴取后月（或所选简表最新标准），全表采用原生 Excel 公式与合计行。
+        <p class="performance-subtitle">
+          仅含事业 001 基本工资批次；自动生成 16 列过渡表 + 总量申报表 + 差异提醒（支持拖拽上传 Excel / 审批表照片）。
         </p>
       </div>
-    </header>
-
-    <!-- 调资档案 / 数据导入自动就绪提示条 -->
-    <section
-      class="source-status-banner"
-      :class="
-        watcherBusyCount > 0 || totalPendingIssues > 0
-          ? 'is-orange'
-          : hasMountedSources
-            ? 'is-green'
-            : 'is-empty'
-      "
-    >
-      <div class="banner-main">
-        <template v-if="watcherBusyCount > 0">
-          <span class="status-dot is-orange" />
-          <div class="banner-text">
-            <strong>正在后台识别「数据导入」中的审批表照片（剩余 {{ watcherBusyCount }} 项）…</strong>
-            <span>识别并对照官方工资标准表校准完成后，将自动挂入下方列表。</span>
-          </div>
-        </template>
-        <template v-else-if="hasMountedSources && totalPendingIssues > 0">
-          <span class="status-dot is-orange" />
-          <div class="banner-text">
-            <strong>已自动载入 {{ secondYear }} 年调资数据（{{ mountedSourceSummary }}），其中 {{ totalPendingIssues }} 条待校准</strong>
-            <span>个别数字与官方标准表不一致，建议先点「立即校准」核对后再生成绩效工资。</span>
-          </div>
-        </template>
-        <template v-else-if="hasMountedSources">
-          <span class="status-dot is-green" />
-          <div class="banner-text">
-            <strong>已自动载入 {{ secondYear }} 年调资数据（{{ mountedSourceSummary }}）</strong>
-            <span>若当年所有调资审批表均已扫描入库，无需再传 Excel，可直接点击下方「生成绩效工资」；如有漏扫可继续上传或放入「数据导入」文件夹。</span>
-          </div>
-        </template>
-        <template v-else>
-          <div class="banner-text">
-            <strong>尚未检测到 {{ secondYear }} 年调资档案或简表 Excel</strong>
-            <span>可直接在此上传 Excel（工资简表）或审批表照片，也可直接将文件放入「数据导入」文件夹自动识别（未传时年中晋级将留空月数供手填）。</span>
-          </div>
-        </template>
-      </div>
-
-      <div class="banner-actions">
-        <el-button
-          v-if="totalPendingIssues > 0 && firstIssueBatchId"
-          size="small"
-          type="warning"
-          @click="calibrateArchiveBatch(firstIssueBatchId)"
-        >
-          立即校准 ({{ totalPendingIssues }})
-        </el-button>
+      <div class="header-actions">
         <el-button
           size="small"
           type="primary"
-          :plain="hasMountedSources"
+          plain
           :icon="Upload"
           :loading="stagingBusy"
           @click="uploadToUnifiedImportFolder"
@@ -522,31 +515,31 @@ async function openResult(): Promise<void> {
           上传 Excel / 照片
         </el-button>
         <el-button size="small" :icon="FolderOpened" @click="emit('openImportFolder')">
-          打开数据导入
+          数据导入目录
         </el-button>
       </div>
-    </section>
+    </header>
 
     <section class="performance-panel">
       <div class="period-grid">
         <label>
-          <span>前月工资（基本工资基数）</span>
+          <span>前月（基本工资基数）</span>
           <div class="month-selects">
-            <el-select v-model="firstYear">
+            <el-select v-model="firstYear" size="default">
               <el-option v-for="year in yearOptions" :key="year" :label="`${year}年`" :value="year" />
             </el-select>
-            <el-select v-model="firstMonth">
+            <el-select v-model="firstMonth" size="default">
               <el-option v-for="month in monthOptions" :key="month" :label="`${month}月`" :value="month" />
             </el-select>
           </div>
         </label>
         <label>
-          <span>后月工资（最新津贴与人员核对）</span>
+          <span>后月（最新津贴与在职核对）</span>
           <div class="month-selects">
-            <el-select v-model="secondYear">
+            <el-select v-model="secondYear" size="default">
               <el-option v-for="year in yearOptions" :key="year" :label="`${year}年`" :value="year" />
             </el-select>
-            <el-select v-model="secondMonth">
+            <el-select v-model="secondMonth" size="default">
               <el-option v-for="month in monthOptions" :key="month" :label="`${month}月`" :value="month" />
             </el-select>
           </div>
@@ -561,11 +554,54 @@ async function openResult(): Promise<void> {
         </el-button>
       </div>
 
-      <div class="optional-files">
+      <!-- 紧凑数据源模式状态条 -->
+      <div
+        class="compact-source-bar"
+        :class="
+          watcherBusyCount > 0 || totalPendingIssues > 0
+            ? 'is-warn'
+            : dataSourceTier.level === 'preferred'
+              ? 'is-ok'
+              : 'is-muted'
+        "
+      >
+        <div class="source-bar-left">
+          <template v-if="watcherBusyCount > 0">
+            <el-tag size="small" type="warning" effect="dark">识别中 ({{ watcherBusyCount }})</el-tag>
+            <span class="source-bar-text">后台正在识别「数据导入」中的审批表照片，完成后自动载入…</span>
+          </template>
+          <template v-else>
+            <el-tag size="small" :type="dataSourceTier.tagType" effect="plain">{{ dataSourceTier.label }}</el-tag>
+            <span class="source-bar-text">{{ dataSourceTier.hint }}</span>
+          </template>
+        </div>
+        <div class="source-bar-right">
+          <el-button
+            v-if="totalPendingIssues > 0 && firstIssueBatchId"
+            size="small"
+            type="warning"
+            @click="calibrateArchiveBatch(firstIssueBatchId)"
+          >
+            立即校准 ({{ totalPendingIssues }})
+          </el-button>
+          <el-button size="small" link type="primary" @click="showAdvancedSources = !showAdvancedSources">
+            {{ showAdvancedSources ? '收起数据源设置 ▴' : '更换简表 / 档案 / 模板 ▾' }}
+          </el-button>
+        </div>
+      </div>
+
+      <div class="prior-dec-toggle">
+        <el-checkbox v-model="preferArchivePriorDecBaseSalary">
+          发现去年12月未及时兑资时，默认按工资档案应执行标准修正前月基本工资（差异页留痕）
+        </el-checkbox>
+      </div>
+
+      <!-- 可折叠高级数据源配置 -->
+      <div v-if="showAdvancedSources" class="optional-files">
         <div class="optional-row">
           <div class="optional-info">
-            <strong>工资相关数据简表（可选）</strong>
-            <span class="optional-file-name">{{ briefName || '未选择（已归档到本地简表库后将自动载入）' }}</span>
+            <strong>工资简表</strong>
+            <span class="optional-file-name">{{ briefName || '未选择' }}</span>
           </div>
           <div class="optional-actions">
             <el-select
@@ -573,7 +609,7 @@ async function openResult(): Promise<void> {
               v-model="selectedSavedBriefId"
               size="small"
               placeholder="切换本机已存简表"
-              style="width: 240px"
+              style="width: 220px"
               @change="onSelectSavedBrief"
             >
               <el-option
@@ -583,16 +619,16 @@ async function openResult(): Promise<void> {
                 :value="item.id"
               />
             </el-select>
-            <el-button size="small" @click="pickBriefFile">{{ briefPath ? '更换简表' : '单独选简表' }}</el-button>
+            <el-button size="small" @click="pickBriefFile">{{ briefPath ? '更换简表' : '选择简表' }}</el-button>
             <el-button v-if="briefPath" size="small" link type="danger" @click="clearBriefFile">清除</el-button>
           </div>
         </div>
 
         <div class="optional-row">
           <div class="optional-info">
-            <strong>已关联工资档案批次（可选）</strong>
+            <strong>工资档案批次</strong>
             <span class="optional-file-name">
-              {{ archiveBatches.length ? `已关联 ${archiveBatches.length} 个批次（共 ${totalArchiveEntries} 条）` : `暂无 ${secondYear} 年已识别档案批次` }}
+              {{ archiveBatches.length ? `已关联 ${archiveBatches.length} 批（${totalArchiveEntries} 条）` : `暂无 ${secondYear} 年已识别档案` }}
             </span>
           </div>
           <div class="optional-actions">
@@ -604,13 +640,13 @@ async function openResult(): Promise<void> {
           <div v-for="batch in archiveBatches" :key="batch.batchId" class="archive-batch-chip">
             <div class="chip-main">
               <strong>{{ batch.title }}</strong>
-              <span class="chip-meta">{{ batch.archiveYear }}年 · {{ batch.entryCount }} 条</span>
+              <span class="chip-meta">{{ batch.archiveYear }}年 · {{ batch.entryCount }}条</span>
               <el-tag
                 size="small"
                 :type="batch.issueCount === 0 ? 'success' : 'warning'"
                 effect="plain"
               >
-                {{ batch.issueCount === 0 ? '标准表校验通过' : `待校准 ${batch.issueCount} 条` }}
+                {{ batch.issueCount === 0 ? '校验通过' : `待校准 ${batch.issueCount}` }}
               </el-tag>
             </div>
             <div class="chip-actions">
@@ -620,7 +656,7 @@ async function openResult(): Promise<void> {
                 :type="batch.issueCount > 0 ? 'warning' : 'primary'"
                 @click="calibrateArchiveBatch(batch.batchId)"
               >
-                {{ batch.issueCount > 0 ? '立即校准' : '查看/校准' }}
+                {{ batch.issueCount > 0 ? '校准' : '查看' }}
               </el-button>
               <el-button size="small" link type="danger" @click="removeArchiveBatch(batch.batchId)">移除</el-button>
             </div>
@@ -629,25 +665,15 @@ async function openResult(): Promise<void> {
 
         <div class="optional-row">
           <div class="optional-info">
-            <strong>过渡表官方模板（.xlsx，可选）</strong>
-            <span class="optional-file-name">{{ templateName || '未选择（默认输出 16 列过渡表 + 总量申报表 + 核对差异与提醒）' }}</span>
+            <strong>自定义过渡表模板（.xlsx）</strong>
+            <span class="optional-file-name">{{ templateName || '默认内置官方格式（含总量表）' }}</span>
           </div>
           <div class="optional-actions">
             <el-button size="small" @click="pickTemplateFile">{{ templatePath ? '更换模板' : '选择模板' }}</el-button>
             <el-button v-if="templatePath" size="small" link type="danger" @click="clearTemplateFile">清除</el-button>
           </div>
         </div>
-
-        <div class="optional-row">
-          <el-checkbox v-model="preferArchivePriorDecBaseSalary">
-            去年12月调资未及时兑资时，按工资档案应执行标准修正前月基本工资（默认仅提醒不覆盖）
-          </el-checkbox>
-        </div>
       </div>
-
-      <p class="note">
-        缺月份时先到历史工资信息表同步；调资档案或简表载入后自动按起薪年月拆分年中晋级分段月数并处理次年执行。
-      </p>
     </section>
 
     <div v-if="isDraggingFiles" class="drop-overlay">
@@ -662,31 +688,30 @@ async function openResult(): Promise<void> {
     />
 
     <section v-if="result" class="result-panel">
-      <div>
+      <div class="result-main">
         <strong>
           已生成绩效工资表
-          <el-tag v-if="result.usedTemplate" size="small" type="success" effect="plain" style="margin-left: 6px">已套用官方过渡表模板</el-tag>
-          <el-tag v-if="result.usedBrief" size="small" type="primary" effect="plain" style="margin-left: 6px">已联动调资数据自动分段</el-tag>
+          <el-tag v-if="result.usedTemplate" size="small" type="success" effect="plain" style="margin-left: 6px">官方模板</el-tag>
+          <el-tag v-if="result.usedBrief" size="small" type="primary" effect="plain" style="margin-left: 6px">已联动调资分段</el-tag>
         </strong>
         <p>
-          输出 {{ result.rowCount }} 行（正常 {{ result.normalCount ?? (result.matchedCount - result.changedCount) }} 人，
-          晋级分段 {{ result.changedCount }} 人，新进/调入 {{ result.firstMissingCount }} 人，
-          退休/调出/缺失 {{ result.secondMissingCount }} 人），附「核对差异与提醒」{{ result.diffCount ?? 0 }} 条。
-        </p>
-        <p>
-          前月符合条件 {{ result.firstEligibleCount }} 人、排除 {{ result.firstExcludedCount }} 人；
-          后月符合条件 {{ result.secondEligibleCount }} 人、排除 {{ result.secondExcludedCount }} 人。
+          共 {{ result.rowCount }} 行（正常 {{ result.normalCount ?? (result.matchedCount - result.changedCount) }} 人 ·
+          晋级 {{ result.changedCount }} 人 · 新进/调入 {{ result.firstMissingCount }} 人 ·
+          退休/调出 {{ result.secondMissingCount }} 人），附差异提醒 {{ result.diffCount ?? 0 }} 条。
         </p>
         <p v-if="(result.priorDecMismatchCount ?? 0) > 0" class="prior-dec-warning">
           {{
             result.priorDecCorrected
               ? `已按档案应执行标准自动修正 ${result.priorDecMismatchCount} 人的前月基本工资（明细见「核对差异与提醒」页）。`
-              : `提醒：检测到 ${result.priorDecMismatchCount} 人前月实发基本工资与档案应执行标准不一致（疑似去年12月未及时兑资）。明细见「核对差异与提醒」页，如需按档案标准修正可勾选上方选项后重新生成。`
+              : `提醒：检测到 ${result.priorDecMismatchCount} 人前月实发基本工资与档案应执行标准不一致（疑似去年12月未及时兑资），明细见「核对差异与提醒」页。`
           }}
         </p>
         <p class="path">{{ result.filePath }}</p>
       </div>
-      <el-button :icon="FolderOpened" @click="openResult">打开结果</el-button>
+      <div class="result-actions">
+        <el-button type="primary" size="small" @click="openResult">打开结果</el-button>
+        <el-button size="small" :icon="FolderOpened" @click="openResultDir">打开目录</el-button>
+      </div>
     </section>
   </section>
 </template>
@@ -702,25 +727,87 @@ async function openResult(): Promise<void> {
 }
 
 .performance-header {
-  padding-bottom: 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding-bottom: 12px;
   border-bottom: 1px solid var(--border);
 }
 
 .performance-header h1 {
   margin: 0;
   color: var(--text);
-  font-size: 20px;
+  font-size: 19px;
   font-weight: 650;
 }
 
-.performance-header p {
-  margin: 6px 0 0;
+.performance-subtitle {
+  margin: 4px 0 0;
   color: var(--text-3);
-  font-size: 13px;
+  font-size: 12.5px;
 }
 
-.performance-warning {
-  font-weight: 600;
+.header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.compact-source-bar {
+  margin-top: 12px;
+  padding: 8px 12px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+}
+
+.compact-source-bar.is-ok {
+  background: #f0fdf4;
+  border-color: #bbf7d0;
+}
+
+.compact-source-bar.is-warn {
+  background: #fffbeb;
+  border-color: #fde68a;
+}
+
+.compact-source-bar.is-muted {
+  background: #f8fafc;
+}
+
+.source-bar-left,
+.source-bar-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.source-bar-text {
+  color: var(--text-2);
+}
+
+.prior-dec-toggle {
+  margin-top: 10px;
+}
+
+.result-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.result-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
 }
 
 .source-status-banner {

@@ -201,7 +201,7 @@ export async function generatePerformancePayrollFromHistory(
       first: localFirst!,
       second: localSecond!,
       briefRecords,
-      preferArchivePriorDecBaseSalary: Boolean(input.preferArchivePriorDecBaseSalary),
+      preferArchivePriorDecBaseSalary: input.preferArchivePriorDecBaseSalary ?? true,
       templatePath: input.templatePath,
       targetYear
     },
@@ -433,12 +433,22 @@ function buildPerformancePlan(
 
     if (!second) {
       secondMissingCount += 1
-      const hasYearHistory = Boolean(options.historyMonthsByIdCard && (options.availableYearMonths?.length ?? 0) > 0)
+      const requiredMonthEnd = Math.min(12, Math.max(1, input.second.month))
+      const availableMonthSet = new Set(options.availableYearMonths ?? [])
+      let hasCompleteYearHistory = Boolean(options.historyMonthsByIdCard && availableMonthSet.size > 0)
+      if (hasCompleteYearHistory) {
+        for (let m = 1; m <= requiredMonthEnd; m += 1) {
+          if (!availableMonthSet.has(m)) {
+            hasCompleteYearHistory = false
+            break
+          }
+        }
+      }
       const paidMonths = options.historyMonthsByIdCard?.get(normalizeIdCard(first.idCard)) ?? []
-      const baseStatus = secondMissingRemark(first.idCard, options, targetYear, hasYearHistory)
+      const baseStatus = secondMissingRemark(first.idCard, options, targetYear, hasCompleteYearHistory)
       let months: number | '' = ''
       let statusRemark = baseStatus
-      if (hasYearHistory) {
+      if (hasCompleteYearHistory) {
         months = paidMonths.length
         if (paidMonths.length > 0) {
           const firstM = paidMonths[0]
