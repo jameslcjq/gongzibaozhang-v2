@@ -406,13 +406,13 @@ export function synthesizeBriefFromRostersAndActive(
   }
 }
 
-/** 从选中的工资档案批次提取绩效工资所需的变动简表记录（用于自动判定晋级分段月份与新进起薪月）。 */
+/** 从选中的工资档案批次提取绩效工资所需的变动简表记录（用于自动判定晋级分段月份、新进起薪月与上年度12月应执行基本工资核对）。 */
 export function extractBriefRecordsFromArchiveBatches(
   db: Database,
   unitId: string,
   unitKey: string,
   batchIds: readonly string[],
-  options?: ExtractArchiveBatchOptions
+  options?: ExtractArchiveBatchOptions & { targetYear?: number }
 ): {
   records: Array<{
     rowNumber: number
@@ -425,6 +425,9 @@ export function extractBriefRecordsFromArchiveBatches(
     janPostAllowance?: number
     beforePostLevel?: string
     afterPostLevel?: string
+    priorDecBasePostSalary?: number
+    priorDecBaseGradeSalary?: number
+    isProbationRegularization?: boolean
     amounts: Record<string, number>
   }>
   summaries: ArchiveBatchPayrollSummary[]
@@ -432,6 +435,9 @@ export function extractBriefRecordsFromArchiveBatches(
 } {
   const summaries: ArchiveBatchPayrollSummary[] = []
   const warnings: string[] = []
+  const targetYear = options?.targetYear
+  const targetJanYm = targetYear ? `${targetYear}-01` : ''
+  const priorDecYm = targetYear ? `${targetYear - 1}-12` : ''
   const byIdentity = new Map<
     string,
     {
@@ -445,6 +451,10 @@ export function extractBriefRecordsFromArchiveBatches(
       janPostAllowance?: number
       beforePostLevel?: string
       afterPostLevel?: string
+      priorDecBasePostSalary?: number
+      priorDecBaseGradeSalary?: number
+      priorDecFromAnnualPromo?: boolean
+      isProbationRegularization?: boolean
       amounts: Record<string, number>
     }
   >()
@@ -505,6 +515,49 @@ export function extractBriefRecordsFromArchiveBatches(
         isMidYearPostChange && entry.afterPostLevel
           ? entry.afterPostLevel
           : entry.afterPostLevel || existing?.afterPostLevel
+
+      // 提取上年度12月应执行基本工资：
+      // 1) 目标年1月年度晋级花名册的变动前（before）即为最权威的上年12月应执行岗位/薪级工资；
+      // 2) 目标年1月其他变动（如2026-01起薪的职称晋升）的变动前（before）也是上年12月应执行标准；
+      // 3) 有效年月 <= 上年12月的花名册变动后（after）作为补充。
+      let nextPriorDecPost = existing?.priorDecBasePostSalary
+      let nextPriorDecGrade = existing?.priorDecBaseGradeSalary
+      let nextPriorDecFromAnnual = existing?.priorDecFromAnnualPromo ?? false
+      const isTargetJanEntry =
+        isValidYm(entry.effectiveYm) &&
+        (targetJanYm ? entry.effectiveYm === targetJanYm : entry.effectiveYm.endsWith('-01'))
+      const isPriorOrEqualDecEntry =
+        isValidYm(entry.effectiveYm) && Boolean(priorDecYm) && compareYm(entry.effectiveYm, priorDecYm) <= 0
+      const beforePostSal = entry.before['岗位工资']
+      const beforeGradeSal = entry.before['薪级工资']
+      const afterPostSal = entry.after['岗位工资']
+      const afterGradeSal = entry.after['薪级工资']
+      if (isTargetJanEntry) {
+        const isAnnual = roster.rosterType === 'annual_promotion'
+        if (isAnnual || !nextPriorDecFromAnnual) {
+          if (beforePostSal !== undefined && Number.isFinite(beforePostSal) && beforePostSal > 0) {
+            nextPriorDecPost = beforePostSal
+          }
+          if (beforeGradeSal !== undefined && Number.isFinite(beforeGradeSal) && beforeGradeSal > 0) {
+            nextPriorDecGrade = beforeGradeSal
+          }
+          if (isAnnual) nextPriorDecFromAnnual = true
+        }
+      } else if (isPriorOrEqualDecEntry && !nextPriorDecFromAnnual) {
+        if (afterPostSal !== undefined && Number.isFinite(afterPostSal) && afterPostSal > 0) {
+          nextPriorDecPost = afterPostSal
+        }
+        if (afterGradeSal !== undefined && Number.isFinite(afterGradeSal) && afterGradeSal > 0) {
+          nextPriorDecGrade = afterGradeSal
+        }
+      }
+
+      const isProbationReg =
+        existing?.isProbationRegularization ||
+        roster.rosterType === 'new_hire_grade' ||
+        entry.beforePostLevel === '见习试用' ||
+        entry.beforePostLevel === '见习期'
+
       byIdentity.set(key, {
         rowNumber: existing?.rowNumber ?? seq++,
         personCode: entry.personCode || existing?.personCode || '',
@@ -518,13 +571,17 @@ export function extractBriefRecordsFromArchiveBatches(
         ...(nextJanPostAllowance !== undefined ? { janPostAllowance: nextJanPostAllowance } : {}),
         ...(nextBeforePostLevel ? { beforePostLevel: nextBeforePostLevel } : {}),
         ...(nextAfterPostLevel ? { afterPostLevel: nextAfterPostLevel } : {}),
+        ...(nextPriorDecPost !== undefined ? { priorDecBasePostSalary: nextPriorDecPost } : {}),
+        ...(nextPriorDecGrade !== undefined ? { priorDecBaseGradeSalary: nextPriorDecGrade } : {}),
+        ...(nextPriorDecFromAnnual ? { priorDecFromAnnualPromo: true } : {}),
+        ...(isProbationReg ? { isProbationRegularization: true } : {}),
         amounts: nextAmounts
       })
     }
   }
 
   return {
-    records: Array.from(byIdentity.values()),
+    records: Array.from(byIdentity.values()).map(({ priorDecFromAnnualPromo: _unused, ...rest }) => rest),
     summaries,
     warnings
   }

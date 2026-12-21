@@ -143,7 +143,10 @@ export async function generatePerformancePayrollFromHistory(
       archiveUnit.unitId,
       archiveUnit.unitKey,
       archiveBatchIds,
-      { includeMismatch: Boolean(input.ignoreArchiveCalibrationIssues) }
+      {
+        includeMismatch: Boolean(input.ignoreArchiveCalibrationIssues),
+        targetYear: input.secondPeriod.year
+      }
     ).records
   }
   let briefRecords: BriefLiteRecord[] | undefined
@@ -158,7 +161,11 @@ export async function generatePerformancePayrollFromHistory(
       } else {
         const useArchiveAppointment =
           Boolean(rec.appointmentYm) &&
-          (!prev.appointmentYm || rec.appointmentYm > prev.appointmentYm)
+          (!prev.appointmentYm ||
+            rec.appointmentYm > prev.appointmentYm ||
+            (Boolean(rec.isProbationRegularization) &&
+              Boolean(rec.appointmentIsEffectiveYm) &&
+              rec.appointmentYm === prev.appointmentYm))
         mergedByName.set(k, {
           ...prev,
           appointmentYm: useArchiveAppointment ? rec.appointmentYm : prev.appointmentYm,
@@ -170,6 +177,9 @@ export async function generatePerformancePayrollFromHistory(
           janPostAllowance: rec.janPostAllowance ?? prev.janPostAllowance,
           beforePostLevel: rec.beforePostLevel || prev.beforePostLevel,
           afterPostLevel: rec.afterPostLevel || prev.afterPostLevel,
+          priorDecBasePostSalary: rec.priorDecBasePostSalary ?? prev.priorDecBasePostSalary,
+          priorDecBaseGradeSalary: rec.priorDecBaseGradeSalary ?? prev.priorDecBaseGradeSalary,
+          isProbationRegularization: rec.isProbationRegularization || prev.isProbationRegularization,
           amounts: { ...rec.amounts, ...prev.amounts }
         })
       }
@@ -191,6 +201,7 @@ export async function generatePerformancePayrollFromHistory(
       first: localFirst!,
       second: localSecond!,
       briefRecords,
+      preferArchivePriorDecBaseSalary: Boolean(input.preferArchivePriorDecBaseSalary),
       templatePath: input.templatePath,
       targetYear
     },
@@ -321,6 +332,8 @@ type ComputedPlan = {
   secondExcludedCount: number
   diffLogs: DiffLogEntry[]
   warnings: string[]
+  priorDecMismatchCount: number
+  priorDecCorrected: boolean
   unitDisplayName: string
   unitFileStem: string
   targetYear: number
@@ -359,7 +372,9 @@ function buildPerformancePlan(
   let changedCount = 0
   let normalCount = 0
   let secondMissingCount = 0
+  let priorDecMismatchCount = 0
   let orderCounter = 0
+  const preferArchivePriorDec = Boolean(input.preferArchivePriorDecBaseSalary)
 
   const matchBrief = (name: string, idCard: string): BriefLiteRecord | undefined => {
     if (!usedBrief) return undefined
@@ -382,6 +397,39 @@ function buildPerformancePlan(
     orderCounter += 1
     const second = secondById.get(first.idCard)
     const bRec = matchBrief(second?.name || first.name, first.idCard)
+
+    // 核对前月实发基本工资与档案记录的上年度12月应执行标准（识别去年12月未及时兑资场景）
+    let effectiveFirstJob = first.jobSalary
+    let effectiveFirstGrade = first.salaryLevel
+    if (bRec && (bRec.priorDecBasePostSalary || bRec.priorDecBaseGradeSalary)) {
+      const archJob =
+        bRec.priorDecBasePostSalary !== undefined && bRec.priorDecBasePostSalary > 0
+          ? roundMoney(bRec.priorDecBasePostSalary)
+          : first.jobSalary
+      const archGrade =
+        bRec.priorDecBaseGradeSalary !== undefined && bRec.priorDecBaseGradeSalary > 0
+          ? roundMoney(bRec.priorDecBaseGradeSalary)
+          : first.salaryLevel
+      const jobDiff = Math.abs(archJob - first.jobSalary) > 0.005
+      const gradeDiff = Math.abs(archGrade - first.salaryLevel) > 0.005
+      if (jobDiff || gradeDiff) {
+        priorDecMismatchCount += 1
+        if (preferArchivePriorDec) {
+          effectiveFirstJob = archJob
+          effectiveFirstGrade = archGrade
+        }
+        diffLogs.push({
+          category: preferArchivePriorDec ? '前月基本工资-已按档案修正' : '前月基本工资-与档案不一致',
+          name: second?.name || first.name,
+          idCard: first.idCard,
+          briefName: bRec.name,
+          appointmentYm: bRec.appointmentYm,
+          description: preferArchivePriorDec
+            ? `前月实发基本工资（岗${first.jobSalary}/薪${first.salaryLevel}）与档案${targetYear - 1}年12月应执行标准（岗${archJob}/薪${archGrade}）不一致，已按勾选选项自动采用档案标准修正`
+            : `前月实发基本工资（岗${first.jobSalary}/薪${first.salaryLevel}）与档案${targetYear - 1}年12月应执行标准（岗${archJob}/薪${archGrade}）不一致，疑似去年12月调资未及时兑资；本次按前月实发生成，如需修正请勾选「按档案应执行标准修正」后重算`
+        })
+      }
+    }
 
     if (!second) {
       secondMissingCount += 1
@@ -418,8 +466,8 @@ function buildPerformancePlan(
             sequence: first.departmentSequence ?? '',
             name: first.name,
             idCard: first.idCard,
-            jobSalary: first.jobSalary,
-            salaryLevel: first.salaryLevel,
+            jobSalary: effectiveFirstJob,
+            salaryLevel: effectiveFirstGrade,
             postAllowance: postV,
             livingAllowance: livingV,
             months,
@@ -463,7 +511,7 @@ function buildPerformancePlan(
       const livingOld = first.livingAllowance
       const livingNew = roundMoney(num(bRec.amounts['生活补贴']))
       const briefJob = roundMoney(num(bRec.amounts['岗位工资']))
-      const jobChanged = roundMoney(briefJob - first.jobSalary) !== 0
+      const jobChanged = roundMoney(briefJob - effectiveFirstJob) !== 0
 
       if (jobChanged && isValidYm(bRec.appointmentYm)) {
         const effYm = bRec.appointmentIsEffectiveYm ? bRec.appointmentYm : nextMonth(bRec.appointmentYm)
@@ -482,8 +530,8 @@ function buildPerformancePlan(
                 sequence: first.departmentSequence ?? '',
                 name: second.name || first.name,
                 idCard: first.idCard,
-                jobSalary: first.jobSalary,
-                salaryLevel: first.salaryLevel,
+                jobSalary: effectiveFirstJob,
+                salaryLevel: effectiveFirstGrade,
                 postAllowance: postOld,
                 livingAllowance: livingNew,
                 months: 12,
@@ -511,8 +559,8 @@ function buildPerformancePlan(
                 sequence: first.departmentSequence ?? '',
                 name: second.name || first.name,
                 idCard: first.idCard,
-                jobSalary: first.jobSalary,
-                salaryLevel: first.salaryLevel,
+                jobSalary: effectiveFirstJob,
+                salaryLevel: effectiveFirstGrade,
                 postAllowance: postNew,
                 livingAllowance: livingNew,
                 months: 12,
@@ -528,7 +576,7 @@ function buildPerformancePlan(
           const remark = buildMidYearPromoRemark({
             effYm,
             oldMonths,
-            firstJobSalary: first.jobSalary,
+            firstJobSalary: effectiveFirstJob,
             firstPostAllowance: first.postAllowance,
             newJobSalary: briefJob,
             beforePostLevel: bRec.beforePostLevel,
@@ -545,8 +593,8 @@ function buildPerformancePlan(
                 sequence: first.departmentSequence ?? '',
                 name: second.name || first.name,
                 idCard: first.idCard,
-                jobSalary: first.jobSalary,
-                salaryLevel: first.salaryLevel,
+                jobSalary: effectiveFirstJob,
+                salaryLevel: effectiveFirstGrade,
                 postAllowance: postOld,
                 livingAllowance: livingOld,
                 months: oldMonths,
@@ -588,8 +636,8 @@ function buildPerformancePlan(
               sequence: first.departmentSequence ?? '',
               name: second.name || first.name,
               idCard: first.idCard,
-              jobSalary: first.jobSalary,
-              salaryLevel: first.salaryLevel,
+              jobSalary: effectiveFirstJob,
+              salaryLevel: effectiveFirstGrade,
               postAllowance: postOld,
               livingAllowance: livingOld,
               months: '',
@@ -629,8 +677,8 @@ function buildPerformancePlan(
               sequence: first.departmentSequence ?? '',
               name: second.name || first.name,
               idCard: first.idCard,
-              jobSalary: first.jobSalary,
-              salaryLevel: first.salaryLevel,
+              jobSalary: effectiveFirstJob,
+              salaryLevel: effectiveFirstGrade,
               postAllowance: postNew,
               livingAllowance: livingNew,
               months: 12,
@@ -769,6 +817,18 @@ function buildPerformancePlan(
   sortPersonGroups(groups)
   const outputRows = groups.flatMap((group) => group.rows)
 
+  if (priorDecMismatchCount > 0) {
+    if (preferArchivePriorDec) {
+      warnings.push(
+        `检测到 ${priorDecMismatchCount} 人前月实发基本工资与档案${targetYear - 1}年12月应执行标准不一致，已按勾选选项自动采用档案应执行标准修正（详见「核对差异与提醒」页）。`
+      )
+    } else {
+      warnings.push(
+        `检测到 ${priorDecMismatchCount} 人前月实发基本工资与档案${targetYear - 1}年12月应执行标准不一致（疑似去年12月调资未及时兑资）。本次仍按前月实发生成，明细见「核对差异与提醒」页；如需按档案应执行标准修正，请勾选「去年12月未及时兑资时按档案修正」后重新生成。`
+      )
+    }
+  }
+
   const unitDisplayName = text(input.unitName || input.first.agencyName || input.second.agencyName)
   const unitFileStem = sanitizeFileName(unitDisplayName || '结果表')
 
@@ -786,6 +846,8 @@ function buildPerformancePlan(
     secondExcludedCount: Math.max(0, secondSourceRecordCount - secondPeople.length),
     diffLogs,
     warnings,
+    priorDecMismatchCount,
+    priorDecCorrected: preferArchivePriorDec && priorDecMismatchCount > 0,
     unitDisplayName,
     unitFileStem,
     targetYear,
@@ -834,7 +896,9 @@ export async function generatePerformancePayrollAsync(
     plan.outputRows,
     plan.diffLogs,
     plan.unitDisplayName,
-    plan.targetYear
+    plan.targetYear,
+    plan.firstEligibleCount,
+    plan.secondEligibleCount
   )
   return toGenerateResult(filePath, plan, false)
 }
@@ -858,6 +922,8 @@ function toGenerateResult(
     firstExcludedCount: plan.firstExcludedCount,
     secondExcludedCount: plan.secondExcludedCount,
     diffCount: plan.diffLogs.length,
+    priorDecMismatchCount: plan.priorDecMismatchCount,
+    priorDecCorrected: plan.priorDecCorrected,
     usedBrief: plan.usedBrief,
     usedTemplate,
     warnings: plan.warnings
@@ -1161,12 +1227,17 @@ async function writeTemplateTransitionWorkbook(
 
   if (outCount > 0) {
     const sumBase = rows.reduce((acc, row) => acc + (typeof row.baseSubtotal === 'number' ? row.baseSubtotal : 0), 0)
+    const sumMonths = rows.reduce((acc, row) => acc + (typeof row.months === 'number' ? row.months : 0), 0)
     const sumAnnual = roundMoney(
       rows.reduce((acc, row) => acc + (typeof row.annualAmount === 'number' ? row.annualAmount : 0), 0)
     )
     worksheet.getCell(newTotalRow, 5).value = {
       formula: `SUM(E${dataStartRow}:E${lastDataRow})`,
       result: roundMoney(sumBase)
+    }
+    worksheet.getCell(newTotalRow, 10).value = {
+      formula: `SUM(J${dataStartRow}:J${lastDataRow})`,
+      result: sumMonths
     }
     worksheet.getCell(newTotalRow, 11).value = {
       formula: `SUM(K${dataStartRow}:K${lastDataRow})`,
@@ -1197,7 +1268,9 @@ async function writeBuiltinTransitionWorkbook(
   rows: OutputRow[],
   diffLogs: DiffLogEntry[],
   unitName: string,
-  targetYear: number
+  targetYear: number,
+  firstEligibleCount: number,
+  secondEligibleCount: number
 ): Promise<void> {
   const prevYear = targetYear - 1
   const disciplineStartYear = targetYear - 3
@@ -1387,9 +1460,13 @@ async function writeBuiltinTransitionWorkbook(
     cell.alignment = { horizontal: 'center', vertical: 'middle' }
   }
   ws.getCell(totalRow, 2).value = '合计'
+  let sumBase = 0
+  let sumMonths = 0
+  let sumAnnual = 0
   if (rows.length > 0) {
-    const sumBase = rows.reduce((acc, row) => acc + (typeof row.baseSubtotal === 'number' ? row.baseSubtotal : 0), 0)
-    const sumAnnual = roundMoney(
+    sumBase = rows.reduce((acc, row) => acc + (typeof row.baseSubtotal === 'number' ? row.baseSubtotal : 0), 0)
+    sumMonths = rows.reduce((acc, row) => acc + (typeof row.months === 'number' ? row.months : 0), 0)
+    sumAnnual = roundMoney(
       rows.reduce((acc, row) => acc + (typeof row.annualAmount === 'number' ? row.annualAmount : 0), 0)
     )
     ws.getCell(totalRow, 5).value = {
@@ -1397,6 +1474,11 @@ async function writeBuiltinTransitionWorkbook(
       result: roundMoney(sumBase)
     }
     ws.getCell(totalRow, 5).numFmt = '0;[RED]0'
+    ws.getCell(totalRow, 10).value = {
+      formula: `SUM(J${dataStartRow}:J${lastDataRow})`,
+      result: sumMonths
+    }
+    ws.getCell(totalRow, 10).numFmt = '0'
     ws.getCell(totalRow, 11).value = {
       formula: `SUM(K${dataStartRow}:K${lastDataRow})`,
       result: sumAnnual
@@ -1425,6 +1507,19 @@ async function writeBuiltinTransitionWorkbook(
   ws.getCell(noteRow, 1).alignment = { horizontal: 'left', vertical: 'top', wrapText: true }
   ws.getRow(noteRow).height = 169
 
+  // 附加「总量表」（沭阳县中小学XXXX年度奖励性绩效工资总量申报表），公式直接联动过渡表合计行
+  appendTotalDeclarationSheet(workbook, {
+    transitionSheetName: '奖励性绩效工资过渡表',
+    unitName,
+    targetYear,
+    totalRow,
+    sumBase: roundMoney(sumBase),
+    sumMonths,
+    sumAnnual,
+    firstEligibleCount,
+    secondEligibleCount
+  })
+
   // 附加「核对差异与提醒」工作表
   const diffSheet = workbook.addWorksheet('核对差异与提醒')
   diffSheet.addRow([...diffHeaders])
@@ -1435,6 +1530,233 @@ async function writeBuiltinTransitionWorkbook(
 
   const buffer = await workbook.xlsx.writeBuffer()
   writeFileSync(outputPath, Buffer.from(buffer as ArrayBuffer))
+}
+
+function appendTotalDeclarationSheet(
+  workbook: ExcelJS.Workbook,
+  params: {
+    transitionSheetName: string
+    unitName: string
+    targetYear: number
+    totalRow: number
+    sumBase: number
+    sumMonths: number
+    sumAnnual: number
+    firstEligibleCount: number
+    secondEligibleCount: number
+  }
+): void {
+  const {
+    transitionSheetName,
+    unitName,
+    targetYear,
+    totalRow,
+    sumBase,
+    sumMonths,
+    sumAnnual,
+    firstEligibleCount,
+    secondEligibleCount
+  } = params
+  const ws = workbook.addWorksheet('总量表', {
+    pageSetup: {
+      paperSize: 9,
+      orientation: 'portrait',
+      fitToPage: true,
+      fitToWidth: 1,
+      fitToHeight: 1
+    }
+  })
+
+  ws.columns = [
+    { width: 11 }, // A
+    { width: 11 }, // B
+    { width: 10 }, // C
+    { width: 10 }, // D
+    { width: 9 },  // E
+    { width: 10 }, // F
+    { width: 10 }, // G
+    { width: 10 }, // H
+    { width: 10 }, // I
+    { width: 11 }, // J
+    { width: 10 }  // K (平均人数辅助公式)
+  ]
+
+  const thinBorder: Partial<ExcelJS.Borders> = {
+    top: { style: 'thin' },
+    left: { style: 'thin' },
+    bottom: { style: 'thin' },
+    right: { style: 'thin' }
+  }
+  const baseFont: Partial<ExcelJS.Font> = { name: '宋体', size: 10 }
+  const sheetRef = `'${transitionSheetName}'`
+  const avgPeople = sumMonths > 0 ? sumMonths / 12 : 0
+  const avgPeopleDisplay = Number(avgPeople.toFixed(2))
+  const baselineTotal = Math.ceil(sumAnnual / 0.7 + sumBase)
+  const extraService = Math.ceil(baselineTotal * 0.25)
+  const rewardTotal = Math.max(0, baselineTotal - sumAnnual)
+  const avgBasicPerCapita = avgPeople > 0 ? Math.ceil(sumAnnual / avgPeople) : 0
+  const avgBaselinePerCapita = avgPeople > 0 ? Math.ceil(baselineTotal / avgPeople) : 0
+  const avgRewardPerCapita = avgPeople > 0 ? Math.ceil(rewardTotal / avgPeople) : 0
+
+  // 第 1 行：标题
+  ws.mergeCells('A1:J1')
+  ws.getCell('A1').value = `沭阳县中小学${targetYear}年度奖励性绩效工资总量申报表`
+  ws.getCell('A1').font = { name: '宋体', size: 16, bold: true }
+  ws.getCell('A1').alignment = { horizontal: 'center', vertical: 'middle' }
+  ws.getRow(1).height = 34
+
+  // 第 2 行：盖章栏
+  ws.mergeCells('A2:J2')
+  ws.getCell('A2').value = '填报单位（盖章）:'
+  ws.getCell('A2').font = { name: '宋体', size: 11 }
+  ws.getCell('A2').alignment = { horizontal: 'left', vertical: 'middle' }
+  ws.getRow(2).height = 22
+
+  // 合并单元格（严格对齐审核版总量表布局）
+  const merges = [
+    'B3:C3', 'D3:E3', 'F3:G3', 'H3:I3',
+    'A4:C4', 'D4:E4', 'F4:I4',
+    'A5:C5', 'D5:F5', 'G5:H5', 'I5:J5',
+    'A6:C6', 'D6:F6', 'G6:H6', 'I6:J6',
+    'A7:J7',
+    'A8:A19',
+    'B8:F8', 'G8:H8', 'I8:J8',
+    'B9:F9', 'G9:H9', 'I9:J9',
+    'B10:F10', 'G10:H10', 'I10:J10',
+    'B11:F11', 'G11:H11', 'I11:J11',
+    'B12:F12', 'G12:H12', 'I12:J12',
+    'B13:F13', 'G13:H13', 'I13:J13',
+    'B14:F14', 'G14:H14', 'I14:J14',
+    'B15:F15', 'G15:H15', 'I15:J15',
+    'B16:F16', 'G16:H16', 'I16:J16',
+    'B17:F17', 'G17:H17', 'I17:J17',
+    'B18:F18', 'G18:H18', 'I18:J18',
+    'B19:F19', 'G19:H19', 'I19:J19',
+    'A20:A23', 'B20:D23', 'E20:E23', 'F20:J23',
+    'A24:D24', 'E24:G24', 'H24:J24',
+    'A25:J25'
+  ]
+  for (const m of merges) ws.mergeCells(m)
+
+  // 统一给主表区域（3..23行，1..10列）加边框与基础字体
+  for (let r = 3; r <= 23; r += 1) {
+    ws.getRow(r).height = r >= 20 ? 26 : 24
+    for (let c = 1; c <= 10; c += 1) {
+      const cell = ws.getCell(r, c)
+      cell.font = baseFont
+      cell.border = thinBorder
+      cell.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true }
+    }
+  }
+
+  // 第 3 行
+  ws.getCell('A3').value = '单位名称'
+  ws.getCell('B3').value = unitName || ''
+  ws.getCell('D3').value = '单位类型'
+  ws.getCell('F3').value = '事业'
+  ws.getCell('H3').value = '经费拨款方式'
+  ws.getCell('J3').value = '全拨'
+
+  // 第 4 行
+  ws.getCell('A4').value = '上年度12月份职工数（人）'
+  ws.getCell('D4').value = firstEligibleCount
+  ws.getCell('F4').value = '上年度12月份基本工资（元）'
+  ws.getCell('J4').value = { formula: `${sheetRef}!E${totalRow}`, result: sumBase }
+  ws.getCell('J4').numFmt = '0'
+
+  // 第 5~6 行
+  ws.getCell('A5').value = '上年度绩效工资总量'
+  ws.getCell('D5').value = '————元'
+  ws.getCell('G5').value = '年人均水平(元)'
+  ws.getCell('I5').value = '————'
+  ws.getCell('A6').value = '上年度奖励性绩效工资总量'
+  ws.getCell('D6').value = '————元'
+  ws.getCell('G6').value = '年人均水平(元)'
+  ws.getCell('I6').value = '————'
+
+  // 第 7 行
+  ws.getCell('A7').value = `本年度12月底职工人数 ${secondEligibleCount} 人，本年度职工平均人数（每月人数之和/12） ${avgPeopleDisplay} 人。`
+  ws.getCell('A7').alignment = { horizontal: 'left', vertical: 'middle', wrapText: true }
+
+  // 第 8~19 行
+  ws.getCell('A8').value = '年度申报\n额    度'
+  ws.getCell('B8').value = '项        目'
+  ws.getCell('G8').value = '总额（元）'
+  ws.getCell('I8').value = '年人均水平（元）'
+  for (const addr of ['A8', 'B8', 'G8', 'I8']) {
+    ws.getCell(addr).font = { name: '宋体', size: 10, bold: true }
+  }
+
+  const projectRows: Array<[number, string]> = [
+    [9, '（1）本年度基础性绩效工资总量'],
+    [10, '（2）本单位绩效工资基准线总量'],
+    [11, '    其中：本年已分配奖励性绩效额度'],
+    [12, '（3）调控（+、-    %）及原因'],
+    [14, '（4）增核及原因'],
+    [15, '①增值、延时服务'],
+    [16, '②......'],
+    [17, '（5）本年度奖励性绩效工资总量'],
+    [18, '  其中：①单位主要领导奖励性绩效金额'],
+    [19, '        ②奖励性绩效扣除已分配额度后，剩余额度']
+  ]
+  for (const [r, label] of projectRows) {
+    const cell = ws.getCell(r, 2)
+    cell.value = label
+    cell.alignment = { horizontal: 'left', vertical: 'middle', wrapText: true }
+  }
+
+  // K9 辅助单元格：本年度职工平均人数（=过渡表!J合计/12）
+  ws.getCell('K9').value = { formula: `${sheetRef}!J${totalRow}/12`, result: avgPeople }
+  ws.getCell('K9').numFmt = '0.##'
+  ws.getCell('K9').font = { name: '宋体', size: 9, color: { argb: 'FF666666' } }
+
+  // 第 9 行：基础性绩效总量
+  ws.getCell('G9').value = { formula: `${sheetRef}!K${totalRow}`, result: sumAnnual }
+  ws.getCell('G9').numFmt = '0'
+  ws.getCell('I9').value = { formula: 'IF(K9>0,ROUNDUP(G9/K9,0),0)', result: avgBasicPerCapita }
+  ws.getCell('I9').numFmt = '0'
+
+  // 第 10 行：基准线总量
+  ws.getCell('G10').value = { formula: 'ROUNDUP(G9/0.7+J4,0)', result: baselineTotal }
+  ws.getCell('G10').numFmt = '0'
+  ws.getCell('I10').value = { formula: 'IF(K9>0,ROUNDUP(G10/K9,0),0)', result: avgBaselinePerCapita }
+  ws.getCell('I10').numFmt = '0'
+
+  // 第 15 行：增值、延时服务（25%）
+  ws.getCell('G15').value = { formula: 'ROUNDUP(G10*0.25,0)', result: extraService }
+  ws.getCell('G15').numFmt = '0'
+
+  // 第 17 行：奖励性绩效工资总量
+  ws.getCell('G17').value = { formula: 'G10-G9', result: rewardTotal }
+  ws.getCell('G17').numFmt = '0'
+  ws.getCell('I17').value = { formula: 'IF(K9>0,ROUNDUP(G17/K9,0),0)', result: avgRewardPerCapita }
+  ws.getCell('I17').numFmt = '0'
+
+  // 第 20~23 行：主管部门与审批部门意见
+  ws.getCell('A20').value = '主管部门\n\n意  见'
+  ws.getCell('B20').value = '（盖章）\n\n\n年    月    日'
+  ws.getCell('B20').alignment = { horizontal: 'right', vertical: 'bottom', wrapText: true }
+  ws.getCell('E20').value = '审批部门\n意见'
+  ws.getCell('F20').value =
+    `   根据省市文件规定，同意你单位申报的${targetYear}年绩效工资总量，其中增核部分不计入基数。你单位应按规定做好奖励性绩效工资的分配。初步核定你单位${targetYear + 1}年奖励性绩效工资总量预发基数为        元，奖励性绩效工资总额正式核定后，实行多退少补。\n（盖章）        年    月    日`
+  ws.getCell('F20').alignment = { horizontal: 'left', vertical: 'top', wrapText: true }
+
+  // 第 24 行：签字栏
+  ws.getRow(24).height = 24
+  ws.getCell('A24').value = '单位主要负责人（签字）：'
+  ws.getCell('E24').value = '填报人（签字）：'
+  ws.getCell('H24').value = '联系电话：'
+  for (const addr of ['A24', 'E24', 'H24']) {
+    ws.getCell(addr).font = baseFont
+    ws.getCell(addr).alignment = { horizontal: 'left', vertical: 'middle' }
+  }
+
+  // 第 25 行：底部说明
+  ws.getRow(25).height = 135
+  ws.getCell('A25').value =
+    '说明：1.此表一式两份（见分进元）。2.需带：核算年度基础性绩效工资审批表（晋级、变动，新录用、退休审批表，调文、工资转移证、处分文等）。3.奖励性绩效工资主要体现工作量和实际贡献等因素，占绩效工资总量的30%。具体发放办法和标准由学校在考核的基础上自主确定；在项目设置上可由学校根据实际情况，设立班主任津贴、一线骨干教师津贴、超课时津贴、教育教学奖励等项目，也可自主设立其他项目，并制定具体发放办法。除班主任津贴按月发放外，其他项目在年度考核后发放。主管部门要制订绩效考核办法，加强对学校内部考核的指导。学校要完善内部考核制度，根据教师、管理、工勤技能等岗位的不同特点，实行分类考核。根据考核结果，在分配中坚持多劳多得，优绩优酬，重点向一线教师、骨干教师和做出突出成绩的其他工作人员倾斜。学校在制订奖励性绩效工资分配办法时，要充分发扬民主、广泛征求教职工的意见，分配办法由学校领导班子集体研究后，报主管部门批准并在学校公开（义务教育学校正职校长奖励性绩效工资发放水平原则上不超过本校教师平均水平的2倍，其他学校正职校长奖励性绩效工资发放水平原则上不超过本校教师平均水平的2.5倍）。4.申请调控、增核单位应提供相关依据资料。'
+  ws.getCell('A25').font = { name: '宋体', size: 9 }
+  ws.getCell('A25').alignment = { horizontal: 'left', vertical: 'top', wrapText: true }
 }
 
 function detectExcelJsTransitionSheet(workbook: ExcelJS.Workbook): {

@@ -44,6 +44,7 @@ const dismissedBatchIds = ref<Set<string>>(new Set())
 const localReadiness = ref<ArchivePayrollYearReadiness | null>(null)
 const templatePath = ref('')
 const templateName = ref('')
+const preferArchivePriorDecBaseSalary = ref(false)
 const result = ref<PerformancePayrollGenerateResult | null>(null)
 
 let watcherPollTimer: number | null = null
@@ -424,6 +425,7 @@ async function generateFromIntegrated(): Promise<void> {
             ...(ignoreArchiveCalibrationIssues.value ? { ignoreArchiveCalibrationIssues: true } : {})
           }
         : {}),
+      ...(preferArchivePriorDecBaseSalary.value ? { preferArchivePriorDecBaseSalary: true } : {}),
       ...(templatePath.value ? { templatePath: templatePath.value } : {})
     })
     result.value = next
@@ -628,12 +630,18 @@ async function openResult(): Promise<void> {
         <div class="optional-row">
           <div class="optional-info">
             <strong>过渡表官方模板（.xlsx，可选）</strong>
-            <span class="optional-file-name">{{ templateName || '未选择（默认输出 13 列原生公式版 + 核对差异与提醒页）' }}</span>
+            <span class="optional-file-name">{{ templateName || '未选择（默认输出 16 列过渡表 + 总量申报表 + 核对差异与提醒）' }}</span>
           </div>
           <div class="optional-actions">
             <el-button size="small" @click="pickTemplateFile">{{ templatePath ? '更换模板' : '选择模板' }}</el-button>
             <el-button v-if="templatePath" size="small" link type="danger" @click="clearTemplateFile">清除</el-button>
           </div>
+        </div>
+
+        <div class="optional-row">
+          <el-checkbox v-model="preferArchivePriorDecBaseSalary">
+            去年12月调资未及时兑资时，按工资档案应执行标准修正前月基本工资（默认仅提醒不覆盖）
+          </el-checkbox>
         </div>
       </div>
 
@@ -668,6 +676,13 @@ async function openResult(): Promise<void> {
         <p>
           前月符合条件 {{ result.firstEligibleCount }} 人、排除 {{ result.firstExcludedCount }} 人；
           后月符合条件 {{ result.secondEligibleCount }} 人、排除 {{ result.secondExcludedCount }} 人。
+        </p>
+        <p v-if="(result.priorDecMismatchCount ?? 0) > 0" class="prior-dec-warning">
+          {{
+            result.priorDecCorrected
+              ? `已按档案应执行标准自动修正 ${result.priorDecMismatchCount} 人的前月基本工资（明细见「核对差异与提醒」页）。`
+              : `提醒：检测到 ${result.priorDecMismatchCount} 人前月实发基本工资与档案应执行标准不一致（疑似去年12月未及时兑资）。明细见「核对差异与提醒」页，如需按档案标准修正可勾选上方选项后重新生成。`
+          }}
         </p>
         <p class="path">{{ result.filePath }}</p>
       </div>
@@ -937,5 +952,16 @@ async function openResult(): Promise<void> {
 .result-panel .path {
   color: var(--text-3);
   word-break: break-all;
+}
+
+.prior-dec-warning {
+  margin-top: 8px !important;
+  padding: 6px 10px;
+  border-radius: 6px;
+  background: #fffbeb;
+  border: 1px solid #fcd34d;
+  color: #92400e !important;
+  font-size: 12.5px !important;
+  font-weight: 500;
 }
 </style>

@@ -583,4 +583,90 @@ describe('绩效工资表序号与基础口径', () => {
     expect(rows[2][1]).toBe('许堂娥')
     expect(rows[2][12]).toBe('')
   })
+
+  it('去年12月未及时兑资时默认提醒不覆盖，勾选修正后按档案应执行标准生成，且内置工作簿附带总量表', async () => {
+    const first = dataset(2025, 12, [
+      { name: '周东舰', idCard: '321322199001010011', jobSalary: 2404, salaryLevel: 1570, postAllowance: 882, livingAllowance: 985, departmentSequence: 1 },
+      { name: '惠晶晶', idCard: '321322200001010022', jobSalary: 2398, salaryLevel: 0, postAllowance: 578, livingAllowance: 890, departmentSequence: 2 }
+    ])
+    const second = dataset(2026, 12, [
+      { name: '周东舰', idCard: '321322199001010011', jobSalary: 2651, salaryLevel: 1764, postAllowance: 1024, livingAllowance: 985, departmentSequence: 1 },
+      { name: '惠晶晶', idCard: '321322200001010022', jobSalary: 2145, salaryLevel: 728, postAllowance: 705, livingAllowance: 985, departmentSequence: 2 }
+    ])
+    const briefRecords = [
+      {
+        rowNumber: 1,
+        personCode: '0008',
+        name: '周东舰',
+        workStartYm: '2016-09',
+        appointmentYm: '2026-03',
+        appointmentIsEffectiveYm: true,
+        prePromotionPostAllowance: 972,
+        janPostAllowance: 972,
+        beforePostLevel: '专技10级',
+        afterPostLevel: '专技9级',
+        priorDecBasePostSalary: 2404,
+        priorDecBaseGradeSalary: 1667,
+        amounts: { 岗位工资: 2651, 薪级工资: 1764, 岗位津贴: 1024, 生活补贴: 985 }
+      },
+      {
+        rowNumber: 2,
+        personCode: '0230',
+        name: '惠晶晶',
+        workStartYm: '2025-09',
+        appointmentYm: '2026-09',
+        appointmentIsEffectiveYm: true,
+        beforePostLevel: '见习期',
+        afterPostLevel: '专技12级',
+        isProbationRegularization: true,
+        amounts: { 岗位工资: 2145, 薪级工资: 728, 岗位津贴: 705, 生活补贴: 985 }
+      }
+    ]
+
+    // 1) 默认不勾选修正：仅提醒不覆盖，周东舰仍保留实发薪级 1570
+    const warnOnly = await generatePerformancePayrollAsync({
+      unitName: '测试高级中学',
+      first,
+      second,
+      targetYear: 2026,
+      briefRecords
+    })
+    expect(warnOnly.priorDecMismatchCount).toBe(1)
+    expect(warnOnly.priorDecCorrected).toBe(false)
+    expect(warnOnly.warnings.some((w) => w.includes('前月实发基本工资与档案2025年12月应执行标准不一致'))).toBe(true)
+
+    const wbWarn = new ExcelJS.Workbook()
+    await wbWarn.xlsx.load(fs.readFileSync(warnOnly.filePath) as never)
+    expect(wbWarn.worksheets.map((w) => w.name)).toEqual(['奖励性绩效工资过渡表', '总量表', '核对差异与提醒'])
+    const mainWarn = wbWarn.getWorksheet('奖励性绩效工资过渡表')!
+    expect(mainWarn.getCell('D6').value).toBe(1570)
+    // 惠晶晶见习转正 2026-09 起薪 -> 8 + 4
+    expect(mainWarn.getCell('J8').value).toBe(8)
+    expect(mainWarn.getCell('J9').value).toBe(4)
+    // 合计行 J10 含 SUM(J6:J9)
+    expect((mainWarn.getCell('J10').value as { formula?: string }).formula).toBe('SUM(J6:J9)')
+    // 总量表公式联动过渡表
+    const totalWs = wbWarn.getWorksheet('总量表')!
+    expect((totalWs.getCell('J4').value as { formula?: string }).formula).toBe("'奖励性绩效工资过渡表'!E10")
+    expect((totalWs.getCell('G9').value as { formula?: string }).formula).toBe("'奖励性绩效工资过渡表'!K10")
+    expect((totalWs.getCell('K9').value as { formula?: string }).formula).toBe("'奖励性绩效工资过渡表'!J10/12")
+    expect((totalWs.getCell('G10').value as { formula?: string }).formula).toBe('ROUNDUP(G9/0.7+J4,0)')
+    expect((totalWs.getCell('G15').value as { formula?: string }).formula).toBe('ROUNDUP(G10*0.25,0)')
+    expect((totalWs.getCell('G17').value as { formula?: string }).formula).toBe('G10-G9')
+
+    // 2) 勾选按档案修正：周东舰自动修正为 1667
+    const corrected = await generatePerformancePayrollAsync({
+      unitName: '测试高级中学',
+      first,
+      second,
+      targetYear: 2026,
+      briefRecords,
+      preferArchivePriorDecBaseSalary: true
+    })
+    expect(corrected.priorDecMismatchCount).toBe(1)
+    expect(corrected.priorDecCorrected).toBe(true)
+    const wbFixed = new ExcelJS.Workbook()
+    await wbFixed.xlsx.load(fs.readFileSync(corrected.filePath) as never)
+    expect(wbFixed.getWorksheet('奖励性绩效工资过渡表')!.getCell('D6').value).toBe(1667)
+  })
 })

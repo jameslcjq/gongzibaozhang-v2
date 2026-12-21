@@ -530,8 +530,16 @@ export type PerformancePayrollGenerateInput = {
     beforePostLevel?: string
     /** 变动后岗位等级（如 专技6级 / 专技9级）。 */
     afterPostLevel?: string
+    /** 档案中记录的上年度12月应执行岗位工资（用于核对去年12月是否未及时兑资）。 */
+    priorDecBasePostSalary?: number
+    /** 档案中记录的上年度12月应执行薪级工资（用于核对去年12月是否未及时兑资）。 */
+    priorDecBaseGradeSalary?: number
+    /** 是否来自见习转正定级花名册（起薪年月即当月执行，如 2026-09 -> 8+4）。 */
+    isProbationRegularization?: boolean
     amounts: Record<string, number>
   }>
+  /** 可选：去年12月未及时兑资时，按档案应执行标准修正前月基本工资（默认 false，仅提醒不静默覆盖）。 */
+  preferArchivePriorDecBaseSalary?: boolean
   /** 可选：官方《奖励性绩效工资计算过渡表》.xlsx 模板路径，套用并保留原样表与签字说明。 */
   templatePath?: string
   /** 可选：目标考核年度，默认取后月所属年度。 */
@@ -547,6 +555,8 @@ export type PerformancePayrollHistoryGenerateInput = {
   archiveBatchIds?: string[]
   /** 可选：经办人在校准弹窗明确点击「忽略剩余差异」后放行带差异的档案行（默认 false，严禁脏数据入算）。 */
   ignoreArchiveCalibrationIssues?: boolean
+  /** 可选：去年12月未及时兑资时，按档案应执行标准修正前月基本工资（默认 false，仅提醒不静默覆盖）。 */
+  preferArchivePriorDecBaseSalary?: boolean
   /** 可选：官方《奖励性绩效工资计算过渡表》.xlsx 模板路径。 */
   templatePath?: string
 }
@@ -570,6 +580,10 @@ export type PerformancePayrollGenerateResult = {
   firstExcludedCount: number
   secondExcludedCount: number
   diffCount?: number
+  /** 前月实发基本工资与档案上年度12月应执行标准不一致的人数。 */
+  priorDecMismatchCount?: number
+  /** 本次是否已按档案应执行标准修正前月基本工资。 */
+  priorDecCorrected?: boolean
   usedBrief?: boolean
   usedTemplate?: boolean
   warnings: string[]
