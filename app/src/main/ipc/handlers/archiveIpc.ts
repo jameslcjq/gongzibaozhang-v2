@@ -93,6 +93,11 @@ import {
   saveArchiveHubConfig
 } from '../../services/archiveHubSyncService'
 import {
+  exportArchiveRosterExcel,
+  queryArchivePersonRecords,
+  queryArchiveRosterTable
+} from '../../services/archiveRosterExportService'
+import {
   extractArchiveBatchForPayroll,
   getArchivePayrollYearReadiness,
   invalidateArchiveBridgeReadinessCache
@@ -130,11 +135,15 @@ import type {
   ArchivePageWhitelistMaskLayout,
   ArchivePayrollYearReadiness,
   ArchivePersonHistoryMatchReport,
+  ArchivePersonRecordsResult,
   ArchivePersonSummary,
   ArchivePersonTimeline,
   ArchiveRebuildMatchIndexResult,
   ArchiveRecordEventInput,
   ArchiveRevokeBindingInput,
+  ArchiveRosterExportResult,
+  ArchiveRosterTableQuery,
+  ArchiveRosterTableResult,
   ArchiveRowKind,
   ArchiveRowRevisionItem,
   ArchiveSalaryCandidatePerson,
@@ -918,6 +927,32 @@ export function registerArchiveIpc(ipcMain: Pick<IpcMain, 'handle'>): void {
         actor,
         { forbiddenRoots: getForbiddenRoots() }
       )
+    }
+  )
+
+  ipcMain.handle(
+    'payroll-archive:roster-table',
+    async (_event, query?: ArchiveRosterTableQuery): Promise<ArchiveRosterTableResult> => {
+      const [{ database, unit }, unitSettings] = await Promise.all([resolveCurrentArchiveUnit(), readUnitSettings()])
+      const unitDisplay = [unitSettings.unitImportCode, unitSettings.unitFullName].filter(Boolean).join(' - ') || unit.unitKey
+      return queryArchiveRosterTable(database, unit.unitId, unit.unitKey, unitDisplay, query ?? {})
+    }
+  )
+
+  ipcMain.handle(
+    'payroll-archive:export-roster-excel',
+    async (_event, query?: ArchiveRosterTableQuery): Promise<ArchiveRosterExportResult> => {
+      const [{ database, unit }, unitSettings] = await Promise.all([resolveCurrentArchiveUnit(), readUnitSettings()])
+      const unitDisplay = [unitSettings.unitImportCode, unitSettings.unitFullName].filter(Boolean).join(' - ') || unit.unitKey
+      return exportArchiveRosterExcel(database, unit.unitId, unit.unitKey, unitDisplay, query ?? {})
+    }
+  )
+
+  ipcMain.handle(
+    'payroll-archive:person-records',
+    async (_event, query: string): Promise<ArchivePersonRecordsResult> => {
+      const { database, unit } = await resolveCurrentArchiveUnit()
+      return queryArchivePersonRecords(database, unit.unitId, unit.unitKey, String(query ?? ''))
     }
   )
 }

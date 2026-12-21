@@ -22,6 +22,10 @@ import type {
   ArchivePageSummary,
   ArchivePageWhitelistMaskLayout,
   ArchivePersonHistoryMatchReport,
+  ArchivePersonRecordItem,
+  ArchiveRosterExportResult,
+  ArchiveRosterRowItem,
+  ArchiveRosterTableResult,
   ArchiveRowDetail,
   ArchiveRowMatchStatus,
   ArchiveTeacherCandidate
@@ -45,7 +49,156 @@ const canViewOriginal = computed(() => hasPerm('archive.view_original'))
 const canReview = computed(() => hasPerm('archive.review'))
 const canExport = computed(() => hasPerm('archive.export'))
 
-const activeTab = ref<'workspace' | 'issues' | 'backup'>('workspace')
+const activeTab = ref<'workspace' | 'roster' | 'person' | 'issues' | 'backup'>('workspace')
+
+// 电子花名册（连续不分页）
+const rosterYear = ref<'all' | number>('all')
+const rosterChangeType = ref<'all' | ArchiveBatchChangeType>('all')
+const rosterBatchId = ref('')
+const rosterKeyword = ref('')
+const rosterLoading = ref(false)
+const rosterExporting = ref(false)
+const rosterTable = ref<ArchiveRosterTableResult | null>(null)
+const rosterExportResult = ref<ArchiveRosterExportResult | null>(null)
+
+// 按人查档（跨全年度/批次查看个人所有档案图片）
+const personSearchKeyword = ref('')
+const personSearchLoading = ref(false)
+const personRecords = ref<ArchivePersonRecordItem[]>([])
+const personSearchExecuted = ref(false)
+const activePersonRecord = ref<ArchivePersonRecordItem | null>(null)
+const personPreviewUrl = ref('')
+const personPreviewLoading = ref(false)
+
+const availableAllYears = computed<number[]>(() => {
+  const set = new Set<number>()
+  for (const b of batches.value) {
+    if (b.archiveYear && b.recognizedPageCount > 0) set.add(b.archiveYear)
+  }
+  return Array.from(set).sort((a, b) => b - a)
+})
+
+const rosterSelectableBatches = computed<ArchiveBatchSummary[]>(() =>
+  batches.value.filter((b) => {
+    if (b.recognizedPageCount <= 0 || b.publishStatus === 'recalled') return false
+    if (rosterYear.value !== 'all' && b.archiveYear !== rosterYear.value) return false
+    if (rosterChangeType.value !== 'all' && b.changeType !== rosterChangeType.value) return false
+    return true
+  })
+)
+
+async function loadRosterTable(): Promise<void> {
+  rosterLoading.value = true
+  try {
+    rosterTable.value = await window.salaryApi.payrollArchive.getRosterTable({
+      year: rosterYear.value === 'all' ? null : rosterYear.value,
+      changeType: rosterChangeType.value,
+      batchId: rosterBatchId.value || undefined,
+      keyword: rosterKeyword.value.trim() || undefined
+    })
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : String(error))
+  } finally {
+    rosterLoading.value = false
+  }
+}
+
+async function exportRosterExcelAction(): Promise<void> {
+  rosterExporting.value = true
+  try {
+    const res = await window.salaryApi.payrollArchive.exportRosterExcel({
+      year: rosterYear.value === 'all' ? null : rosterYear.value,
+      changeType: rosterChangeType.value,
+      batchId: rosterBatchId.value || undefined,
+      keyword: rosterKeyword.value.trim() || undefined
+    })
+    rosterExportResult.value = res
+    ElMessage.success(`已导出 ${res.fileName}（共 ${res.rowCount} 人，打印版 ${res.pageCount} 页 + 连续明细表）`)
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : String(error))
+  } finally {
+    rosterExporting.value = false
+  }
+}
+
+async function openExportedFile(filePath: string): Promise<void> {
+  if (!filePath) return
+  try {
+    await window.salaryApi.openLocalPath(filePath)
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : String(error))
+  }
+}
+
+async function jumpToArchiveRow(batchId: string, pageId: string, rowId: string): Promise<void> {
+  activeTab.value = 'workspace'
+  activeRowId.value = rowId
+  selectedPageId.value = pageId
+  if (selectedBatchId.value !== batchId) {
+    await loadBatch(batchId)
+  } else {
+    await loadPageDetail(pageId)
+  }
+  activeRowId.value = rowId
+  await nextTick()
+  await renderWhitelistMaskCanvas()
+}
+
+async function searchPersonArchiveAction(): Promise<void> {
+  const q = personSearchKeyword.value.trim()
+  if (!q) {
+    ElMessage.info('请输入姓名、人员编号或身份证后 4 位')
+    return
+  }
+  personSearchLoading.value = true
+  personSearchExecuted.value = true
+  try {
+    const res = await window.salaryApi.payrollArchive.searchPersonRecords(q)
+    personRecords.value = res.records
+    if (res.records.length > 0) {
+      await selectPersonArchiveRecord(res.records[0])
+    } else {
+      activePersonRecord.value = null
+      personPreviewUrl.value = ''
+    }
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : String(error))
+  } finally {
+    personSearchLoading.value = false
+  }
+}
+
+async function selectPersonArchiveRecord(rec: ArchivePersonRecordItem): Promise<void> {
+  activePersonRecord.value = rec
+  personPreviewUrl.value = ''
+  if (!canViewOriginal.value || !rec.fileId) return
+  personPreviewLoading.value = true
+  try {
+    const [detail, preview] = await Promise.all([
+      window.salaryApi.payrollArchive.getPageDetail(rec.pageId),
+      window.salaryApi.payrollArchive.viewOriginal(rec.fileId)
+    ])
+    const turn = (detail.layoutMeta?.turn ?? 0) as 0 | 1 | 2 | 3
+    personPreviewUrl.value = await buildOrientedImageDataUrl(preview.dataUrl, turn)
+  } catch (error) {
+    ElMessage.warning(error instanceof Error ? error.message : String(error))
+  } finally {
+    personPreviewLoading.value = false
+  }
+}
+
+function openRosterTab(): void {
+  activeTab.value = 'roster'
+  if (rosterYear.value === 'all' && availableAllYears.value.length > 0) {
+    rosterYear.value = availableAllYears.value[0]
+  }
+  void loadRosterTable()
+}
+
+function fmtRosterNum(v: number | null | undefined): string {
+  if (v === null || v === undefined || !Number.isFinite(v)) return '--'
+  return Number.isInteger(v) ? String(v) : v.toFixed(2)
+}
 const issueFilter = ref<'all' | 'duplicate_name' | 'suspected_void' | 'unmatched' | 'other'>('all')
 const batchDirtySincePublish = ref(false)
 const issueActionBusy = ref(false)
@@ -1831,6 +1984,22 @@ onBeforeUnmount(() => {
           <button
             type="button"
             class="nav-pill"
+            :class="{ active: activeTab === 'roster' }"
+            @click="openRosterTab"
+          >
+            电子花名册
+          </button>
+          <button
+            type="button"
+            class="nav-pill"
+            :class="{ active: activeTab === 'person' }"
+            @click="activeTab = 'person'"
+          >
+            按人查档
+          </button>
+          <button
+            type="button"
+            class="nav-pill"
             :class="{ active: activeTab === 'issues' }"
             @click="activeTab = 'issues'"
           >
@@ -2344,6 +2513,264 @@ onBeforeUnmount(() => {
         </template>
       </div>
     </template>
+
+    <!-- 视图 1.5：电子花名册（连续不分页浏览 + 1:1 标准双 Sheet Excel 导出） -->
+    <div v-else-if="activeTab === 'roster'" class="roster-panel" v-loading="rosterLoading">
+      <div class="roster-toolbar">
+        <div class="roster-filters">
+          <el-select
+            v-model="rosterYear"
+            size="small"
+            style="width: 112px"
+            @change="rosterBatchId = ''; loadRosterTable()"
+          >
+            <el-option label="全部年份" value="all" />
+            <el-option v-for="yr in availableAllYears" :key="yr" :label="`${yr}年`" :value="yr" />
+          </el-select>
+          <el-select
+            v-model="rosterChangeType"
+            size="small"
+            style="width: 136px"
+            @change="rosterBatchId = ''; loadRosterTable()"
+          >
+            <el-option label="全部变动类型" value="all" />
+            <el-option
+              v-for="opt in BATCH_CHANGE_TYPE_OPTIONS.filter((o) => o.value)"
+              :key="opt.value"
+              :label="opt.label"
+              :value="opt.value"
+            />
+          </el-select>
+          <el-select
+            v-model="rosterBatchId"
+            size="small"
+            clearable
+            placeholder="全部匹配批次"
+            style="width: 220px"
+            @change="loadRosterTable"
+          >
+            <el-option
+              v-for="b in rosterSelectableBatches"
+              :key="b.batchId"
+              :label="`${b.archiveYear}年 · ${b.title || b.batchId}`"
+              :value="b.batchId"
+            />
+          </el-select>
+          <el-input
+            v-model="rosterKeyword"
+            size="small"
+            clearable
+            placeholder="搜姓名 / 编号 / 尾号"
+            style="width: 168px"
+            @keyup.enter="loadRosterTable"
+            @clear="loadRosterTable"
+          />
+          <el-button size="small" type="primary" plain @click="loadRosterTable">查询</el-button>
+        </div>
+        <div class="roster-actions">
+          <el-button
+            v-if="canExport"
+            size="small"
+            type="success"
+            :loading="rosterExporting"
+            :disabled="!rosterTable || rosterTable.rowCount === 0"
+            @click="exportRosterExcelAction"
+          >
+            导出花名册 Excel
+          </el-button>
+        </div>
+      </div>
+
+      <div v-if="rosterExportResult" class="roster-export-banner">
+        <span>
+          已导出：<strong>{{ rosterExportResult.fileName }}</strong>（打印版 {{ rosterExportResult.pageCount }} 页 + 连续明细表，共 {{ rosterExportResult.rowCount }} 人）
+        </span>
+        <el-button size="small" type="primary" link @click="openExportedFile(rosterExportResult.filePath)">
+          打开 Excel
+        </el-button>
+      </div>
+
+      <div v-if="rosterTable" class="roster-summary-strip">
+        <strong>{{ rosterTable.rosterTitle }}</strong>
+        <span>共 <b>{{ rosterTable.rowCount }}</b> 人（序号 1–{{ rosterTable.rowCount }} 连续显示）</span>
+        <span>月增资合计：<b>{{ fmtRosterNum(rosterTable.totalMonthlyDelta) }}</b> 元</span>
+        <span v-if="rosterTable.totalBackpayAmount > 0">补发合计：<b>{{ fmtRosterNum(rosterTable.totalBackpayAmount) }}</b> 元</span>
+      </div>
+
+      <el-table
+        v-if="rosterTable"
+        :data="rosterTable.rows"
+        border
+        stripe
+        size="small"
+        height="calc(100vh - 255px)"
+        class="roster-table"
+      >
+        <el-table-column prop="seq" label="序号" width="54" align="center" fixed />
+        <el-table-column prop="personCode" label="编号" width="68" align="center" fixed />
+        <el-table-column prop="name" label="姓名" width="76" align="center" fixed />
+        <el-table-column prop="gender" label="性别" width="48" align="center" />
+        <el-table-column prop="workStartYm" label="工作时间" width="84" align="center" />
+        <el-table-column v-if="rosterTable.rosterKind !== 'new_hire_grade'" prop="workingYears" label="工作年限" width="72" align="center" />
+        <el-table-column prop="schoolingYears" label="应计学龄" width="72" align="center" />
+        <el-table-column prop="education" label="最高学历" width="82" align="center" />
+
+        <el-table-column label="变动前工资" align="center">
+          <el-table-column label="小计" width="68" align="right">
+            <template #default="{ row }">{{ fmtRosterNum(row.beforeSubtotal) }}</template>
+          </el-table-column>
+          <el-table-column v-if="rosterTable.rosterKind !== 'annual_promotion'" prop="beforePostLevel" label="岗位" width="82" align="center" />
+          <el-table-column label="岗位工资" width="74" align="right">
+            <template #default="{ row }">{{ fmtRosterNum(row.beforePostSalary) }}</template>
+          </el-table-column>
+          <el-table-column prop="beforeGradeLevel" label="薪级" width="58" align="center" />
+          <el-table-column label="薪级工资" width="74" align="right">
+            <template #default="{ row }">{{ fmtRosterNum(row.beforeGradeSalary) }}</template>
+          </el-table-column>
+          <el-table-column v-if="rosterTable.rosterKind === 'annual_promotion'" label="教护津贴" width="70" align="right">
+            <template #default="{ row }">{{ fmtRosterNum(row.beforeTeachingAllowance) }}</template>
+          </el-table-column>
+          <el-table-column label="义教津贴" width="74" align="right">
+            <template #default="{ row }">{{ fmtRosterNum(row.beforePostAllowance) }}</template>
+          </el-table-column>
+          <el-table-column label="义教补贴" width="74" align="right">
+            <template #default="{ row }">{{ fmtRosterNum(row.beforeLivingAllowance) }}</template>
+          </el-table-column>
+        </el-table-column>
+
+        <el-table-column label="变动后工资" align="center">
+          <el-table-column label="小计" width="68" align="right">
+            <template #default="{ row }">{{ fmtRosterNum(row.afterSubtotal) }}</template>
+          </el-table-column>
+          <el-table-column v-if="rosterTable.rosterKind !== 'annual_promotion'" prop="afterPostLevel" label="岗位" width="82" align="center" />
+          <el-table-column label="岗位工资" width="74" align="right">
+            <template #default="{ row }">{{ fmtRosterNum(row.afterPostSalary) }}</template>
+          </el-table-column>
+          <el-table-column prop="afterGradeLevel" label="薪级" width="58" align="center" />
+          <el-table-column label="薪级工资" width="74" align="right">
+            <template #default="{ row }">{{ fmtRosterNum(row.afterGradeSalary) }}</template>
+          </el-table-column>
+          <el-table-column v-if="rosterTable.rosterKind === 'annual_promotion'" label="教护津贴" width="70" align="right">
+            <template #default="{ row }">{{ fmtRosterNum(row.afterTeachingAllowance) }}</template>
+          </el-table-column>
+          <el-table-column label="义教津贴" width="74" align="right">
+            <template #default="{ row }">{{ fmtRosterNum(row.afterPostAllowance) }}</template>
+          </el-table-column>
+          <el-table-column label="义教补贴" width="74" align="right">
+            <template #default="{ row }">{{ fmtRosterNum(row.afterLivingAllowance) }}</template>
+          </el-table-column>
+        </el-table-column>
+
+        <el-table-column label="月增资额" width="74" align="right">
+          <template #default="{ row }">
+            <strong class="roster-delta">{{ fmtRosterNum(row.monthlyDelta) }}</strong>
+          </template>
+        </el-table-column>
+        <el-table-column prop="effectiveYm" label="起薪年月" width="82" align="center" />
+        <el-table-column label="补发月数" width="66" align="center">
+          <template #default="{ row }">{{ row.backpayMonths ?? '--' }}</template>
+        </el-table-column>
+        <el-table-column label="补发金额" width="76" align="right">
+          <template #default="{ row }">{{ fmtRosterNum(row.backpayAmount) }}</template>
+        </el-table-column>
+        <el-table-column label="来源页" width="84" align="center" fixed="right">
+          <template #default="{ row }">
+            <el-button
+              size="small"
+              type="primary"
+              link
+              @click="jumpToArchiveRow((row as ArchiveRosterRowItem).batchId, (row as ArchiveRosterRowItem).pageId, (row as ArchiveRosterRowItem).rowId)"
+            >
+              第{{ row.pageNo }}页原图
+            </el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+    </div>
+
+    <!-- 视图 1.6：按人查档（跨全部年份/批次查找此人的所有档案图片） -->
+    <div v-else-if="activeTab === 'person'" class="person-search-panel">
+      <div class="person-search-bar">
+        <el-input
+          v-model="personSearchKeyword"
+          size="small"
+          clearable
+          placeholder="输入教职工姓名、人员编号或身份证后 4 位，跨全年度查找所有档案图片"
+          style="width: 380px"
+          @keyup.enter="searchPersonArchiveAction"
+        />
+        <el-button size="small" type="primary" :loading="personSearchLoading" @click="searchPersonArchiveAction">
+          查找全部档案
+        </el-button>
+        <span v-if="personSearchExecuted" class="person-search-count">
+          共找到 <b>{{ personRecords.length }}</b> 条历年档案记录
+        </span>
+      </div>
+
+      <div class="person-search-body">
+        <div class="person-record-list" v-loading="personSearchLoading">
+          <el-empty
+            v-if="!personSearchExecuted"
+            description="输入姓名或编号后点击「查找全部档案」"
+            :image-size="64"
+          />
+          <el-empty
+            v-else-if="personRecords.length === 0"
+            description="未找到匹配的已识别档案记录"
+            :image-size="64"
+          />
+          <div
+            v-for="rec in personRecords"
+            :key="`${rec.pageId}:${rec.rowId}`"
+            class="person-record-card"
+            :class="{ active: activePersonRecord?.rowId === rec.rowId && activePersonRecord?.pageId === rec.pageId }"
+            @click="selectPersonArchiveRecord(rec)"
+          >
+            <div class="person-record-head">
+              <span class="person-record-year">{{ rec.archiveYear }}年</span>
+              <span class="person-record-title">{{ rec.batchTitle }}</span>
+              <span class="person-record-page">第 {{ rec.pageNo }} 页</span>
+            </div>
+            <div class="person-record-meta">
+              <strong>{{ rec.name }}</strong>
+              <span v-if="rec.personCode">编号 {{ rec.personCode }}</span>
+              <span v-if="rec.identityLast4">尾号 {{ rec.identityLast4 }}</span>
+              <span v-if="rec.effectiveYm">起薪 {{ rec.effectiveYm }}</span>
+              <span v-if="rec.monthlyDelta !== null" class="person-record-delta">
+                月增资 {{ fmtRosterNum(rec.monthlyDelta) }} 元
+              </span>
+            </div>
+            <div v-if="rec.beforePostLevel || rec.afterPostLevel || rec.changeSummary" class="person-record-summary">
+              <span v-if="rec.beforePostLevel && rec.afterPostLevel && rec.beforePostLevel !== rec.afterPostLevel">
+                {{ rec.beforePostLevel }} → {{ rec.afterPostLevel }}
+              </span>
+              <span v-else>{{ rec.changeSummary }}</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="person-preview-pane" v-loading="personPreviewLoading">
+          <div v-if="activePersonRecord" class="person-preview-header">
+            <span>
+              <strong>{{ activePersonRecord.name }}</strong> · {{ activePersonRecord.archiveYear }}年 ·
+              {{ activePersonRecord.batchTitle }}（第 {{ activePersonRecord.pageNo }} 页）
+            </span>
+            <el-button
+              size="small"
+              type="primary"
+              plain
+              @click="jumpToArchiveRow(activePersonRecord.batchId, activePersonRecord.pageId, activePersonRecord.rowId)"
+            >
+              定位到核对页（看高亮与教师遮罩）
+            </el-button>
+          </div>
+          <div v-if="personPreviewUrl" class="person-preview-img-wrap">
+            <img :src="personPreviewUrl" class="person-preview-img" alt="档案原图" />
+          </div>
+          <el-empty v-else description="点击左侧任意档案记录预览原图" :image-size="64" />
+        </div>
+      </div>
+    </div>
 
     <!-- 视图 2：批次问题汇总 -->
     <div v-else-if="activeTab === 'issues'" class="issues-panel" v-loading="issueActionBusy">
@@ -3450,5 +3877,164 @@ onBeforeUnmount(() => {
 .zoom-img {
   max-width: 100%;
   height: auto;
+}
+.roster-panel,
+.person-search-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  height: calc(100vh - 110px);
+  overflow: hidden;
+}
+.roster-toolbar,
+.person-search-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.person-search-bar {
+  justify-content: flex-start;
+}
+.roster-filters {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.roster-export-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 12px;
+  border-radius: 6px;
+  background: #f0fdf4;
+  border: 1px solid #bbf7d0;
+  color: #166534;
+  font-size: 12px;
+}
+.roster-summary-strip {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 6px 12px;
+  border-radius: 6px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  font-size: 12px;
+  color: #334155;
+}
+.roster-delta {
+  color: #047857;
+}
+.person-search-count {
+  font-size: 12px;
+  color: #475569;
+}
+.person-search-body {
+  display: grid;
+  grid-template-columns: 360px 1fr;
+  gap: 12px;
+  flex: 1;
+  min-height: 0;
+}
+.person-record-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+.person-record-card {
+  padding: 10px 12px;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  background: #ffffff;
+  cursor: pointer;
+  transition: border-color 0.15s, background-color 0.15s;
+}
+.person-record-card:hover {
+  border-color: #93c5fd;
+  background: #f8fafc;
+}
+.person-record-card.active {
+  border-color: #2563eb;
+  background: #eff6ff;
+}
+.person-record-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  margin-bottom: 4px;
+}
+.person-record-year {
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: #dbeafe;
+  color: #1d4ed8;
+  font-weight: 600;
+}
+.person-record-title {
+  flex: 1;
+  color: #0f172a;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.person-record-page {
+  color: #64748b;
+  flex-shrink: 0;
+}
+.person-record-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: #475569;
+}
+.person-record-delta {
+  color: #047857;
+  font-weight: 600;
+}
+.person-record-summary {
+  margin-top: 4px;
+  font-size: 12px;
+  color: #64748b;
+}
+.person-preview-pane {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  background: #f8fafc;
+  min-height: 0;
+  overflow: hidden;
+}
+.person-preview-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  border-bottom: 1px solid #e2e8f0;
+  background: #ffffff;
+  font-size: 13px;
+}
+.person-preview-img-wrap {
+  flex: 1;
+  overflow: auto;
+  padding: 10px;
+  text-align: center;
+}
+.person-preview-img {
+  max-width: 100%;
+  height: auto;
+  border-radius: 4px;
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.12);
 }
 </style>

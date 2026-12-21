@@ -875,7 +875,19 @@ const salaryApi = {
     exportPublishPackage: (
       batchId: string
     ): Promise<import('@shared/archiveTypes').ArchiveExportPublishPackageResult> =>
-      ipcRenderer.invoke('payroll-archive:export-publish-package', batchId)
+      ipcRenderer.invoke('payroll-archive:export-publish-package', batchId),
+    getRosterTable: (
+      query?: import('@shared/archiveTypes').ArchiveRosterTableQuery
+    ): Promise<import('@shared/archiveTypes').ArchiveRosterTableResult> =>
+      ipcRenderer.invoke('payroll-archive:roster-table', query),
+    exportRosterExcel: (
+      query?: import('@shared/archiveTypes').ArchiveRosterTableQuery
+    ): Promise<import('@shared/archiveTypes').ArchiveRosterExportResult> =>
+      ipcRenderer.invoke('payroll-archive:export-roster-excel', query),
+    searchPersonRecords: (
+      query: string
+    ): Promise<import('@shared/archiveTypes').ArchivePersonRecordsResult> =>
+      ipcRenderer.invoke('payroll-archive:person-records', query)
   },
   personnelBudget: {
     detectFiles: (): Promise<import('@shared/personnelBudgetTypes').DetectedBudgetFilesResult> =>

@@ -715,3 +715,119 @@ export type ArchiveStageImportFolderResult = {
   stagedExcelPaths: string[]
   stagedImagePaths: string[]
 }
+
+export type ArchiveRosterKind = 'title_change' | 'annual_promotion' | 'new_hire_grade'
+
+export type ArchiveRosterTableQuery = {
+  year?: number | null
+  changeType?: ArchiveBatchChangeType | '' | 'all'
+  batchId?: string
+  keyword?: string
+}
+
+export type ArchiveRosterRowItem = {
+  seq: number
+  batchId: string
+  batchTitle: string
+  archiveYear: number
+  changeType: ArchiveBatchChangeType | ''
+  rosterKind: ArchiveRosterKind
+  pageId: string
+  pageNo: number
+  rowId: string
+  rowIndex: number
+  personCode: string
+  name: string
+  gender: string
+  workStartYm: string
+  workingYears: string
+  schoolingYears: string
+  education: string
+  beforeSubtotal: number | null
+  beforePostLevel: string
+  beforePostSalary: number | null
+  beforeGradeLevel: string
+  beforeGradeSalary: number | null
+  beforeTeachingAllowance: number | null
+  beforePostAllowance: number | null
+  beforeLivingAllowance: number | null
+  afterSubtotal: number | null
+  afterPostLevel: string
+  afterPostSalary: number | null
+  afterGradeLevel: string
+  afterGradeSalary: number | null
+  afterTeachingAllowance: number | null
+  afterPostAllowance: number | null
+  afterLivingAllowance: number | null
+  monthlyDelta: number | null
+  effectiveYm: string
+  backpayMonths: number | null
+  backpayAmount: number | null
+  matchStatus: ArchiveRowMatchStatus
+}
+
+export type ArchiveRosterTotals = {
+  beforeSubtotal: number
+  beforePostSalary: number
+  beforeGradeSalary: number
+  beforeTeachingAllowance: number
+  beforePostAllowance: number
+  beforeLivingAllowance: number
+  afterSubtotal: number
+  afterPostSalary: number
+  afterGradeSalary: number
+  afterTeachingAllowance: number
+  afterPostAllowance: number
+  afterLivingAllowance: number
+  monthlyDelta: number
+  backpayAmount: number
+}
+
+export type ArchiveRosterTableResult = {
+  unitDisplay: string
+  rosterKind: ArchiveRosterKind
+  rosterTitle: string
+  archiveYear: number | null
+  approvalText: string
+  batchCount: number
+  rowCount: number
+  totalMonthlyDelta: number
+  totalBackpayAmount: number
+  totals: ArchiveRosterTotals
+  rows: ArchiveRosterRowItem[]
+}
+
+export type ArchiveRosterExportResult = {
+  filePath: string
+  fileName: string
+  rowCount: number
+  pageCount: number
+  rosterTitle: string
+}
+
+export type ArchivePersonRecordItem = {
+  batchId: string
+  batchTitle: string
+  archiveYear: number
+  changeType: ArchiveBatchChangeType | ''
+  pageId: string
+  pageNo: number
+  fileId: string
+  rowId: string
+  rowIndex: number
+  name: string
+  personCode: string
+  identityLast4: string
+  effectiveYm: string
+  beforePostLevel: string
+  afterPostLevel: string
+  monthlyDelta: number | null
+  changeSummary: string
+  matchStatus: ArchiveRowMatchStatus
+}
+
+export type ArchivePersonRecordsResult = {
+  query: string
+  totalCount: number
+  records: ArchivePersonRecordItem[]
+}
