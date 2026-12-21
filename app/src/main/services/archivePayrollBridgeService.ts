@@ -163,6 +163,8 @@ export function extractArchiveBatchForPayroll(
         ...(s.workStartYm || row.structured?.workStartMonth
           ? { workStartYm: s.workStartYm || row.structured?.workStartMonth }
           : {}),
+        ...(s.beforePostLevel ? { beforePostLevel: s.beforePostLevel } : {}),
+        ...(s.afterPostLevel ? { afterPostLevel: s.afterPostLevel } : {}),
         effectiveYm: s.effectiveYm || `${meta.archiveYear}-01`,
         before,
         after,
@@ -421,6 +423,8 @@ export function extractBriefRecordsFromArchiveBatches(
     appointmentIsEffectiveYm?: boolean
     prePromotionPostAllowance?: number
     janPostAllowance?: number
+    beforePostLevel?: string
+    afterPostLevel?: string
     amounts: Record<string, number>
   }>
   summaries: ArchiveBatchPayrollSummary[]
@@ -439,6 +443,8 @@ export function extractBriefRecordsFromArchiveBatches(
       appointmentIsEffectiveYm?: boolean
       prePromotionPostAllowance?: number
       janPostAllowance?: number
+      beforePostLevel?: string
+      afterPostLevel?: string
       amounts: Record<string, number>
     }
   >()
@@ -491,6 +497,14 @@ export function extractBriefRecordsFromArchiveBatches(
         afterPostAllow > 0
           ? afterPostAllow
           : existing?.janPostAllowance
+      const nextBeforePostLevel =
+        isMidYearPostChange && entry.beforePostLevel
+          ? entry.beforePostLevel
+          : existing?.beforePostLevel || entry.beforePostLevel
+      const nextAfterPostLevel =
+        isMidYearPostChange && entry.afterPostLevel
+          ? entry.afterPostLevel
+          : entry.afterPostLevel || existing?.afterPostLevel
       byIdentity.set(key, {
         rowNumber: existing?.rowNumber ?? seq++,
         personCode: entry.personCode || existing?.personCode || '',
@@ -502,6 +516,8 @@ export function extractBriefRecordsFromArchiveBatches(
           ? { prePromotionPostAllowance: nextPrePromotionPostAllowance }
           : {}),
         ...(nextJanPostAllowance !== undefined ? { janPostAllowance: nextJanPostAllowance } : {}),
+        ...(nextBeforePostLevel ? { beforePostLevel: nextBeforePostLevel } : {}),
+        ...(nextAfterPostLevel ? { afterPostLevel: nextAfterPostLevel } : {}),
         amounts: nextAmounts
       })
     }

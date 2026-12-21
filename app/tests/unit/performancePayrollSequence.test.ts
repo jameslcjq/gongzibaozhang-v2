@@ -204,11 +204,11 @@ describe('绩效工资表序号与基础口径', () => {
     expect(dataRows[1][1]).toBe('')
     expect(dataRows[1][6]).toBe(972)
     expect(dataRows[1][10]).toBe(8)
-    // 乙：2026-12 任职 → 2027-01 执行，本年按原标准 882 发满 12 月
+    // 乙：2026-12 任职 → 2027-01 执行，本年按原标准 882 发满 12 月，主表不写备注
     expect(dataRows[2][1]).toBe('次年执行乙')
     expect(dataRows[2][6]).toBe(882)
     expect(dataRows[2][10]).toBe(12)
-    expect(String(dataRows[2][12])).toContain('次月(2027-01)起执行新标准')
+    expect(String(dataRows[2][12] ?? '')).toBe('')
     // 丙：2025-12 任职 → 2026-01 起执行，本年按新标准 972 发满 12 月
     expect(dataRows[3][1]).toBe('年初生效丙')
     expect(dataRows[3][6]).toBe(972)
@@ -532,5 +532,55 @@ describe('绩效工资表序号与基础口径', () => {
       ['赵丽', 882, 2],
       ['', 934, 10]
     ])
+    // 校验备注含专技等级格式
+    expect(rows[0][12]).toBe('2026.03由专技10级晋升为专技9级，基础性绩效1-2月填专技10级标准，3-12月填专技9级标准')
+    expect(rows[2][12]).toBe('2026.03由专技10级晋升为专技9级，基础性绩效1-2月填专技10级标准，3-12月填专技9级标准')
+  })
+
+  it('次年执行(如2027-01起薪)主表不写备注，年中晋级按专技等级输出规范备注', () => {
+    const first = dataset(2025, 12, [
+      { name: '沈少峰', idCard: '321322198501010011', jobSalary: 3333, salaryLevel: 1800, postAllowance: 1024, livingAllowance: 985, departmentSequence: 1 },
+      { name: '许堂娥', idCard: '321322199108291825', jobSalary: 2404, salaryLevel: 1028, postAllowance: 882, livingAllowance: 985, departmentSequence: 2 }
+    ])
+    const second = dataset(2026, 12, [
+      { name: '沈少峰', idCard: '321322198501010011', jobSalary: 3586, salaryLevel: 1900, postAllowance: 1076, livingAllowance: 985, departmentSequence: 1 },
+      { name: '许堂娥', idCard: '321322199108291825', jobSalary: 2651, salaryLevel: 1106, postAllowance: 934, livingAllowance: 985, departmentSequence: 2 }
+    ])
+
+    const result = generatePerformancePayroll({
+      unitName: '测试中学',
+      first,
+      second,
+      targetYear: 2026,
+      briefRecords: [
+        {
+          rowNumber: 1,
+          personCode: '0001',
+          name: '沈少峰',
+          workStartYm: '2008-09',
+          appointmentYm: '2026-02',
+          appointmentIsEffectiveYm: true,
+          beforePostLevel: '专技7级',
+          afterPostLevel: '专技6级',
+          amounts: { 岗位工资: 3586, 薪级工资: 1900, 岗位津贴: 1076, 生活补贴: 985 }
+        },
+        {
+          rowNumber: 2,
+          personCode: '0002',
+          name: '许堂娥',
+          workStartYm: '2015-09',
+          appointmentYm: '2027-01',
+          appointmentIsEffectiveYm: true,
+          beforePostLevel: '专技10级',
+          afterPostLevel: '专技9级',
+          amounts: { 岗位工资: 2651, 薪级工资: 1106, 岗位津贴: 934, 生活补贴: 985 }
+        }
+      ]
+    })
+    const rows = readSheet(result.filePath).slice(1, -1)
+
+    expect(rows[0][12]).toBe('2026.02由专技7级晋升为专技6级，基础性绩效1月填专技7级标准，2-12月填专技6级标准')
+    expect(rows[2][1]).toBe('许堂娥')
+    expect(rows[2][12]).toBe('')
   })
 })

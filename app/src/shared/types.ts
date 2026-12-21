@@ -526,6 +526,10 @@ export type PerformancePayrollGenerateInput = {
     prePromotionPostAllowance?: number
     /** 当年1月年度晋级/满年头后的岗位津贴标准（用于1月先涨、年中再涨场景）。 */
     janPostAllowance?: number
+    /** 变动前岗位等级（如 专技7级 / 专技10级 / 见习期）。 */
+    beforePostLevel?: string
+    /** 变动后岗位等级（如 专技6级 / 专技9级）。 */
+    afterPostLevel?: string
     amounts: Record<string, number>
   }>
   /** 可选：官方《奖励性绩效工资计算过渡表》.xlsx 模板路径，套用并保留原样表与签字说明。 */

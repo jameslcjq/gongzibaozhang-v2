@@ -18,6 +18,13 @@ import {
 import { isEligiblePerformanceSalaryRecord } from '../../shared/performancePayrollEligibility'
 import { parseSalaryBrief } from '../../shared/salaryBrief'
 import { compareYm, isValidYm, nextMonth } from '../../shared/salaryAdjustmentBackpay'
+import {
+  OFFICIAL_BASIC_SALARY_STANDARDS,
+  OFFICIAL_PROBATION_SALARIES,
+  applyRaiseTenPercent,
+  inferStandardVersionByYm,
+  normalizeOfficialPostLevel
+} from '../../shared/officialSalaryStandards'
 import type {
   IntegratedHistorySalaryDataset,
   IntegratedHistorySalaryPeriod,
@@ -161,6 +168,8 @@ export async function generatePerformancePayrollFromHistory(
           workStartYm: prev.workStartYm || rec.workStartYm,
           prePromotionPostAllowance: rec.prePromotionPostAllowance ?? prev.prePromotionPostAllowance,
           janPostAllowance: rec.janPostAllowance ?? prev.janPostAllowance,
+          beforePostLevel: rec.beforePostLevel || prev.beforePostLevel,
+          afterPostLevel: rec.afterPostLevel || prev.afterPostLevel,
           amounts: { ...rec.amounts, ...prev.amounts }
         })
       }
@@ -227,14 +236,18 @@ async function readBriefRecordsFromFile(briefPath: string): Promise<BriefLiteRec
   if (!sheet) throw new Error('调资简表是空的')
   const aoa = XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1, defval: '', raw: true })
   const parsed = parseSalaryBrief(aoa)
-  return parsed.records.map((rec) => ({
-    rowNumber: rec.rowNumber,
-    personCode: rec.personCode,
-    name: rec.name,
-    workStartYm: rec.workStartYm,
-    appointmentYm: rec.appointmentYm,
-    amounts: rec.amounts
-  }))
+  return parsed.records.map((rec) => {
+    const normRank = normalizeOfficialPostLevel(rec.rank) || text(rec.rank)
+    return {
+      rowNumber: rec.rowNumber,
+      personCode: rec.personCode,
+      name: rec.name,
+      workStartYm: rec.workStartYm,
+      appointmentYm: rec.appointmentYm,
+      ...(normRank ? { afterPostLevel: normRank } : {}),
+      amounts: rec.amounts
+    }
+  })
 }
 
 /** 绩效工资只读取已经同步的本地历史工资信息表。 */
@@ -454,12 +467,9 @@ function buildPerformancePlan(
 
       if (jobChanged && isValidYm(bRec.appointmentYm)) {
         const effYm = bRec.appointmentIsEffectiveYm ? bRec.appointmentYm : nextMonth(bRec.appointmentYm)
-        const changeVerb = bRec.appointmentIsEffectiveYm
-          ? `${bRec.appointmentYm}起薪`
-          : `${bRec.appointmentYm}任职（${effYm}起执行）`
         if (compareYm(effYm, yearEndYm) > 0) {
           normalCount += 1
-          const remark = bRec.appointmentIsEffectiveYm
+          const diffDesc = bRec.appointmentIsEffectiveYm
             ? `${bRec.appointmentYm}起薪，次年(${effYm})起执行新标准，本年按原标准`
             : `${bRec.appointmentYm}任职，次月(${effYm})起执行新标准，本年按原标准`
           groups.push({
@@ -477,7 +487,7 @@ function buildPerformancePlan(
                 postAllowance: postOld,
                 livingAllowance: livingNew,
                 months: 12,
-                remark
+                remark: ''
               })
             ]
           })
@@ -487,7 +497,7 @@ function buildPerformancePlan(
             idCard: first.idCard,
             briefName: bRec.name,
             appointmentYm: bRec.appointmentYm,
-            description: remark
+            description: diffDesc
           })
         } else if (compareYm(effYm, yearStartYm) <= 0) {
           normalCount += 1
@@ -515,7 +525,16 @@ function buildPerformancePlan(
           const effMonth = Number(effYm.slice(5, 7))
           const oldMonths = effMonth - 1
           const newMonths = 12 - oldMonths
-          const remark = `${changeVerb}，${formatMonthRange(1, oldMonths)}按原标准，${formatMonthRange(oldMonths + 1, 12)}按新标准`
+          const remark = buildMidYearPromoRemark({
+            effYm,
+            oldMonths,
+            firstJobSalary: first.jobSalary,
+            firstPostAllowance: first.postAllowance,
+            newJobSalary: briefJob,
+            beforePostLevel: bRec.beforePostLevel,
+            afterPostLevel: bRec.afterPostLevel,
+            targetYear
+          })
           groups.push({
             sortSequence: first.departmentSequence,
             briefRowNumber: bRec.rowNumber,
@@ -1673,6 +1692,76 @@ function normalizeDataset(
 
 function formatMonthRange(m1: number, m2: number): string {
   return m1 === m2 ? `${m1}月` : `${m1}-${m2}月`
+}
+
+function normalizePostLevelLabel(raw?: string): string {
+  const s = text(raw)
+  if (!s) return ''
+  const norm = normalizeOfficialPostLevel(s)
+  if (norm === '见习试用') return '见习期'
+  return norm || s
+}
+
+/** 按官方标准岗位工资金额反推岗位等级（优先当年标准版本，兜底相邻版本），用于无花名册时的备注补全。 */
+function inferOfficialPostLevelBySalary(salary: number, targetYear?: number): string {
+  const rounded = Math.round(salary)
+  if (!Number.isFinite(rounded) || rounded <= 0) return ''
+  const primaryVer = inferStandardVersionByYm(undefined, targetYear)
+  const versions = Array.from(new Set([primaryVer, '2024', '2021', '2018'] as const))
+  for (const ver of versions) {
+    if ((ver === '2024' || ver === '2021') && OFFICIAL_PROBATION_SALARIES[ver].includes(rounded)) {
+      return '见习期'
+    }
+    const std = OFFICIAL_BASIC_SALARY_STANDARDS[ver]
+    for (const [level, val] of Object.entries(std.compulsory.posts)) {
+      if (val === rounded) return level
+    }
+    for (const [level, val] of Object.entries(std.tech.posts)) {
+      if (val === rounded || applyRaiseTenPercent(val) === rounded) return level
+    }
+    for (const [level, val] of Object.entries(std.mgmt.posts)) {
+      if (val === rounded || applyRaiseTenPercent(val) === rounded) return level
+    }
+    for (const [level, val] of Object.entries(std.worker.posts)) {
+      if (val === rounded || applyRaiseTenPercent(val) === rounded) return level
+    }
+  }
+  return ''
+}
+
+function buildMidYearPromoRemark(params: {
+  effYm: string
+  oldMonths: number
+  firstJobSalary: number
+  firstPostAllowance: number
+  newJobSalary: number
+  beforePostLevel?: string
+  afterPostLevel?: string
+  targetYear: number
+}): string {
+  const effYmDot = params.effYm.replace('-', '.')
+  const range1 = formatMonthRange(1, params.oldMonths)
+  const range2 = formatMonthRange(params.oldMonths + 1, 12)
+  const oldLevel =
+    normalizePostLevelLabel(params.beforePostLevel) ||
+    inferOfficialPostLevelBySalary(params.firstJobSalary, params.targetYear)
+  const newLevel =
+    normalizePostLevelLabel(params.afterPostLevel) ||
+    inferOfficialPostLevelBySalary(params.newJobSalary, params.targetYear)
+  const isProbation =
+    oldLevel === '见习期' ||
+    Math.abs(params.firstPostAllowance - 578) < 0.01 ||
+    Math.abs(params.firstJobSalary - 2398) < 0.01
+  if (isProbation) {
+    if (newLevel && newLevel !== '见习期') {
+      return `${effYmDot}见习转正定级为${newLevel}，基础性绩效${range1}填见习期标准，${range2}填${newLevel}标准`
+    }
+    return `${effYmDot}见习转正定级，基础性绩效${range1}填见习期标准，${range2}填转正后标准`
+  }
+  if (oldLevel && newLevel && oldLevel !== newLevel) {
+    return `${effYmDot}由${oldLevel}晋升为${newLevel}，基础性绩效${range1}填${oldLevel}标准，${range2}填${newLevel}标准`
+  }
+  return `${effYmDot}晋升，基础性绩效${range1}按原标准，${range2}按新标准`
 }
 
 function periodLabel(period: { year: number; month: number }): string {
