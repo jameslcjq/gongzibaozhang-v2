@@ -38,6 +38,20 @@ function inferRosterKind(changeType: ArchiveBatchChangeType | '', title: string)
   return 'title_change'
 }
 
+/** 结合人工分类与批次标题推断变动类型，避免未手工打标的自动导入批次在按类型筛选时全部被滤空。 */
+export function inferBatchChangeType(
+  changeType: ArchiveBatchChangeType | '',
+  title: string
+): ArchiveBatchChangeType {
+  if (changeType) return changeType
+  const kind = inferRosterKind('', title)
+  if (kind === 'new_hire_grade') return 'probation_regular'
+  if (kind === 'annual_promotion') return 'grade_promotion'
+  if (/调标|工资标准/.test(title)) return 'salary_standard'
+  if (/职称|聘任|岗位|晋升/.test(title)) return 'post_appointment'
+  return 'other'
+}
+
 export function rosterKindTitle(kind: ArchiveRosterKind): string {
   if (kind === 'annual_promotion') return '事业单位工作人员每年一次晋级花名册'
   if (kind === 'new_hire_grade') return '事业单位新参加工作人员工资定级花名册'
@@ -125,7 +139,9 @@ export function queryArchiveRosterTable(
     .filter((b) => {
       if (cleanBatchId) return b.batchId === cleanBatchId
       if (filterYear !== null && b.archiveYear !== filterYear) return false
-      if (filterType && b.changeType !== filterType) return false
+      if (filterType && inferBatchChangeType(b.changeType, b.title || b.batchId) !== filterType) {
+        return false
+      }
       return true
     })
     .sort((a, b) => a.archiveYear - b.archiveYear || a.batchId.localeCompare(b.batchId))

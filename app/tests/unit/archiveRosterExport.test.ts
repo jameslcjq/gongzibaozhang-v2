@@ -4,7 +4,7 @@ vi.mock('../../src/main/config/paths', () => ({
   getUniqueDataOutputPath: (fileName: string) => fileName
 }))
 
-import { buildArchiveRosterWorkbook, rosterKindTitle } from '../../src/main/services/archiveRosterExportService'
+import { buildArchiveRosterWorkbook, inferBatchChangeType, rosterKindTitle } from '../../src/main/services/archiveRosterExportService'
 import type { ArchiveRosterRowItem, ArchiveRosterTableResult } from '../../src/shared/archiveTypes'
 
 function makeRow(seq: number, kind: ArchiveRosterRowItem['rosterKind']): ArchiveRosterRowItem {
@@ -123,5 +123,13 @@ describe('工资档案电子花名册 Excel 双 Sheet 导出', () => {
     expect(newHireWs.getCell('F9').value).toBe('应计\n学龄')
     expect(newHireWs.getCell('H10').value).toBe('小\n计')
     expect((newHireWs.getCell('H24').value as { formula?: string }).formula).toBe('SUM(H14:H23)')
+  })
+
+  it('未手工打标的自动导入批次可按标题准确推断变动类型，筛选具体类型不为空', () => {
+    expect(inferBatchChangeType('', '2026年每年一次晋级花名册')).toBe('grade_promotion')
+    expect(inferBatchChangeType('', '2026事业单位专技人员职称等级变动花名册')).toBe('post_appointment')
+    expect(inferBatchChangeType('', '事业单位新参加工作人员工资定级花名册')).toBe('probation_regular')
+    expect(inferBatchChangeType('', '2024年调整工资标准')).toBe('salary_standard')
+    expect(inferBatchChangeType('post_appointment', '任意自定义标题')).toBe('post_appointment')
   })
 })

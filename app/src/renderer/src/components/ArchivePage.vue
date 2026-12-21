@@ -49,9 +49,11 @@ const canViewOriginal = computed(() => hasPerm('archive.view_original'))
 const canReview = computed(() => hasPerm('archive.review'))
 const canExport = computed(() => hasPerm('archive.export'))
 
-const activeTab = ref<'workspace' | 'roster' | 'person' | 'issues' | 'backup'>('workspace')
+const activeTab = ref<'workspace' | 'person' | 'issues' | 'backup'>('workspace')
+/** 工资档案主视图内子模式：默认连续明细（全校连续花名册），可一键切到逐页原图核对与发布。 */
+const archiveViewMode = ref<'roster' | 'pages'>('roster')
 
-// 电子花名册（连续不分页）
+// 工资档案连续明细（原电子花名册，不按每页 10 行分页）
 const rosterYear = ref<'all' | number>('all')
 const rosterChangeType = ref<'all' | ArchiveBatchChangeType>('all')
 const rosterBatchId = ref('')
@@ -60,6 +62,58 @@ const rosterLoading = ref(false)
 const rosterExporting = ref(false)
 const rosterTable = ref<ArchiveRosterTableResult | null>(null)
 const rosterExportResult = ref<ArchiveRosterExportResult | null>(null)
+
+// 点击人员行悬浮显示原图工资信息切片
+type SlicePreviewState = {
+  visible: boolean
+  loading: boolean
+  showFullPage: boolean
+  error: string
+  sliceUrl: string
+  fullPageUrl: string
+  batchId: string
+  batchTitle: string
+  pageId: string
+  pageNo: number
+  rowId: string
+  name: string
+  personCode: string
+  effectiveYm: string
+  monthlyDelta: number | null
+}
+const slicePreview = ref<SlicePreviewState>({
+  visible: false,
+  loading: false,
+  showFullPage: false,
+  error: '',
+  sliceUrl: '',
+  fullPageUrl: '',
+  batchId: '',
+  batchTitle: '',
+  pageId: '',
+  pageNo: 0,
+  rowId: '',
+  name: '',
+  personCode: '',
+  effectiveYm: '',
+  monthlyDelta: null
+})
+const pageSliceCache = new Map<
+  string,
+  { fullPageUrl: string; img: HTMLImageElement; layout: ArchivePageWhitelistMaskLayout | null }
+>()
+
+function inferClientBatchChangeType(
+  changeType: ArchiveBatchChangeType | '' | undefined,
+  title: string
+): ArchiveBatchChangeType {
+  if (changeType) return changeType
+  if (/定级|见习|转正/.test(title)) return 'probation_regular'
+  if (/每年一次晋级|晋级|晋薪/.test(title)) return 'grade_promotion'
+  if (/调标|工资标准/.test(title)) return 'salary_standard'
+  if (/职称|聘任|岗位|晋升/.test(title)) return 'post_appointment'
+  return 'other'
+}
 
 // 按人查档（跨全年度/批次查看个人所有档案图片）
 const personSearchKeyword = ref('')
@@ -82,7 +136,12 @@ const rosterSelectableBatches = computed<ArchiveBatchSummary[]>(() =>
   batches.value.filter((b) => {
     if (b.recognizedPageCount <= 0 || b.publishStatus === 'recalled') return false
     if (rosterYear.value !== 'all' && b.archiveYear !== rosterYear.value) return false
-    if (rosterChangeType.value !== 'all' && b.changeType !== rosterChangeType.value) return false
+    if (
+      rosterChangeType.value !== 'all' &&
+      inferClientBatchChangeType(b.changeType, b.title || b.batchId) !== rosterChangeType.value
+    ) {
+      return false
+    }
     return true
   })
 )
@@ -131,7 +190,9 @@ async function openExportedFile(filePath: string): Promise<void> {
 }
 
 async function jumpToArchiveRow(batchId: string, pageId: string, rowId: string): Promise<void> {
+  slicePreview.value.visible = false
   activeTab.value = 'workspace'
+  archiveViewMode.value = 'pages'
   activeRowId.value = rowId
   selectedPageId.value = pageId
   if (selectedBatchId.value !== batchId) {
@@ -142,6 +203,128 @@ async function jumpToArchiveRow(batchId: string, pageId: string, rowId: string):
   activeRowId.value = rowId
   await nextTick()
   await renderWhitelistMaskCanvas()
+}
+
+function jumpToPersonHistory(name: string): void {
+  slicePreview.value.visible = false
+  activeTab.value = 'person'
+  personSearchKeyword.value = name
+  void searchPersonArchiveAction()
+}
+
+function closeSlicePreview(): void {
+  slicePreview.value.visible = false
+}
+
+function buildPersonRowSliceDataUrl(
+  img: HTMLImageElement,
+  layout: ArchivePageWhitelistMaskLayout | null,
+  rowId: string
+): string {
+  if (!layout) return ''
+  const rowBox = layout.rowBoxes?.[rowId]
+  const headerBox = layout.headerBox
+  if (!rowBox || !headerBox) return ''
+  const imgW = img.naturalWidth || layout.width
+  const imgH = img.naturalHeight || layout.height
+  if (imgW <= 0 || imgH <= 0 || layout.width <= 0 || layout.height <= 0) return ''
+
+  const scaleX = imgW / layout.width
+  const scaleY = imgH / layout.height
+  const sx = Math.max(0, Math.round(Math.min(headerBox[0], rowBox[0]) * scaleX) - 6)
+  const ex = Math.min(imgW, Math.round(Math.max(headerBox[2], rowBox[2]) * scaleX) + 6)
+  const sliceW = ex - sx
+  if (sliceW <= 20) return ''
+
+  const hy0 = Math.max(0, Math.round(headerBox[1] * scaleY))
+  const hy1 = Math.min(imgH, Math.round(headerBox[3] * scaleY))
+  const headerH = Math.max(0, hy1 - hy0)
+
+  const padY = Math.max(4, Math.round(imgH * 0.004))
+  const ry0 = Math.max(0, Math.round(rowBox[1] * scaleY) - padY)
+  const ry1 = Math.min(imgH, Math.round(rowBox[3] * scaleY) + padY)
+  const rowH = Math.max(0, ry1 - ry0)
+  if (rowH <= 8) return ''
+
+  const gap = headerH > 0 ? 8 : 0
+  const canvas = document.createElement('canvas')
+  canvas.width = sliceW
+  canvas.height = headerH + gap + rowH
+  const ctx = canvas.getContext('2d')
+  if (!ctx) return ''
+
+  ctx.fillStyle = '#ffffff'
+  ctx.fillRect(0, 0, canvas.width, canvas.height)
+
+  if (headerH > 0) {
+    ctx.drawImage(img, sx, hy0, sliceW, headerH, 0, 0, sliceW, headerH)
+    ctx.fillStyle = '#e2e8f0'
+    ctx.fillRect(0, headerH, sliceW, gap)
+  }
+
+  const rowDestY = headerH + gap
+  ctx.drawImage(img, sx, ry0, sliceW, rowH, 0, rowDestY, sliceW, rowH)
+
+  ctx.strokeStyle = '#16a34a'
+  ctx.lineWidth = Math.max(2, Math.round(sliceW / 500))
+  ctx.strokeRect(1, rowDestY + 1, sliceW - 2, rowH - 2)
+
+  return canvas.toDataURL('image/png')
+}
+
+async function openRowSlicePreview(row: ArchiveRosterRowItem): Promise<void> {
+  if (!canViewOriginal.value) {
+    ElMessage.warning('当前账号无查看原件权限')
+    return
+  }
+  slicePreview.value = {
+    visible: true,
+    loading: true,
+    showFullPage: false,
+    error: '',
+    sliceUrl: '',
+    fullPageUrl: '',
+    batchId: row.batchId,
+    batchTitle: row.batchTitle,
+    pageId: row.pageId,
+    pageNo: row.pageNo,
+    rowId: row.rowId,
+    name: row.name,
+    personCode: row.personCode,
+    effectiveYm: row.effectiveYm,
+    monthlyDelta: row.monthlyDelta
+  }
+  try {
+    let cached = pageSliceCache.get(row.pageId)
+    if (!cached) {
+      const [detail, layout] = await Promise.all([
+        window.salaryApi.payrollArchive.getPageDetail(row.pageId),
+        window.salaryApi.payrollArchive.getMaskLayout(row.pageId).catch(() => null)
+      ])
+      if (!detail.page.fileId) {
+        throw new Error('该页缺少原件图片文件')
+      }
+      const preview = await window.salaryApi.payrollArchive.viewOriginal(detail.page.fileId)
+      const turn = (detail.layoutMeta?.turn ?? 0) as 0 | 1 | 2 | 3
+      const fullPageUrl = await buildOrientedImageDataUrl(preview.dataUrl, turn)
+      const img = await loadImage(fullPageUrl)
+      cached = { fullPageUrl, img, layout }
+      if (pageSliceCache.size > 16) {
+        const firstKey = pageSliceCache.keys().next().value
+        if (firstKey) pageSliceCache.delete(firstKey)
+      }
+      pageSliceCache.set(row.pageId, cached)
+    }
+    if (slicePreview.value.rowId !== row.rowId || slicePreview.value.pageId !== row.pageId) return
+    const sliceUrl = buildPersonRowSliceDataUrl(cached.img, cached.layout, row.rowId)
+    slicePreview.value.fullPageUrl = cached.fullPageUrl
+    slicePreview.value.sliceUrl = sliceUrl || cached.fullPageUrl
+    if (!sliceUrl) slicePreview.value.showFullPage = true
+  } catch (error) {
+    slicePreview.value.error = error instanceof Error ? error.message : String(error)
+  } finally {
+    slicePreview.value.loading = false
+  }
 }
 
 async function searchPersonArchiveAction(): Promise<void> {
@@ -187,12 +370,27 @@ async function selectPersonArchiveRecord(rec: ArchivePersonRecordItem): Promise<
   }
 }
 
-function openRosterTab(): void {
-  activeTab.value = 'roster'
-  if (rosterYear.value === 'all' && availableAllYears.value.length > 0) {
-    rosterYear.value = availableAllYears.value[0]
+function openArchiveMainTab(): void {
+  activeTab.value = 'workspace'
+  if (archiveViewMode.value === 'roster') {
+    if (rosterYear.value === 'all' && availableAllYears.value.length > 0) {
+      rosterYear.value = availableAllYears.value[0]
+    }
+    void loadRosterTable()
   }
-  void loadRosterTable()
+}
+
+function switchArchiveViewMode(mode: 'roster' | 'pages'): void {
+  archiveViewMode.value = mode
+  if (mode === 'roster') {
+    if (rosterYear.value === 'all' && availableAllYears.value.length > 0) {
+      rosterYear.value = availableAllYears.value[0]
+    }
+    void loadRosterTable()
+  } else if (!selectedBatchId.value && batches.value.length > 0) {
+    const first = pendingBatches.value[0] ?? batches.value[0]
+    if (first) void loadBatch(first.batchId)
+  }
 }
 
 function fmtRosterNum(v: number | null | undefined): string {
@@ -862,6 +1060,13 @@ async function refreshAll(): Promise<void> {
       await loadBatch(pendingBatches.value[0].batchId)
     } else {
       clearSelectedBatch()
+    }
+
+    if (rosterYear.value === 'all' && availableAllYears.value.length > 0) {
+      rosterYear.value = availableAllYears.value[0]
+    }
+    if (activeTab.value === 'workspace' && archiveViewMode.value === 'roster') {
+      void loadRosterTable()
     }
   } catch (error) {
     ElMessage.error(error instanceof Error ? error.message : String(error))
@@ -1977,17 +2182,9 @@ onBeforeUnmount(() => {
             type="button"
             class="nav-pill"
             :class="{ active: activeTab === 'workspace' }"
-            @click="activeTab = 'workspace'"
+            @click="openArchiveMainTab"
           >
-            核对发布
-          </button>
-          <button
-            type="button"
-            class="nav-pill"
-            :class="{ active: activeTab === 'roster' }"
-            @click="openRosterTab"
-          >
-            电子花名册
+            工资档案
           </button>
           <button
             type="button"
@@ -2018,6 +2215,15 @@ onBeforeUnmount(() => {
       </div>
 
       <div class="topbar-right">
+        <el-radio-group
+          v-if="activeTab === 'workspace'"
+          :model-value="archiveViewMode"
+          size="small"
+          @update:model-value="(val: string | number | boolean | undefined) => switchArchiveViewMode(val === 'pages' ? 'pages' : 'roster')"
+        >
+          <el-radio-button value="roster">连续明细</el-radio-button>
+          <el-radio-button value="pages">逐页原图核对</el-radio-button>
+        </el-radio-group>
         <span v-if="watcherStatus && watcherStatus.processingCount > 0" class="watcher-busy">
           正在识别 {{ watcherStatus.processingCount }} 项…
         </span>
@@ -2031,8 +2237,8 @@ onBeforeUnmount(() => {
       </div>
     </header>
 
-    <!-- 视图 1：核对与发布（主工作区） -->
-    <template v-if="activeTab === 'workspace'">
+    <!-- 视图 1：工资档案 - 逐页原图核对与发布 -->
+    <template v-if="activeTab === 'workspace' && archiveViewMode === 'pages'">
       <section v-if="selectedBatchId && batchPublishState" class="publish-bar">
         <div class="publish-summary">
           <el-tag size="small" effect="plain" type="primary" :title="batchPublishState.yearInferred ? '系统按表内起薪年月自动推断，点右侧「编辑」可修改' : '已确认所属年度'">
@@ -2514,8 +2720,8 @@ onBeforeUnmount(() => {
       </div>
     </template>
 
-    <!-- 视图 1.5：电子花名册（连续不分页浏览 + 1:1 标准双 Sheet Excel 导出） -->
-    <div v-else-if="activeTab === 'roster'" class="roster-panel" v-loading="rosterLoading">
+    <!-- 视图 1（默认）：工资档案 - 连续明细（点击人员行悬浮显示原图切片 + 导出双 Sheet Excel） -->
+    <div v-else-if="activeTab === 'workspace' && archiveViewMode === 'roster'" class="roster-panel" v-loading="rosterLoading">
       <div class="roster-toolbar">
         <div class="roster-filters">
           <el-select
@@ -2592,7 +2798,7 @@ onBeforeUnmount(() => {
 
       <div v-if="rosterTable" class="roster-summary-strip">
         <strong>{{ rosterTable.rosterTitle }}</strong>
-        <span>共 <b>{{ rosterTable.rowCount }}</b> 人（序号 1–{{ rosterTable.rowCount }} 连续显示）</span>
+        <span>共 <b>{{ rosterTable.rowCount }}</b> 人（点击任意人员行可悬浮查看原件切片）</span>
         <span>月增资合计：<b>{{ fmtRosterNum(rosterTable.totalMonthlyDelta) }}</b> 元</span>
         <span v-if="rosterTable.totalBackpayAmount > 0">补发合计：<b>{{ fmtRosterNum(rosterTable.totalBackpayAmount) }}</b> 元</span>
       </div>
@@ -2604,7 +2810,8 @@ onBeforeUnmount(() => {
         stripe
         size="small"
         height="calc(100vh - 255px)"
-        class="roster-table"
+        class="roster-table is-clickable-rows"
+        @row-click="(row: ArchiveRosterRowItem) => openRowSlicePreview(row)"
       >
         <el-table-column prop="seq" label="序号" width="54" align="center" fixed />
         <el-table-column prop="personCode" label="编号" width="68" align="center" fixed />
@@ -2673,19 +2880,78 @@ onBeforeUnmount(() => {
         <el-table-column label="补发金额" width="76" align="right">
           <template #default="{ row }">{{ fmtRosterNum(row.backpayAmount) }}</template>
         </el-table-column>
-        <el-table-column label="来源页" width="84" align="center" fixed="right">
+        <el-table-column label="操作" width="116" align="center" fixed="right">
           <template #default="{ row }">
             <el-button
               size="small"
               type="primary"
               link
-              @click="jumpToArchiveRow((row as ArchiveRosterRowItem).batchId, (row as ArchiveRosterRowItem).pageId, (row as ArchiveRosterRowItem).rowId)"
+              @click.stop="openRowSlicePreview(row as ArchiveRosterRowItem)"
             >
-              第{{ row.pageNo }}页原图
+              切片
+            </el-button>
+            <el-button
+              size="small"
+              link
+              @click.stop="jumpToArchiveRow((row as ArchiveRosterRowItem).batchId, (row as ArchiveRosterRowItem).pageId, (row as ArchiveRosterRowItem).rowId)"
+            >
+              原页
             </el-button>
           </template>
         </el-table-column>
       </el-table>
+
+      <!-- 点击人员行悬浮显示原图切片 -->
+      <div v-if="slicePreview.visible" class="slice-float-backdrop" @click.self="closeSlicePreview">
+        <div class="slice-float-card">
+          <div class="slice-float-header">
+            <div class="slice-float-title">
+              <strong>{{ slicePreview.name }}</strong>
+              <span v-if="slicePreview.personCode" class="slice-meta">编号 {{ slicePreview.personCode }}</span>
+              <span class="slice-meta">{{ slicePreview.batchTitle }} · 第 {{ slicePreview.pageNo }} 页</span>
+              <span v-if="slicePreview.effectiveYm" class="slice-meta">起薪 {{ slicePreview.effectiveYm }}</span>
+              <span v-if="slicePreview.monthlyDelta !== null" class="slice-delta">
+                月增资 {{ fmtRosterNum(slicePreview.monthlyDelta) }} 元
+              </span>
+            </div>
+            <div class="slice-float-actions">
+              <el-button
+                v-if="slicePreview.sliceUrl && slicePreview.fullPageUrl && slicePreview.sliceUrl !== slicePreview.fullPageUrl"
+                size="small"
+                plain
+                @click="slicePreview.showFullPage = !slicePreview.showFullPage"
+              >
+                {{ slicePreview.showFullPage ? '只看本人切片' : '查看整页原图' }}
+              </el-button>
+              <el-button
+                size="small"
+                type="primary"
+                plain
+                @click="jumpToArchiveRow(slicePreview.batchId, slicePreview.pageId, slicePreview.rowId)"
+              >
+                去原页核对/校准
+              </el-button>
+              <el-button
+                size="small"
+                plain
+                @click="jumpToPersonHistory(slicePreview.name)"
+              >
+                查历年档案
+              </el-button>
+              <el-button size="small" link @click="closeSlicePreview">关闭</el-button>
+            </div>
+          </div>
+          <div class="slice-float-body" v-loading="slicePreview.loading">
+            <el-alert v-if="slicePreview.error" type="warning" :closable="false" :title="slicePreview.error" />
+            <img
+              v-else-if="slicePreview.showFullPage ? slicePreview.fullPageUrl : slicePreview.sliceUrl"
+              :src="slicePreview.showFullPage ? slicePreview.fullPageUrl : slicePreview.sliceUrl"
+              class="slice-preview-img"
+              alt="工资信息原件切片"
+            />
+          </div>
+        </div>
+      </div>
     </div>
 
     <!-- 视图 1.6：按人查档（跨全部年份/批次查找此人的所有档案图片） -->
@@ -4036,5 +4302,78 @@ onBeforeUnmount(() => {
   height: auto;
   border-radius: 4px;
   box-shadow: 0 2px 8px rgba(15, 23, 42, 0.12);
+}
+.roster-table.is-clickable-rows :deep(.el-table__row) {
+  cursor: pointer;
+}
+.slice-float-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 2100;
+  background: rgba(15, 23, 42, 0.45);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+}
+.slice-float-card {
+  width: min(1120px, 94vw);
+  max-height: 86vh;
+  background: #ffffff;
+  border-radius: 10px;
+  box-shadow: 0 18px 48px rgba(15, 23, 42, 0.28);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.slice-float-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  border-bottom: 1px solid #e2e8f0;
+  background: #f8fafc;
+}
+.slice-float-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 13px;
+}
+.slice-float-title strong {
+  font-size: 15px;
+  color: #0f172a;
+}
+.slice-meta {
+  color: #64748b;
+  font-size: 12px;
+}
+.slice-delta {
+  color: #047857;
+  font-weight: 600;
+  font-size: 12.5px;
+}
+.slice-float-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.slice-float-body {
+  padding: 14px;
+  overflow: auto;
+  text-align: center;
+  background: #f1f5f9;
+  min-height: 160px;
+}
+.slice-preview-img {
+  max-width: 100%;
+  height: auto;
+  border-radius: 4px;
+  background: #ffffff;
+  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.14);
 }
 </style>
