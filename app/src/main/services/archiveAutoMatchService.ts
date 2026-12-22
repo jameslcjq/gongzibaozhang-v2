@@ -693,6 +693,16 @@ function buildNameLookup(teachers: readonly ArchiveTeacherCandidate[]): Map<stri
   return map
 }
 
+/**
+ * A synchronous query may enrich several pages against the same local teacher
+ * snapshot. Reuse both the SQL-built candidates and the name lookup only inside
+ * that query; callers must not keep this across mutations or unit changes.
+ */
+export function buildSchoolTeacherReadContext(db: Database, unitKey?: string) {
+  const teachers = buildSchoolTeacherIndex(db, unitKey)
+  return { teachers, byName: buildNameLookup(teachers) }
+}
+
 function resolveTeacherForBoundPerson(
   db: Database,
   unitId: string,
@@ -1017,11 +1027,12 @@ export function getEnrichedArchivePageDetail(
   unitId: string,
   pageId: string,
   unitKey?: string,
-  preloadedTeachers?: readonly ArchiveTeacherCandidate[]
+  preloadedTeachers?: readonly ArchiveTeacherCandidate[],
+  preloadedNameLookup?: ReturnType<typeof buildNameLookup>
 ): ArchivePageDetail {
   const detail = getArchivePageDetail(db, unitId, pageId)
   const teachers = preloadedTeachers ?? buildSchoolTeacherIndex(db, unitKey)
-  const indexByName = buildNameLookup(teachers)
+  const indexByName = preloadedTeachers && preloadedNameLookup ? preloadedNameLookup : buildNameLookup(teachers)
   const decisions = loadPageRowDecisions(db, unitId, pageId)
   const headings = detail.layoutMeta?.headings ?? []
   const suspectedSet = new Set(detail.layoutMeta?.suspectedVoidIndices ?? [])

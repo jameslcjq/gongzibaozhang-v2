@@ -56,6 +56,7 @@ import {
   recallArchiveBatch
 } from '../../src/main/services/archivePublishService'
 import { processWatchedArchiveImageFile } from '../../src/main/services/archiveImportWatcher'
+import { queryArchiveRosterTable, queryArchivePersonRecords } from '../../src/main/services/archiveRosterExportService'
 
 // 最小合法 PNG 字节（1x1 像素）
 const VALID_PNG = Buffer.from(
@@ -120,6 +121,45 @@ describe('阶段 2：工资档案极简自动化流水线（监听入库 / 划�
     }
     makeWritable(root)
     rmSync(root, { recursive: true, force: true })
+  })
+
+  it('连续名册和按人查档每次只建一次教师索引，下一次查询可见工资数据更新', () => {
+    const unit = ensureArchiveUnit(db, 'TEST-SCHOOL-01')
+    const imp = importArchiveBatchFiles(db, originalsRoot, {
+      unitId: unit.unitId, batchId: '2026-职称变动', actor: '测试',
+      files: [{ fileName: 'page_01.png', pageNo: 1, bytes: VALID_PNG }, { fileName: 'page_02.png', pageNo: 2, bytes: VALID_PNG_2 }]
+    })
+    for (const item of imp.items) {
+      const pageId = item.pageId!
+      const run = recordArchiveOcrRun(db, {
+        unitId: unit.unitId, pageId, engine: 'synthetic', template: 'grid-5col',
+        rotation: 0, actor: '测试',
+        rows: [{ kind: 'main', cells: ['1', '张明', '2008-09', '专技七级', '320'] }]
+      })
+      db.prepare("INSERT INTO archive_jobs(unit_id,job_id,job_kind,status,target_ref,payload_json,created_by) VALUES(?,?,'ocr','succeeded',?,?,'测试')")
+        .run(unit.unitId, 'job-' + pageId, pageId, JSON.stringify({
+          runId: run.runId, turn: 0, width: 1000, height: 700,
+          xs: [0, 100, 300, 500, 700, 1000], bands: [[100, 160]],
+          headings: ['序号', '姓名', '参加工作时间', '变动后岗位', '月增资额'], suspectedVoidIndices: []
+        }))
+      autoMatchArchivePageRows(db, unit.unitId, pageId, unit.unitKey, '测试')
+    }
+    const prepare = vi.spyOn(db, 'prepare')
+    const teacherReads = () => prepare.mock.calls.filter(([sql]) => /FROM "在职工资"/.test(String(sql))).length
+    try {
+      const roster = queryArchiveRosterTable(db, unit.unitId, unit.unitKey, '测试单位', { year: 2026 })
+      expect(roster.rows.map(r => [r.name, r.personCode])).toEqual([['张明','P1001'], ['张明','P1001']])
+      expect(teacherReads()).toBe(1)
+      prepare.mockClear()
+      const records = queryArchivePersonRecords(db, unit.unitId, unit.unitKey, '张明')
+      expect(records.records.map(r => r.personCode)).toEqual(['P1001','P1001'])
+      expect(teacherReads()).toBe(1)
+      // No persistent cache: a new query must see changes from the local authoritative table.
+      db.exec(`UPDATE "在职工资" SET "人员编号"='PNEW' WHERE "姓名"='张明'`)
+      prepare.mockClear()
+      expect(queryArchivePersonRecords(db, unit.unitId, unit.unitKey, '张明').records.map(r => r.personCode)).toEqual(['PNEW','PNEW'])
+      expect(teacherReads()).toBe(1)
+    } finally { prepare.mockRestore() }
   })
 
   it('1. 固定监听目录入库：合法 PNG 自动归档、重复图 SHA-256 去重、伪造文件移入导入失败', async () => {

@@ -16,7 +16,7 @@ import type {
 import { alignRowCellsToHeadings } from '../../shared/officialSalaryStandards'
 import { getUniqueDataOutputPath } from '../config/paths'
 import { listArchiveBatches, listArchiveBatchPages } from './archiveService'
-import { getEnrichedArchivePageDetail } from './archiveAutoMatchService'
+import { buildSchoolTeacherReadContext, getEnrichedArchivePageDetail } from './archiveAutoMatchService'
 
 function round2(n: number): number {
   return Math.round(n * 100) / 100
@@ -148,6 +148,7 @@ export function queryArchiveRosterTable(
 
   const rows: ArchiveRosterRowItem[] = []
   let seq = 1
+  let teacherContext: ReturnType<typeof buildSchoolTeacherReadContext> | undefined
   const kindCounts: Record<ArchiveRosterKind, number> = {
     title_change: 0,
     annual_promotion: 0,
@@ -161,7 +162,8 @@ export function queryArchiveRosterTable(
       .sort((a, b) => a.pageNo - b.pageNo)
 
     for (const page of pages) {
-      const detail = getEnrichedArchivePageDetail(db, unitId, page.pageId, unitKey)
+      teacherContext ??= buildSchoolTeacherReadContext(db, unitKey)
+      const detail = getEnrichedArchivePageDetail(db, unitId, page.pageId, unitKey, teacherContext.teachers, teacherContext.byName)
       const latestRunId = detail.runs[detail.runs.length - 1]?.runId ?? ''
       const headings = detail.layoutMeta?.headings ?? []
       const pageRows = (latestRunId ? detail.rows.filter((r) => r.runId === latestRunId) : detail.rows).sort(
@@ -770,11 +772,13 @@ export function queryArchivePersonRecords(
     (b) => b.recognizedPageCount > 0 && b.publishStatus !== 'recalled'
   )
   const records: ArchivePersonRecordItem[] = []
+  let teacherContext: ReturnType<typeof buildSchoolTeacherReadContext> | undefined
 
   for (const batch of allBatches) {
     const pages = listArchiveBatchPages(db, unitId, batch.batchId).filter((p) => p.runCount > 0)
     for (const page of pages) {
-      const detail = getEnrichedArchivePageDetail(db, unitId, page.pageId, unitKey)
+      teacherContext ??= buildSchoolTeacherReadContext(db, unitKey)
+      const detail = getEnrichedArchivePageDetail(db, unitId, page.pageId, unitKey, teacherContext.teachers, teacherContext.byName)
       const latestRunId = detail.runs[detail.runs.length - 1]?.runId ?? ''
       const pageRows = latestRunId ? detail.rows.filter((r) => r.runId === latestRunId) : detail.rows
 

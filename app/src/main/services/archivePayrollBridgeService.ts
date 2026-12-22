@@ -17,7 +17,7 @@ import { ROSTER_TYPE_LABELS } from '../../shared/salaryRosterParser'
 import type { BackpayActivePerson } from '../../shared/salaryAdjustmentBackpay'
 import { compareYm, isValidYm } from '../../shared/salaryAdjustmentBackpay'
 import { getArchiveBatchMetadata, listArchiveBatches, listArchiveBatchPages } from './archiveService'
-import { getEnrichedArchivePageDetail } from './archiveAutoMatchService'
+import { buildSchoolTeacherReadContext, getEnrichedArchivePageDetail } from './archiveAutoMatchService'
 import { getArchiveWatcherStatus } from './archiveImportWatcher'
 
 function mapChangeTypeToRosterType(changeType: ArchiveBatchChangeType | '', title: string): RosterType {
@@ -79,8 +79,9 @@ export function extractArchiveBatchForPayroll(
     warnings.push(`档案批次「${meta.title || batchId}」尚有 ${pages.length - recognizedPages.length} 页未识别`)
   }
 
+  const teacherContext = recognizedPages.length ? buildSchoolTeacherReadContext(db, unitKey) : null
   for (const page of recognizedPages) {
-    const detail = getEnrichedArchivePageDetail(db, unitId, page.pageId, unitKey)
+    const detail = getEnrichedArchivePageDetail(db, unitId, page.pageId, unitKey, teacherContext?.teachers, teacherContext?.byName)
     const latestRunId = detail.runs[detail.runs.length - 1]?.runId ?? ''
     const headings = detail.layoutMeta?.headings ?? []
     const rows = latestRunId ? detail.rows.filter((r) => r.runId === latestRunId) : detail.rows
