@@ -186,6 +186,7 @@ export type ArchiveRowDetail = {
 }
 
 export type ArchivePageDetail = {
+  maskLayout?: ArchivePageWhitelistMaskLayout | null
   page: ArchivePageSummary
   orientationReview?: { turn: 0 | 1 | 2 | 3; message: string; rows: string[][] }
   runs: Array<{

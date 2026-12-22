@@ -830,7 +830,16 @@ export function importArchiveBatchFiles(
     "JOIN archive_files f USING(unit_id,file_id) LEFT JOIN archive_activity a ON a.unit_id=p.unit_id " +
     "AND a.action='import_page' AND a.target_id=p.page_id WHERE p.unit_id=?"
   ).all(input.unitId) as Array<{page_no:number;batch_id:string;page_id:string;file_id:string;sha256:string;detail_json:string}>
-  const fingerprints = known.map(row => ({ ...row, ...JSON.parse(row.detail_json || '{}').imageKeys }))
+  type Fingerprint = { batch_id: string; page_no: number; sha256: string; pixel?: string; sample?: string }
+  const hashes = new Map<string, Fingerprint>()
+  const pixels = new Map<string, Fingerprint>()
+  const samples = new Map<string, Fingerprint>()
+  function remember(row: Fingerprint) {
+    if (!hashes.has(row.sha256)) hashes.set(row.sha256, row)
+    if (row.pixel && !pixels.has(row.pixel)) pixels.set(row.pixel, row)
+    if (row.sample && !samples.has(row.sample)) samples.set(row.sample, row)
+  }
+  for (const row of known) remember({ ...JSON.parse(row.detail_json || '{}').imageKeys, ...row })
   const occupiedPageNos = new Set(existingPages.map((p) => p.page_no))
   let nextAutoPageNo = existingPages.reduce((max, p) => Math.max(max, p.page_no), 0) + 1
 
@@ -859,9 +868,9 @@ export function importArchiveBatchFiles(
 
     try {
       const hash = createHash('sha256').update(file.bytes).digest('hex')
-      const identical = fingerprints.find(row => row.sha256 === hash)
+      const identical = hashes.get(hash)
       const keys = identical ? undefined : imageKeys(file.bytes)
-      const existing = identical ?? (keys && fingerprints.find(row => row.pixel === keys.pixel))
+      const existing = identical ?? (keys && pixels.get(keys.pixel))
       if (existing) {
         skippedCount++
         deduplicatedCount++
@@ -869,7 +878,7 @@ export function importArchiveBatchFiles(
           message: '图片已存在于「' + existing.batch_id + '」第 ' + existing.page_no + ' 页，已跳过识别' })
         continue
       }
-      const similar = keys && fingerprints.find(row => row.sample === keys.sample)
+      const similar = keys && samples.get(keys.sample)
       const registered = storeAndRegisterArchiveOriginal(
         db,
         originalsRoot,
@@ -897,7 +906,7 @@ export function importArchiveBatchFiles(
         })
       })()
 
-      fingerprints.push({ batch_id: batchId, page_no: pageNo, sha256: hash, ...keys })
+      remember({ batch_id: batchId, page_no: pageNo, sha256: hash, ...keys })
       occupiedPageNos.add(pageNo)
       importedCount += 1
       if (registered.deduplicated) deduplicatedCount += 1
@@ -1564,7 +1573,8 @@ export function readArchiveFilePreview(
   unitId: string,
   fileId: string,
   actor: string,
-  forbiddenRoots: readonly string[] = []
+  forbiddenRoots: readonly string[] = [],
+  knownSha256?: string
 ): ArchiveOriginalPreview {
   const cleanActor = requireActor(actor)
   const fileRow = db
@@ -1591,7 +1601,7 @@ export function readArchiveFilePreview(
     sha256: fileRow.sha256,
     ext: original.ext,
     byteLength: original.bytes.length,
-    dataUrl: `data:${mime};base64,${original.bytes.toString('base64')}`
+    dataUrl: knownSha256 === fileRow.sha256 ? '' : `data:${mime};base64,${original.bytes.toString('base64')}`
   }
 }
 

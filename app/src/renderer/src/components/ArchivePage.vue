@@ -104,7 +104,7 @@ const slicePreview = ref<SlicePreviewState>({
 })
 const pageSliceCache = createArchivePreviewCache<
   string,
-  { fullPageUrl: string; img: HTMLImageElement; layout: ArchivePageWhitelistMaskLayout | null }
+  { preview: ArchiveOriginalPreview; turn: number; fullPageUrl: string }
 >()
 const archiveJpegCache = createArchiveJpegEncodingCache()
 let archiveScope = 0
@@ -365,34 +365,18 @@ async function openRowSlicePreview(row: SliceSource): Promise<void> {
   const current = () => scope === archiveScope && slicePreview.value === previewState &&
     previewState.visible && canViewOriginal.value
   try {
-    let cached = pageSliceCache.get(row.pageId)
-    if (row.issue && (!row.rowId || !cached?.layout?.rowBoxes[row.rowId])) cached = undefined
-    if (!cached) {
-      const [detail, layout] = await Promise.all([
-        window.salaryApi.payrollArchive.getPageDetail(row.pageId),
-        window.salaryApi.payrollArchive.getMaskLayout(row.pageId).catch(() => null)
-      ])
-      if (!detail.page.fileId) {
-        throw new Error('该页缺少原件图片文件')
-      }
-      if (!current()) return
-      const preview = await window.salaryApi.payrollArchive.viewOriginal(detail.page.fileId)
-      if (!current()) return
-      const turn = (detail.layoutMeta?.turn ?? detail.orientationReview?.turn ?? 0) as 0 | 1 | 2 | 3
-      const fullPageUrl = await buildOrientedImageDataUrl(preview.dataUrl, turn)
-      if (!current()) return
-      const img = await loadImage(fullPageUrl)
-      cached = { fullPageUrl, img, layout }
-      if (!current()) return
-      if (cacheRevision === previewCacheRevision) {
-        pageSliceCache.set(row.pageId, cached, archivePreviewBytes(fullPageUrl, img.naturalWidth || layout?.width || 0, img.naturalHeight || layout?.height || 0, layout))
-      }
-    }
-    if (!current()) return
+    const { detail, layout } = await pageWithLayout(row.pageId)
+    if (!current() || cacheRevision !== previewCacheRevision || detail.page.pageId !== row.pageId) return
+    if (!detail.page.fileId) throw new Error('该页缺少原件图片文件')
+    const turn = detail.layoutMeta?.turn ?? detail.orientationReview?.turn ?? 0
+    const cached = await authorizedImage(row.pageId, detail.page.fileId, turn, layout, current)
+    if (!current() || !cached || cacheRevision !== previewCacheRevision) return
+    const img = await loadImage(cached.fullPageUrl)
+    if (!current() || cacheRevision !== previewCacheRevision) return
     let sliceUrl = ''
     if (row.rowId) {
       try {
-        sliceUrl = buildPersonRowSliceDataUrl(cached.img, cached.layout, row.rowId)
+        sliceUrl = buildPersonRowSliceDataUrl(img, layout, row.rowId)
       } catch {
         // 切片坐标或画布不可用时仍可核对整页。
       }
@@ -1357,6 +1341,37 @@ async function loadBatch(batchId: string): Promise<void> {
   }
 }
 
+async function pageWithLayout(pageId: string) {
+  const detail = await window.salaryApi.payrollArchive.getPageDetail(pageId)
+  const layout = detail.maskLayout === undefined
+    ? await window.salaryApi.payrollArchive.getMaskLayout(pageId)
+    : detail.maskLayout
+  return { detail, layout }
+}
+
+// Only immutable image bytes and their rotation can be reused. Row geometry and
+// masks always come from the newly authorized detail, never from a previous run.
+async function authorizedImage(pageId: string, fileId: string, turn: 0 | 1 | 2 | 3,
+  layout: ArchivePageWhitelistMaskLayout | null, current: () => boolean) {
+  const revision = previewCacheRevision
+  const known = pageSliceCache.get(pageId)
+  const old = known?.preview.fileId === fileId && known.preview.sha256 ? known : undefined
+  const response = old
+    ? await window.salaryApi.payrollArchive.viewOriginal(fileId, old.preview.sha256)
+    : await window.salaryApi.payrollArchive.viewOriginal(fileId)
+  if (!current() || !canViewOriginal.value || revision !== previewCacheRevision) return
+  const same = old && response.fileId === fileId && response.sha256 === old.preview.sha256 &&
+    response.byteLength === old.preview.byteLength && response.dataUrl === ''
+  const preview = same ? old.preview : response
+  if (!preview.dataUrl) throw new Error('原件已更新，请重新查看')
+  const fullPageUrl = same && old.turn === turn ? old.fullPageUrl : await buildOrientedImageDataUrl(preview.dataUrl, turn)
+  if (!current() || !canViewOriginal.value || revision !== previewCacheRevision) return
+  const entry = { preview, turn, fullPageUrl }
+  const bytes = archivePreviewBytes(fullPageUrl, layout?.width ?? 0, layout?.height ?? 0, layout)
+  pageSliceCache.set(pageId, entry, bytes + preview.dataUrl.length * 2 + (preview.byteLength || 0))
+  return entry
+}
+
 async function loadPageDetail(pageId: string): Promise<void> {
   if (!pageId || !hasPerm('archive.view')) return
   const request = ++pageRequest
@@ -1372,10 +1387,7 @@ async function loadPageDetail(pageId: string): Promise<void> {
     originalLoading.value = false
   }
   selectedPageId.value = pageId
-  const [detail, layout] = await Promise.all([
-    window.salaryApi.payrollArchive.getPageDetail(pageId),
-    window.salaryApi.payrollArchive.getMaskLayout(pageId)
-  ])
+  const { detail, layout } = await pageWithLayout(pageId)
   if (!current() || detail.page.pageId !== pageId) return
   pageDetail.value = detail
   maskLayout.value = layout
@@ -1409,13 +1421,11 @@ async function loadPageDetail(pageId: string): Promise<void> {
 async function loadOriginalImage(fileId: string, turn: 0 | 1 | 2 | 3, request: number, current: () => boolean): Promise<void> {
   originalLoading.value = true
   try {
-    const preview = await window.salaryApi.payrollArchive.viewOriginal(fileId)
-    if (!current() || !canViewOriginal.value) return
-    const url = await buildOrientedImageDataUrl(preview.dataUrl, turn)
-    if (!current() || !canViewOriginal.value) return
-    originalPreview.value = preview
+    const entry = await authorizedImage(selectedPageId.value, fileId, turn, maskLayout.value, current)
+    if (!entry || !current() || !canViewOriginal.value) return
+    originalPreview.value = entry.preview
     previewTurn.value = turn
-    orientedOriginalUrl.value = url
+    orientedOriginalUrl.value = entry.fullPageUrl
   } catch (error) {
     if (current() && canViewOriginal.value) {
       originalPreview.value = null

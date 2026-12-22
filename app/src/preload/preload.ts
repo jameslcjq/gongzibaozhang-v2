@@ -701,8 +701,8 @@ const salaryApi = {
       ipcRenderer.invoke('payroll-archive:list-people', keyword),
     getPersonTimeline: (personId: string): Promise<import('@shared/archiveTypes').ArchivePersonTimeline> =>
       ipcRenderer.invoke('payroll-archive:person-timeline', personId),
-    viewOriginal: (fileId: string): Promise<import('@shared/archiveTypes').ArchiveOriginalPreview> =>
-      ipcRenderer.invoke('payroll-archive:view-original', fileId),
+    viewOriginal: (fileId: string, knownSha256?: string): Promise<import('@shared/archiveTypes').ArchiveOriginalPreview> =>
+      ipcRenderer.invoke('payroll-archive:view-original', fileId, knownSha256),
     pickAndImport: (
       batchId: string
     ): Promise<import('@shared/archiveTypes').ArchiveBatchImportResult | { cancelled: true }> =>

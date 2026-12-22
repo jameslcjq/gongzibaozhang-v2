@@ -212,6 +212,10 @@ describe('阶段 3 工资档案服务完整业务闭环', () => {
       const preview = readArchiveFilePreview(db, originalsRoot, unit.unitId, file1Id, '复核人丙')
       expect(preview.dataUrl.startsWith('data:image/jpeg;base64,')).toBe(true)
       expect(JSON.stringify(preview)).not.toContain(root)
+      const view = (hash: string) => readArchiveFilePreview(db, originalsRoot, unit.unitId, file1Id, '复核人丙', [], hash)
+      expect(view(preview.sha256)).toEqual({ ...preview, dataUrl: '' })
+      expect(view('stale')).toEqual(preview)
+      expect(db.prepare("SELECT COUNT(*) n FROM archive_activity WHERE action='view_original'").get()).toEqual({ n: 3 })
 
       const audit = buildArchiveAuditSummary(db, originalsRoot)
       expect(audit.healthy).toBe(true)

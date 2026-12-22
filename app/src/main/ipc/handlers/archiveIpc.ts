@@ -304,7 +304,8 @@ export function registerArchiveIpc(ipcMain: Pick<IpcMain, 'handle'>): void {
     'payroll-archive:get-page-detail',
     async (_event, pageId: string): Promise<ArchivePageDetail> => {
       const { database, unit } = await resolveCurrentArchiveUnit()
-      return getEnrichedArchivePageDetail(database, unit.unitId, String(pageId ?? '').trim(), unit.unitKey)
+      const detail = getEnrichedArchivePageDetail(database, unit.unitId, String(pageId ?? '').trim(), unit.unitKey)
+      return { ...detail, maskLayout: computePageWhitelistMaskLayout(detail) }
     }
   )
 
@@ -326,7 +327,7 @@ export function registerArchiveIpc(ipcMain: Pick<IpcMain, 'handle'>): void {
 
   ipcMain.handle(
     'payroll-archive:view-original',
-    async (_event, fileId: string): Promise<ArchiveOriginalPreview> => {
+    async (_event, fileId: string, knownSha256?: string): Promise<ArchiveOriginalPreview> => {
       const actor = resolveSessionActor()
       const { database, unit } = await resolveCurrentArchiveUnit()
       return readArchiveFilePreview(
@@ -335,7 +336,8 @@ export function registerArchiveIpc(ipcMain: Pick<IpcMain, 'handle'>): void {
         unit.unitId,
         String(fileId ?? '').trim(),
         actor,
-        getForbiddenRoots()
+        getForbiddenRoots(),
+        typeof knownSha256 === 'string' ? knownSha256 : undefined
       )
     }
   )
