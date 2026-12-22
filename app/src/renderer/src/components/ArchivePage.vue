@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { archivePreviewBytes, createArchivePreviewCache } from '../archivePreviewCache'
+import { createArchiveJpegEncodingCache } from '../archiveJpegEncodingCache'
 import type { PermissionId } from '@shared/permissions'
 import type { ExcelImportLog } from '@shared/types'
 import type {
@@ -105,6 +106,7 @@ const pageSliceCache = createArchivePreviewCache<
   string,
   { fullPageUrl: string; img: HTMLImageElement; layout: ArchivePageWhitelistMaskLayout | null }
 >()
+const archiveJpegCache = createArchiveJpegEncodingCache()
 let archiveScope = 0
 let previewCacheRevision = 0
 let rosterRequest = 0
@@ -1123,6 +1125,7 @@ function clearArchiveSensitiveState(): void {
   hubProbe = null
   previewCacheRevision += 1
   pageSliceCache.clear()
+  archiveJpegCache.clear()
   rosterLoading.value = false
   rosterTable.value = null
   rosterExportResult.value = null
@@ -1905,8 +1908,14 @@ async function syncCurrentBatchToHub(
   if (!batchId) {
     return { synced: false, created: 0, updated: 0, skipped: 0, failed: 0, unmappedNames: [], errors: [] }
   }
+  const scope = archiveScope
+  const unitId = overview.value?.unit?.unitId ?? ''
+  const current = () => scope === archiveScope && canViewOriginal.value && canReview.value
   hubRequest += 1
   const st = await window.salaryApi.payrollArchive.getHubStatus(true).catch(() => hubStatus.value)
+  if (!current()) {
+    return { synced: false, created: 0, updated: 0, skipped: 0, failed: 0, unmappedNames: [], errors: ['档案单位或权限已变化，请重新打开批次后发布'] }
+  }
   if (st) hubStatus.value = st
   if (!st || !st.loggedIn) {
     return { synced: false, created: 0, updated: 0, skipped: 0, failed: 0, unmappedNames: [], errors: [] }
@@ -1935,6 +1944,11 @@ async function syncCurrentBatchToHub(
 
   try {
     for (let i = 0; i < targetPages.length; i += 1) {
+      if (!current()) {
+        failed += targetPages.length - i
+        errors.push('档案单位或权限已变化，未继续上传剩余页')
+        break
+      }
       const p = targetPages[i]
       hubSyncProgress.value = `${i + 1}/${targetPages.length}`
       try {
@@ -1943,11 +1957,15 @@ async function syncCurrentBatchToHub(
           skipped += 1
           continue
         }
-        const orig = await window.salaryApi.payrollArchive.viewOriginal(p.fileId)
-        const compressed = await renderOrientedCompressedJpeg(
-          orig.dataUrl,
-          detail.layoutMeta.turn,
-          st.maxBytes || 1_048_576
+        const compressed = await archiveJpegCache.encode(
+          {
+            scope: `${scope}:${unitId}`, schoolUid: st.schoolUid,
+            fileId: p.fileId, sha256: p.sha256,
+            turn: detail.layoutMeta.turn, maxBytes: st.maxBytes || 1_048_576
+          },
+          () => window.salaryApi.payrollArchive.viewOriginal(p.fileId),
+          renderOrientedCompressedJpeg,
+          current
         )
         const res = await window.salaryApi.payrollArchive.publishPageToHub({
           batchId,
