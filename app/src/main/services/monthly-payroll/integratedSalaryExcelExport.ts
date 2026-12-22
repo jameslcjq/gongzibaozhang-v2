@@ -1,4 +1,4 @@
-import * as XLSX from 'xlsx'
+import { writeExternalWorkbook } from '../writeExternalWorkbook'
 import { getUniqueDataOutputPath } from '../../config/paths'
 import type { SalaryPeriod } from '../../../shared/salaryPeriod'
 import { readUnitSettings } from '../unitSettings'
@@ -14,19 +14,17 @@ import { loadIntegratedSalaryPrintSheets } from './integratedSalaryPrint'
 export async function exportIntegratedSalaryExcel(period: SalaryPeriod): Promise<{ filePath: string; sheetNames: string[] }> {
   const sheets = await loadIntegratedSalaryPrintSheets(period)
   const unit = await readUnitSettings()
-  const workbook = XLSX.utils.book_new()
-  for (const sheet of sheets) {
-    const worksheet = XLSX.utils.aoa_to_sheet(sheet.rows)
-    worksheet['!merges'] = (sheet.merges ?? []).map((range) => XLSX.utils.decode_range(range))
-    // 打印用的是像素宽；Excel 里按表头字数给宽，中文列名不至于挤成一团。
-    const header = sheet.rows[1] ?? []
-    worksheet['!cols'] = header.map((label) => ({ wch: Math.max(8, String(label ?? '').length * 2 + 2) }))
-    XLSX.utils.book_append_sheet(workbook, worksheet, sheet.name)
-  }
+  const workbookSheets = sheets.map(sheet => ({
+    name: sheet.name, rows: sheet.rows, merges: sheet.merges ?? [],
+    // Preserve print header based Excel column widths.
+    columnWidths: (sheet.rows[1] ?? []).map(label => Math.max(8, String(label ?? '').length * 2 + 2))
+  }))
   const month = String(period.month).padStart(2, '0')
   const unitName = safeFileNamePart(unit.unitFullName) || '工资表'
-  const filePath = getUniqueDataOutputPath(`工资表_${unitName}_${period.year}-${month}.xlsx`)
-  XLSX.writeFile(workbook, filePath)
+  const filePath = await writeExternalWorkbook(
+    () => getUniqueDataOutputPath(`工资表_${unitName}_${period.year}-${month}.xlsx`),
+    workbookSheets
+  )
   return { filePath, sheetNames: sheets.map((sheet) => sheet.name) }
 }
 

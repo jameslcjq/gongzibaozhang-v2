@@ -23,9 +23,10 @@ vi.mock('../../src/main/config/paths', () => ({
   }
 }))
 vi.mock('../../src/main/services/excelIo', () => ({
-  writeAoaWorkbook: (filePath: string, _sheet: string, rows: unknown[][]) => {
-    state.writtenPath = filePath
+  writeAoaWorkbook: async (destination: string | (() => string), _sheet: string, rows: unknown[][]) => {
+    state.writtenPath = typeof destination === 'function' ? destination() : destination
     state.writtenRows = rows
+    return state.writtenPath
   }
 }))
 vi.mock('../../src/main/services/worksheetTable', () => ({

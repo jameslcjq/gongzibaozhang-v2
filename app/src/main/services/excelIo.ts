@@ -1,6 +1,4 @@
-import { assertDevelopmentFilePath } from '../config/developmentIsolation'
-import { writeFileSync } from 'node:fs'
-import * as XLSX from 'xlsx'
+import { writeExternalWorkbook } from './writeExternalWorkbook'
 
 export type ExcelColumn = {
   header: string
@@ -36,28 +34,21 @@ export function excelCellToValue(value: unknown): unknown {
 }
 
 export function writeAoaWorkbook(
-  filePath: string,
+  filePath: string | (() => string),
   sheetName: string,
   rows: unknown[][],
   columnWidths: Array<number | undefined> = []
-): void {
-  const sheet = XLSX.utils.aoa_to_sheet(rows)
-  if (columnWidths.some((width) => Number(width) > 0)) {
-    sheet['!cols'] = columnWidths.map((width) => ({ wch: width || 12 }))
-  }
-  const workbook = XLSX.utils.book_new()
-  XLSX.utils.book_append_sheet(workbook, sheet, safeExcelSheetName(sheetName))
-  assertDevelopmentFilePath(filePath)
-  writeFileSync(filePath, XLSX.write(workbook, { bookType: 'xlsx', type: 'buffer' }))
+): Promise<string> {
+  return writeExternalWorkbook(filePath, [{ name: safeExcelSheetName(sheetName), rows, columnWidths }])
 }
 
 export function writeObjectRowsWorkbook(
-  filePath: string,
+  filePath: string | (() => string),
   sheetName: string,
   columns: ExcelColumn[],
   rows: Array<Record<string, unknown>>
-): void {
-  writeAoaWorkbook(
+): Promise<string> {
+  return writeAoaWorkbook(
     filePath,
     sheetName,
     [

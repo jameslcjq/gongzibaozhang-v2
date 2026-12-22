@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { basename } from 'node:path'
 import * as XLSX from 'xlsx'
+import { writeExternalWorkbook } from '../writeExternalWorkbook'
 import { all, getDatabase } from '../../db/connection'
 import { getUniqueDataOutputPath } from '../../config/paths'
 import { readExternalWorkbook } from '../readExternalWorkbook'
@@ -202,7 +203,7 @@ async function applySalaryBriefUnlocked(input: SalaryBriefApplyInput): Promise<S
     messages.unshift(`已按简表更新在职工资 ${updatedRows} 人、${chosen.length} 项`)
     messages.push('生成月度报表时会对比上月封存，自动出在职工资变动文件；如需追溯补发，请自行算好填入补发工资')
   } else {
-    exportPath = writeDiffWorkbook(input.filePath, chosen.length ? chosen : ctx.changes)
+    exportPath = await writeDiffWorkbook(input.filePath, chosen.length ? chosen : ctx.changes)
     messages.unshift(`当前是工资表模式，本地在职工资未改动。差异清单已导出：${exportPath}`)
     messages.push('请照清单修改工资表，预处理时会把工资表写回本地并生成工资导入文件')
   }
@@ -210,7 +211,7 @@ async function applySalaryBriefUnlocked(input: SalaryBriefApplyInput): Promise<S
   return { batchId, mode: ctx.dataSourceMode, updatedRows, updatedFields: ctx.dataSourceMode === 'integrated' ? chosen.length : 0, exportPath, messages }
 }
 
-function writeDiffWorkbook(sourcePath: string, changes: Awaited<ReturnType<typeof buildContext>>['changes']): string {
+function writeDiffWorkbook(sourcePath: string, changes: Awaited<ReturnType<typeof buildContext>>['changes']): Promise<string> {
   const flagText = { normal: '', decrease: '简表低于本地', zeroing: '简表为 0' } as const
   const aoa = [
     ['人员编号', '姓名', '证件号码', '项目', '本地现值', '简表值', '差额', '说明'],
@@ -225,12 +226,9 @@ function writeDiffWorkbook(sourcePath: string, changes: Awaited<ReturnType<typeo
       flagText[change.flag]
     ])
   ]
-  const workbook = XLSX.utils.book_new()
-  XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet(aoa), '调资差异')
   const stem = basename(sourcePath).replace(/\.[^.]+$/, '')
-  const outputPath = getUniqueDataOutputPath(`调资差异_${stem}_${stamp()}.xlsx`)
-  XLSX.writeFile(workbook, outputPath)
-  return outputPath
+  const fileName = `调资差异_${stem}_${stamp()}.xlsx`
+  return writeExternalWorkbook(() => getUniqueDataOutputPath(fileName), [{ name: '调资差异', rows: aoa }])
 }
 
 /**

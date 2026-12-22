@@ -30,9 +30,8 @@ export async function exportWorksheetToExcel(
   )
   const stamp = new Date().toISOString().replace(/[-:]/g, '').replace('T', '_').slice(0, 15)
   const safeName = worksheet.name.replace(/[<>:"/\\|?*]/g, '_')
-  const filePath = getUniqueDataOutputPath(`${safeName}_${stamp}.xlsx`)
-  writeAoaWorkbook(
-    filePath,
+  const filePath = await writeAoaWorkbook(
+    () => getUniqueDataOutputPath(`${safeName}_${stamp}.xlsx`),
     worksheet.name,
     [
       columns.map(({ field }) => field.name),
