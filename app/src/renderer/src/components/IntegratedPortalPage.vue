@@ -322,7 +322,7 @@ function findTabByWebContentsId(webContentsId: number): Tab | undefined {
 function activateTab(id: string): void {
   if (!findTabById(id)) return
   activeTabId.value = id
-  schedulePortalAutomationInstall(id, 250, true, true)
+  schedulePortalAutomationInstall(id, 250, true, true, true)
 }
 
 function openNewTab(
@@ -1563,11 +1563,19 @@ type SalarySendReviewResult =
 // ---------------------------------------------------------------------------
 // 一体化页面脚本注入（跨 frame）
 // ---------------------------------------------------------------------------
-const { schedulePortalAutomationInstall } = usePortalAutomationInstall({
+const { schedulePortalAutomationInstall, refreshPortalPassiveVisibility } = usePortalAutomationInstall({
   webviewMap,
   portalAutomationInstallState,
   findTabById,
-  isBusinessAutomationTab
+  isBusinessAutomationTab,
+  isPassiveTabActive: tabId => props.active && activeTabId.value === tabId
+})
+
+// Toggle only the passive button-discovery hint on the previous/current tab.
+// No scripts are stopped and no webview/session settings are altered.
+watch([() => props.active, activeTabId], ([, currentId], [, previousId]) => {
+  if (previousId && previousId !== currentId) void refreshPortalPassiveVisibility(previousId)
+  if (currentId) void refreshPortalPassiveVisibility(currentId)
 })
 
 // ---------------------------------------------------------------------------

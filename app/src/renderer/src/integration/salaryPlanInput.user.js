@@ -1009,7 +1009,7 @@
 
   function boot(passiveTick) {
     try {
-      if (!passiveTick || document.visibilityState !== 'hidden') injectListButton()
+      if (!passiveTick || (document.visibilityState !== 'hidden' && window.__laojiuPortalPassiveVisible !== false)) injectListButton()
       applyDraftToBatch()
     } catch (error) {
       console.warn('[salary-plan-input] boot failed', error)

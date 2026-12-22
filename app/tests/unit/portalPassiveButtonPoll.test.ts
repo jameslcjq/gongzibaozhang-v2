@@ -12,7 +12,11 @@ describe('only passive portal scans are reduced',()=>{
    const scan=vi.fn(), doc={visibilityState:'visible'}
    const top:any={document:doc,__salaryQuotaMatchTimer:1};top.top=top
    const child:any={document:doc,top}
+   top.__laojiuPortalPassiveVisible=false;
+   const hiddenHost=top
    const tick=(win:any)=>new Function('document','window','injectButton',`return (${passiveButtonTickSource('injectButton','__salaryQuotaMatchTimer')})()`)(doc,win,scan)
+   tick(hiddenHost); expect(scan).toHaveBeenCalledTimes(0)
+   top.__laojiuPortalPassiveVisible=true
    tick(top);tick(child);expect(scan).toHaveBeenCalledTimes(1)
    doc.visibilityState='hidden';tick(top);tick(child);expect(scan).toHaveBeenCalledTimes(1)
    doc.visibilityState='visible';delete top.__salaryQuotaMatchTimer;tick(child);expect(scan).toHaveBeenCalledTimes(2)
@@ -23,7 +27,7 @@ describe('only passive portal scans are reduced',()=>{
    const scripts=[buildVoucherMergeScript({autoStart:false}),buildVoucherCheckScript(),buildAutoVoucherGenerateScript(),buildAutoVoucherEntryScript(),buildSalaryQuotaMatchScript(),buildSalarySendReviewScript(),buildSalaryPlanInputScript()]
    for(const script of scripts)expect(()=>new Function(script)).not.toThrow()
    const plan=scripts[6]
-   expect(plan).toContain("if (!passiveTick || document.visibilityState !== 'hidden') injectListButton()\n      applyDraftToBatch()")
+   expect(plan).toContain("if (!passiveTick || (document.visibilityState !== 'hidden' && window.__laojiuPortalPassiveVisible !== false)) injectListButton()\n      applyDraftToBatch()")
    expect(scripts[5]).toContain('if (AUTO_START) return runAutoSendReview')
    expect(scripts[5]).toContain('window.__laojiuSalarySendReviewPassiveTick()')
    expect(scripts[4]).toContain('if (AUTO_START) return start()')

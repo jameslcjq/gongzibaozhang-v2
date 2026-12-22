@@ -11,7 +11,7 @@ export function passiveButtonTickSource(callback: 'injectButton' | 'ensureButton
     } catch (error) { /* retain local fallback for isolated child frames */ }
   ` : ''
   return `function () {
-    if (document.visibilityState === 'hidden') return
+    if (document.visibilityState === 'hidden' || window.__laojiuPortalPassiveVisible === false) return
     ${topGuard}
     ${callback}()
   }`

@@ -28,6 +28,8 @@ export type PortalAutomationInstallState = {
   payloadToken: number
   payload?: { token: number; scripts: PortalAutomationScript[]; builtAt: number }
   pendingPayload?: { token: number; promise: Promise<PortalAutomationScript[]> }
+  passiveVisibilityTask?: Promise<void>
+  successfulInstall?: { token: number; webContentsId: number; url: string; completedAt: number }
 }
 
 export type PortalInstallWebview = {
@@ -100,6 +102,7 @@ export function usePortalAutomationInstall<TTab>(deps: {
   portalAutomationInstallState: (tabId: string) => PortalAutomationInstallState
   findTabById: (id: string) => TTab | undefined
   isBusinessAutomationTab: (tab: TTab | undefined, liveUrl?: string) => boolean
+  isPassiveTabActive?: (tabId: string) => boolean
 }) {
   async function buildPortalAutomationScripts(tabId: string): Promise<PortalAutomationScript[] | null> {
     const state = deps.portalAutomationInstallState(tabId)
@@ -124,6 +127,59 @@ export function usePortalAutomationInstall<TTab>(deps: {
     }
   }
 
+  // The Portal webview may remain loaded while its host tab is CSS-hidden.
+  // This boolean is only a performance hint for button discovery, not a
+  // session/authentication check and never a stop signal for business tasks.
+  const passiveActive = (tabId: string) => deps.isPassiveTabActive?.(tabId) ?? true
+  let visibilitySequence = Date.now() * 1000
+  const visibilityCode = (active: boolean) => {
+    const revision = ++visibilitySequence
+    return `if (!Number.isFinite(window.__laojiuPortalPassiveRevision) || window.__laojiuPortalPassiveRevision <= ${revision}) {
+      window.__laojiuPortalPassiveRevision = ${revision};
+      window.__laojiuPortalPassiveVisible = ${active ? 'true' : 'false'};
+    }\n`
+  }
+  const scriptWithVisibility = (tabId: string, code: string) =>
+    visibilityCode(passiveActive(tabId)) + code
+
+  async function refreshPortalPassiveVisibility(tabId: string): Promise<void> {
+    const tab = deps.findTabById(tabId)
+    const wv = deps.webviewMap.get(tabId)
+    if (!tab || !wv) return
+    const state = deps.portalAutomationInstallState(tabId)
+    const current = () => {
+      const latest = deps.findTabById(tabId)
+      if (!latest || deps.webviewMap.get(tabId) !== wv ||
+          deps.portalAutomationInstallState(tabId) !== state) return false
+      try { return deps.isBusinessAutomationTab(latest, wv.getURL()) } catch { return false }
+    }
+    if (!current()) return
+    if (state.passiveVisibilityTask) return state.passiveVisibilityTask
+    const task = (async () => {
+      // Serialize rapid tab switches: an old marker reply cannot outlast the
+      // latest desired state. Navigation always starts new documents with a
+      // safe default and the normal installation supplies the current marker.
+      while (current()) {
+        const active = passiveActive(tabId)
+        const code = visibilityCode(active)
+        let topFallback = false
+        try {
+          const result = await window.salaryApi.execInAllPortalFrames(wv.getWebContentsId(), code)
+          topFallback = !result.mainFrameOk
+        } catch { topFallback = true }
+        if (!current()) return
+        if (topFallback) {
+          try { await wv.executeJavaScript(visibilityCode(passiveActive(tabId))) } catch {}
+        }
+        if (active === passiveActive(tabId)) return
+      }
+    })()
+    state.passiveVisibilityTask = task
+    try { await task } finally {
+      if (state.passiveVisibilityTask === task) state.passiveVisibilityTask = undefined
+    }
+  }
+
   async function installPortalAutomationScriptsNow(tabId: string): Promise<boolean> {
     const tab = deps.findTabById(tabId)
     const wv = deps.webviewMap.get(tabId)
@@ -135,6 +191,7 @@ export function usePortalAutomationInstall<TTab>(deps: {
     if (!deps.isBusinessAutomationTab(tab, liveUrl)) return false
 
     const state = deps.portalAutomationInstallState(tabId)
+    state.successfulInstall = undefined
     const token = state.payloadToken
     const stillCurrent = () => {
       const currentTab = deps.findTabById(tabId)
@@ -153,7 +210,7 @@ export function usePortalAutomationInstall<TTab>(deps: {
       for (const script of scripts) {
         try {
           if (!stillCurrent()) return false
-          await wv.executeJavaScript(script.code)
+          await wv.executeJavaScript(scriptWithVisibility(tabId, script.code))
         } catch (e) {
           console.warn(`${script.name}注入失败`, e)
         }
@@ -162,16 +219,18 @@ export function usePortalAutomationInstall<TTab>(deps: {
     }
 
     let retryNeeded = false
+    let allFramesInstalled = true
     for (const script of scripts) {
       if (!stillCurrent()) return false
       let needsTopLevelFallback = false
       let installedThisScript = false
       try {
-        const res = await window.salaryApi.execInAllPortalFrames(webContentsId, script.code)
+        const res = await window.salaryApi.execInAllPortalFrames(webContentsId, scriptWithVisibility(tabId, script.code))
         if (!stillCurrent()) return false
         const recovery = decidePortalAutomationRecovery(res)
         installedThisScript = !recovery.retry
         needsTopLevelFallback = recovery.fallbackTopLevel
+        if (res.failedCount > 0 || recovery.retry || recovery.fallbackTopLevel) allFramesInstalled = false
         if (res.failedCount > 0) {
           console.warn(
             `${script.name}仅注入成功 ${res.count}/${res.totalCount} 个 frame，交给 safety pass 补装`
@@ -181,19 +240,23 @@ export function usePortalAutomationInstall<TTab>(deps: {
           console.warn(`${script.name}顶层 frame 未注入，执行顶层兜底：`, res.reason || '顶层执行失败')
         }
       } catch (error) {
+        allFramesInstalled = false
         needsTopLevelFallback = true
         console.warn(`${script.name}跨 frame 注入异常，回退到顶层注入`, error)
       }
       if (needsTopLevelFallback) {
         try {
           if (!stillCurrent()) return false
-          await wv.executeJavaScript(script.code)
+          await wv.executeJavaScript(scriptWithVisibility(tabId, script.code))
           installedThisScript = true
         } catch (error) {
           console.warn(`${script.name}顶层注入失败`, error)
         }
       }
       if (!installedThisScript) retryNeeded = true
+    }
+    if (allFramesInstalled && !retryNeeded && stillCurrent()) {
+      try { state.successfulInstall = { token, webContentsId, url: wv.getURL(), completedAt: Date.now() } } catch {}
     }
     return retryNeeded
   }
@@ -245,10 +308,24 @@ export function usePortalAutomationInstall<TTab>(deps: {
     tabId: string,
     delayMs = 600,
     resetRetryBudget = true,
-    reuseRecentPayload = false
+    reuseRecentPayload = false,
+    skipRecentComplete = false
   ): void {
     if (!deps.findTabById(tabId)) return
     const state = deps.portalAutomationInstallState(tabId)
+    const done = state.successfulInstall
+    // Reopening a recently installed tab must not repeat all seven scripts.
+    // Only activation can use this shortcut; actual DOM/frame-load events
+    // always run and partial/failed/safety-pending installations never qualify.
+    if (skipRecentComplete && done && !state.running && state.timer === undefined && !state.safetyPassPending &&
+        done.token === state.payloadToken && Date.now() - done.completedAt <= 15_000 &&
+        state.payload && Date.now() - state.payload.builtAt <= 15_000) {
+      const wv = deps.webviewMap.get(tabId)
+      try {
+        if (wv && wv.getWebContentsId() === done.webContentsId && wv.getURL() === done.url &&
+            deps.isBusinessAutomationTab(deps.findTabById(tabId), done.url)) return
+      } catch {}
+    }
     if (resetRetryBudget) {
       state.retryAttempt = 0
       state.safetyPassPending = true
@@ -274,6 +351,7 @@ export function usePortalAutomationInstall<TTab>(deps: {
   return {
     schedulePortalAutomationInstall,
     installPortalAutomationScripts,
-    buildPortalAutomationScripts
+    buildPortalAutomationScripts,
+    refreshPortalPassiveVisibility
   }
 }

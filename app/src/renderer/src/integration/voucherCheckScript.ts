@@ -2316,7 +2316,7 @@ export function buildVoucherCheckScript(options: VoucherCheckScriptOptions = {})
   }
 
   function injectButton() {
-    if (document.visibilityState === 'hidden') return // passive UI probe only
+    if (document.visibilityState === 'hidden' || window.__laojiuPortalPassiveVisible === false) return // passive UI probe only
     if (!document.body || !isVoucherInputPage(document)) return
     const toolbar = ensureCheckToolbar()
 
