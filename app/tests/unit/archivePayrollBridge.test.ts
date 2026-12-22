@@ -29,6 +29,7 @@ vi.mock('../../src/main/db/connection', () => ({
 import { ensureArchiveSchema } from '../../src/main/db/archiveSchema'
 import {
   ensureArchiveUnit,
+  recordOriginalView,
   importArchiveBatchFiles,
   recordArchiveOcrRun,
   saveArchiveBatchMetadata
@@ -207,6 +208,19 @@ describe('工资档案 → 年度调资 / 绩效工资桥接与标准表自动�
     const readinessBefore = getArchivePayrollYearReadiness(db as never, unitId, unitKey, 2024)
     expect(readinessBefore.totalEntryCount).toBe(1)
     expect(readinessBefore.totalIssueCount).toBe(1)
+
+    const read = () => getArchivePayrollYearReadiness(db as never, unitId, unitKey, 2024)
+    for (let i = 0; i < 120; i++) {
+      recordOriginalView(db as never, unitId, 'tester', 'test', 'test')
+      expect(read().batches).toBe(readinessBefore.batches)
+    }
+    expect(db.prepare("SELECT COUNT(*) n FROM archive_activity WHERE action='view_original'").get()).toEqual({ n: 120 })
+    db.exec('BEGIN')
+    try {
+      expect(read().batches).not.toBe(readinessBefore.batches)
+    } finally { db.exec('ROLLBACK') }
+    db.prepare('UPDATE archive_units SET unit_key=unit_key WHERE unit_id=?').run(unitId)
+    expect(read().batches).not.toBe(readinessBefore.batches)
 
     // 人工采纳标准值 2118 修正李雷这一行后，再次提取应全部自动通过
     const fixedCells = [...firstExtract.summary.issues[0].cells]

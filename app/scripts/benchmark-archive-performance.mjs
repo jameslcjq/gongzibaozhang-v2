@@ -21,7 +21,7 @@ function loadSource(path) {
   return mod.exports
 }
 const { ensureArchiveSchema } = loadSource('src/main/db/archiveSchema.ts')
-const { listArchiveBatches, listArchiveBatchPages } = loadSource('src/main/services/archiveService.ts')
+const { recordOriginalView, listArchiveBatches, listArchiveBatchPages } = loadSource('src/main/services/archiveService.ts')
 const root = mkdtempSync(join(tmpdir(), 'payroll-perf-synthetic-'))
 const path = join(root, 'fixture.sqlite')
 const batches = 40, pages = 10, rows = 15, samples = 30
@@ -81,8 +81,7 @@ async function measure(mode, cache, mmap) {
     for (let n = 0; n < samples; n++) {
       if (mode === 'reopen') db = open(cache, mmap)
       if (mode === 'audit') {
-        db.prepare(`INSERT INTO archive_activity(unit_id,activity_id,action,actor,target_type,target_id,basis_ref,detail_json)
-          VALUES('synthetic-a',?,'view_original','tester','file','1-1','test','{}')`).run('test-' + n)
+        recordOriginalView(db, 'synthetic-a', 'tester', '1-1', 'test')
       }
       sqlCount = 0
       const start = performance.now()

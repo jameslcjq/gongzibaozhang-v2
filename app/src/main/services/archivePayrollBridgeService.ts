@@ -16,7 +16,7 @@ import type {
 import { ROSTER_TYPE_LABELS } from '../../shared/salaryRosterParser'
 import type { BackpayActivePerson } from '../../shared/salaryAdjustmentBackpay'
 import { compareYm, isValidYm } from '../../shared/salaryAdjustmentBackpay'
-import { rowArchiveYear, getArchiveBatchMetadata, listArchiveBatches, listArchiveBatchPages } from './archiveService'
+import { archiveDataVersion, rowArchiveYear, getArchiveBatchMetadata, listArchiveBatches, listArchiveBatchPages } from './archiveService'
 import { buildSchoolTeacherReadContext, getEnrichedArchivePageDetail } from './archiveAutoMatchService'
 import { getArchiveWatcherStatus } from './archiveImportWatcher'
 
@@ -600,33 +600,17 @@ export function extractBriefRecordsFromArchiveBatches(
   }
 }
 
-let readinessCache: {
+type ReadinessEntry = {
   key: string
   batches: ArchiveBatchPayrollSummary[]
   totalEntryCount: number
   totalIssueCount: number
-} | null = null
+}
+let readinessByConnection = new WeakMap<Database, Map<string, ReadinessEntry>>()
 
 /** 在手工改绑/解绑等变更后主动清除左侧菜单就绪度缓存。 */
 export function invalidateArchiveBridgeReadinessCache(): void {
-  readinessCache = null
-}
-
-function computeArchiveStateSignature(db: Database, unitId: string): string {
-  const row = db
-    .prepare<
-      [string, string, string, string, string],
-      { p: number; r: number; v: number; b: string | null; j: string | null }
-    >(
-      `SELECT
-        (SELECT COUNT(*) FROM archive_pages WHERE unit_id = ?) AS p,
-        (SELECT COUNT(*) FROM archive_runs WHERE unit_id = ?) AS r,
-        (SELECT COUNT(*) FROM archive_revisions WHERE unit_id = ?) AS v,
-        (SELECT COUNT(*) || ':' || COALESCE(MAX(confirmed_at), '') || ':' || COALESCE(MAX(revoked_at), '') FROM archive_bindings WHERE unit_id = ?) AS b,
-        (SELECT MAX(updated_at) || ':' || COUNT(*) FROM archive_jobs WHERE unit_id = ?) AS j`
-    )
-    .get(unitId, unitId, unitId, unitId, unitId)
-  return `${row?.p ?? 0}:${row?.r ?? 0}:${row?.v ?? 0}:${row?.b ?? ''}:${row?.j ?? ''}`
+  readinessByConnection = new WeakMap()
 }
 
 /**
@@ -640,7 +624,10 @@ export function getArchivePayrollYearReadiness(
   targetYear: number = new Date().getFullYear()
 ): ArchivePayrollYearReadiness {
   const watcher = getArchiveWatcherStatus()
-  const sigKey = `${unitId}:${unitKey}:${targetYear}:${computeArchiveStateSignature(db, unitId)}`
+  const key = JSON.stringify([unitId, unitKey, targetYear])
+  const sigKey = archiveDataVersion(db)
+  const cache = readinessByConnection.get(db) ?? new Map<string, ReadinessEntry>()
+  const readinessCache = db.inTransaction ? undefined : cache.get(key)
   if (readinessCache && readinessCache.key === sigKey) {
     return {
       year: targetYear,
@@ -664,11 +651,10 @@ export function getArchivePayrollYearReadiness(
   }
   const totalEntryCount = summaries.reduce((acc, s) => acc + s.entryCount, 0)
   const totalIssueCount = summaries.reduce((acc, s) => acc + s.issueCount, 0)
-  readinessCache = {
-    key: sigKey,
-    batches: summaries,
-    totalEntryCount,
-    totalIssueCount
+  if (!db.inTransaction && sigKey === archiveDataVersion(db)) {
+    if (!cache.has(key) && cache.size >= 4) cache.clear()
+    cache.set(key, { key: sigKey, batches: summaries, totalEntryCount, totalIssueCount })
+    readinessByConnection.set(db, cache)
   }
   return {
     year: targetYear,

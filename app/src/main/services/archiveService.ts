@@ -57,6 +57,26 @@ function normalizeUnitKey(unitKey: string): string {
   return clean
 }
 
+// SQLite total_changes also counts rolled-back writes. Only discount a known,
+// single autocommit view audit. Triggers, other connections and writes invalidate.
+const viewAudits = new WeakMap<Database, number>()
+function changes(db: Database): number {
+  return db.prepare<[], { n: number }>('SELECT total_changes() n').get()!.n
+}
+
+export function archiveDataVersion(db: Database): string {
+  return JSON.stringify([changes(db) - (viewAudits.get(db) ?? 0),
+    db.pragma('data_version', { simple: true }), db.pragma('schema_version', { simple: true })])
+}
+
+export function recordOriginalView(db: Database, unitId: string, actor: string, fileId: string, basis: string) {
+  const before = db.inTransaction ? undefined : changes(db)
+  recordActivity(db, unitId, 'view_original', actor, 'file', fileId, basis)
+  if (before !== undefined && !db.inTransaction && changes(db) === before + 1) {
+    viewAudits.set(db, (viewAudits.get(db) ?? 0) + 1)
+  }
+}
+
 function recordActivity(
   db: Database,
   unitId: string,
@@ -170,14 +190,23 @@ function detectArchiveType(headings: string[], cells: string[]): ArchiveBatchCha
 }
 const dateIndexes = new WeakMap<Database, { unit: string; stamp: string; pages: Map<string, PageDates> }>()
 
+type LatestJob = { target_ref: string; payload_json: string; updated_at: string; created_by: string }
+
+function latestJobs(db: Database, unit: string, kind: 'ocr' | 'batch_import') {
+  const jobs = db.prepare<[string, string, string], LatestJob>(
+    `SELECT target_ref, payload_json, updated_at, created_by FROM archive_jobs WHERE rowid IN (
+      SELECT MAX(rowid) FROM archive_jobs WHERE unit_id = ? AND job_kind = ?
+        AND (? != 'ocr' OR status = 'succeeded') GROUP BY target_ref)`
+  ).all(unit, kind, kind)
+  return new Map(jobs.map(job => [job.target_ref, job]))
+}
+
 function archiveDates(db: Database, unit: string) {
-  const stamp = JSON.stringify([
-    db.prepare('SELECT total_changes() AS changes').get(),
-    db.pragma('data_version', { simple: true })
-  ])
+  const stamp = archiveDataVersion(db)
   const prev = dateIndexes.get(db)
   if (!db.inTransaction && prev?.unit === unit && prev.stamp === stamp) return prev.pages
   const pages = new Map<string, PageDates>()
+  const layouts = latestJobs(db, unit, 'ocr')
   const records = db.prepare(
     "SELECT p.batch_id,p.page_id,r.run_id,coalesce(v.reviewed_json,a.raw_json) cells " +
     "FROM archive_pages p JOIN archive_runs r ON r.rowid=(SELECT max(t.rowid) FROM archive_runs t " +
@@ -189,7 +218,7 @@ function archiveDates(db: Database, unit: string) {
   for (const r of records) {
     let page = pages.get(r.page_id)
     if (!page) {
-      const layout = loadLatestPageOcrLayoutMeta(db,unit,r.page_id)
+      const layout = parseLayoutJob(layouts.get(r.page_id))
       page = {batch:r.batch_id, months:[], headings:layout?.runId === r.run_id ? layout.headings : []}
       pages.set(r.page_id,page)
     }
@@ -234,6 +263,11 @@ export function getArchiveBatchMetadata(
     )
     .get(unitId, batchMetaTargetRef(cleanBatchId))
 
+  return parseBatchMetadata(row, cleanBatchId, () => inferArchiveBatchYear(db, unitId, cleanBatchId))
+}
+
+function parseBatchMetadata(row: Omit<LatestJob, 'target_ref'> | undefined, cleanBatchId: string,
+  inferYear: () => number): ArchiveBatchMetadata {
   if (row?.payload_json) {
     try {
       const parsed = JSON.parse(row.payload_json) as Partial<ArchiveBatchMetadata>
@@ -257,7 +291,7 @@ export function getArchiveBatchMetadata(
 
   return {
     batchId: cleanBatchId,
-    archiveYear: inferArchiveBatchYear(db, unitId, cleanBatchId),
+    archiveYear: inferYear(),
     changeType: '',
     title: cleanBatchId,
     yearInferred: true,
@@ -391,9 +425,17 @@ export function listArchiveBatches(db: Database, unitId: string): ArchiveBatchSu
 
   const results: ArchiveBatchSummary[] = []
   const dates = archiveDates(db,unitId)
+  const metadata = latestJobs(db, unitId, 'batch_import')
+  const newest = new Map<string, number>()
+  for (const page of dates.values()) {
+    for (const month of page.months) {
+      if (month) newest.set(page.batch, Math.max(newest.get(page.batch) ?? 0, Number(month.slice(0, 4))))
+    }
+  }
   for (const [batchId, info] of grouped.entries()) {
     const sorted = [...info.pageNos].sort((a, b) => a - b)
-    const meta = getArchiveBatchMetadata(db, unitId, batchId)
+    const meta = parseBatchMetadata(metadata.get(batchMetaTargetRef(batchId)), batchId,
+      () => newest.get(batchId) ?? Number(batchId.match(/(?:19|20)\d{2}/)?.[0] || new Date().getFullYear()))
     let publishStatus: ArchiveBatchPublishStatus = 'draft'
     const publishPayload = publish.get(`batch-publish:${batchId}`)
     if (publishPayload) {
@@ -531,6 +573,10 @@ function loadLatestPageOcrLayoutMeta(db: Database, unitId: string, pageId: strin
        ORDER BY rowid DESC LIMIT 1`
     )
     .get(unitId, pageId)
+  return parseLayoutJob(job)
+}
+
+function parseLayoutJob(job?: { payload_json: string }): ArchivePageOcrLayoutMeta | null {
   if (!job?.payload_json) return null
   try {
     const parsed = JSON.parse(job.payload_json) as Record<string, unknown>
@@ -1538,7 +1584,7 @@ export function readArchiveFilePreview(
     if (layout) cacheOrientedArchivePage(originalsRoot, unitId, page_id, original.bytes, layout, forbiddenRoots, true, db)
   }
   scheduleMissingArchiveCopies(db, originalsRoot, unitId, forbiddenRoots)
-  recordActivity(db, unitId, 'view_original', cleanActor, 'file', fileId, fileRow.sha256.slice(0, 12), {})
+  recordOriginalView(db, unitId, cleanActor, fileId, fileRow.sha256.slice(0, 12))
   const mime = original.ext === 'png' ? 'image/png' : 'image/jpeg'
   return {
     fileId,

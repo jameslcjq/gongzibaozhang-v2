@@ -13,6 +13,10 @@ vi.mock('node:module', () => ({ createRequire: () => () => class {
   close() { this.open = false }
   transaction<T>(fn: () => T) { return () => fn() }
   exec() { if (!this.open) throw new Error('closed database') }
+  pragma(key: string) {
+    return ({ journal_mode: 'wal', synchronous: 1, busy_timeout: 5000, cache_size: -8000,
+      mmap_size: 0, foreign_keys: 1, temp_store: 2 } as Record<string, unknown>)[key]
+  }
   prepare() { return { all: () => [], get: () => undefined, run: () => ({}) } }
 } }))
 vi.mock('../../src/main/config/paths', () => ({ getDataPath: () => '/isolated/salary.sqlite' }))

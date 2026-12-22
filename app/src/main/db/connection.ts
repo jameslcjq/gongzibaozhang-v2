@@ -60,6 +60,11 @@ export function getDatabase(): Promise<DatabaseConnection> {
   return dbInitPromise
 }
 
+export function readSqliteSettings(database: DatabaseConnection) {
+  const names = ['journal_mode', 'synchronous', 'busy_timeout', 'cache_size', 'mmap_size', 'foreign_keys', 'temp_store']
+  return Object.fromEntries(names.map(name => [name, database.pragma(name, { simple: true })]))
+}
+
 async function initDatabase(): Promise<DatabaseConnection> {
   databasePath = getDataPath('salary-system.sqlite')
   await mkdir(dirname(databasePath), { recursive: true })
@@ -79,6 +84,12 @@ async function initDatabase(): Promise<DatabaseConnection> {
     PRAGMA foreign_keys = ON;
     PRAGMA temp_store = MEMORY;
   `)
+    const settings = readSqliteSettings(database)
+    const expected = { journal_mode: 'wal', synchronous: 1, busy_timeout: 5000, cache_size: -cacheKiB,
+      mmap_size: 0, foreign_keys: 1, temp_store: 2 }
+    for (const [key, value] of Object.entries(expected)) {
+      if (settings[key] !== value) console.warn('[db] SQLite 参数与预期不同', key, settings[key], value)
+    }
     await exec(database, readRetainedSchemaSql())
     await ensureSystemTables(database)
     await ensureHistorySalarySchema(database)
