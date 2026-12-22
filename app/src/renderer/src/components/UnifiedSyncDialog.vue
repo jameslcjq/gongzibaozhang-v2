@@ -17,7 +17,11 @@ const loading = ref(false)
 const actionLoading = ref('')
 const status = ref<UnifiedSyncStatus | null>(null)
 const result = ref<UnifiedSyncRunResult | null>(null)
-const conflicts = ref<UnifiedSyncConflict[]>([])
+type Cursor = import('@shared/sync/runtime').ConflictCursor
+type ConflictRow = UnifiedSyncConflict | import('@shared/sync/runtime').ConflictListItem
+const conflicts = ref<ConflictRow[]>([])
+const cursors = ref<Array<Cursor | undefined>>([undefined])
+const hasNext = ref(false)
 const conflictDetailsVisible = ref(false)
 const conflictDetailsLoading = ref(false)
 const conflictDetailsError = ref('')
@@ -53,20 +57,47 @@ function clearConflictDetails(): void {
   conflictDetailsError.value = ''
 }
 
-async function refreshConflictDetails(): Promise<void> {
+async function refreshConflictDetails(reset = true): Promise<void> {
+  if (reset) cursors.value = [undefined]
+  hasNext.value = false
   clearConflictDetails()
   if (!props.modelValue || !conflictDetailsVisible.value || !status.value?.openConflicts) return
   const requestId = conflictReadId
   conflictDetailsLoading.value = true
   try {
-    const items = await window.salaryApi.listUnifiedSyncConflicts()
+    const items = await window.salaryApi.listUnifiedSyncConflicts({ mode: 'summary', before: cursors.value.at(-1) })
     if (requestId !== conflictReadId || !props.modelValue || !conflictDetailsVisible.value) return
-    conflicts.value = items
+    hasNext.value = items.length > 50
+    conflicts.value = items.slice(0, 50)
   } catch (error) {
     if (requestId !== conflictReadId) return
     conflictDetailsError.value = error instanceof Error ? error.message : '读取冲突明细失败'
   } finally {
     if (requestId === conflictReadId) conflictDetailsLoading.value = false
+  }
+}
+
+async function moveConflicts(next: boolean) {
+  if (actionLoading.value || conflictDetailsLoading.value) return
+  if (next) {
+    const last = conflicts.value.at(-1)
+    if (!last || !hasNext.value) return
+    cursors.value.push({ id: last.id, createdAt: last.createdAt })
+  } else if (cursors.value.length > 1) cursors.value.pop()
+  await refreshConflictDetails(false)
+}
+
+async function expandConflict(row: ConflictRow, expanded: ConflictRow[]) {
+  if (!row.summaryOnly || !expanded.includes(row) || !conflicts.value.includes(row)) return
+  const request = conflictReadId
+  try {
+    const [detail] = await window.salaryApi.listUnifiedSyncConflicts({ mode: 'detail', id: row.id })
+    if (request !== conflictReadId || !conflicts.value.includes(row) || !props.modelValue) return
+    if (!detail || detail.summaryOnly || detail.id !== row.id || detail.createdAt !== row.createdAt ||
+        detail.tableName !== row.tableName) return refreshConflictDetails()
+    Object.assign(row, detail, { summaryOnly: false })
+  } catch {
+    if (request === conflictReadId) ElMessage.error('读取冲突详情失败，请收起后重试')
   }
 }
 
@@ -192,7 +223,7 @@ async function resolveConflict(
   conflict: UnifiedSyncConflict,
   decision: 'keep-local' | 'take-peer'
 ): Promise<void> {
-  if (actionLoading.value || conflictDetailsLoading.value || !conflictDetailsVisible.value || !conflicts.value.some(item => item === conflict)) return
+  if (conflict.summaryOnly || actionLoading.value || conflictDetailsLoading.value || !conflictDetailsVisible.value || !conflicts.value.some(item => item === conflict)) return
   const action = decision === 'keep-local' ? '保留本机数据' : '采用对端数据'
   const deletesMonth = conflict.historyMonth && (decision === 'keep-local' ? conflict.historyMonth.localDeleted : conflict.historyMonth.peerDeleted)
   try {
@@ -429,11 +460,12 @@ watch(
           </el-button>
           <div v-if="conflictDetailsVisible" v-loading="conflictDetailsLoading">
             <el-alert v-if="conflictDetailsError" type="error" :closable="false" :title="conflictDetailsError" />
-            <el-button v-if="conflictDetailsError" size="small" @click="refreshConflictDetails">重新读取</el-button>
-          <el-table v-else :data="conflicts" border size="small" max-height="300">
+            <el-button v-if="conflictDetailsError" size="small" @click="refreshConflictDetails()">重新读取</el-button>
+          <el-table v-else :data="conflicts" row-key="id" @expand-change="expandConflict" border size="small" max-height="300">
             <el-table-column type="expand">
               <template #default="{ row }">
-                <div v-if="row.historyMonth" class="travel-conflict-details">
+                <div v-if="row.summaryOnly">正在读取明细…</div>
+                <div v-else-if="row.historyMonth" class="travel-conflict-details">
                   <p>{{ row.historyMonth.label }}：本机 {{ row.historyMonth.localCount }} 行，对端 {{ row.historyMonth.peerCount }} 行。请展开核对全部差异，再选择采用哪一份整月档案；不会逐人混合。</p>
                   <p>实发合计：本机 {{ row.historyMonth.localActualPay ?? '字段不齐，请逐项核对' }}；对端 {{ row.historyMonth.peerActualPay ?? '字段不齐，请逐项核对' }}。</p>
                   <el-table :data="row.historyMonth.differences" border size="small" max-height="440">
@@ -451,12 +483,12 @@ watch(
             <el-table-column prop="createdAt" label="发现时间" width="180" />
             <el-table-column label="本机记录" min-width="230" show-overflow-tooltip>
               <template #default="{ row }">
-                {{ row.historyMonth ? '整月 ' + row.historyMonth.localCount + ' 行（展开查看差异）' : summarizeConflictValues(row.tableName, row.localValues, '本机无此记录') }}
+                {{ row.summaryOnly ? '展开核对' : row.historyMonth ? '整月 ' + row.historyMonth.localCount + ' 行（展开查看差异）' : summarizeConflictValues(row.tableName, row.localValues, '本机无此记录') }}
               </template>
             </el-table-column>
             <el-table-column label="对端记录" min-width="230" show-overflow-tooltip>
               <template #default="{ row }">
-                {{ row.historyMonth ? '整月 ' + row.historyMonth.peerCount + ' 行（展开查看差异）' : row.incomingOperation === 'delete'
+                {{ row.summaryOnly ? '展开核对' : row.historyMonth ? '整月 ' + row.historyMonth.peerCount + ' 行（展开查看差异）' : row.incomingOperation === 'delete'
                   ? '对端已删除此记录'
                   : summarizeConflictValues(row.tableName, row.incomingValues, '对端记录无可显示字段') }}
               </template>
@@ -467,7 +499,7 @@ watch(
                   link
                   type="primary"
                   :loading="actionLoading === `conflict-${row.id}`"
-                  :disabled="Boolean(actionLoading) || conflictDetailsLoading"
+                  :disabled="row.summaryOnly || Boolean(actionLoading) || conflictDetailsLoading"
                   @click="resolveConflict(row, 'keep-local')"
                 >
                   保留本机
@@ -476,7 +508,7 @@ watch(
                   link
                   type="danger"
                   :loading="actionLoading === `conflict-${row.id}`"
-                  :disabled="Boolean(actionLoading) || conflictDetailsLoading"
+                  :disabled="row.summaryOnly || Boolean(actionLoading) || conflictDetailsLoading"
                   @click="resolveConflict(row, 'take-peer')"
                 >
                   采用对端
@@ -484,6 +516,11 @@ watch(
               </template>
             </el-table-column>
           </el-table>
+          <div v-if="cursors.length > 1 || hasNext">
+            <el-button :disabled="cursors.length === 1 || conflictDetailsLoading" @click="moveConflicts(false)">上一页</el-button>
+            第 {{ cursors.length }} 页
+            <el-button :disabled="!hasNext || conflictDetailsLoading" @click="moveConflicts(true)">下一页</el-button>
+          </div>
           </div>
         </section>
 

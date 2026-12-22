@@ -191,8 +191,9 @@ const salaryApi = {
     ipcRenderer.invoke('sync:run'),
   resetUnifiedSync: (): Promise<UnifiedSyncStatus> =>
     ipcRenderer.invoke('sync:reset'),
-  listUnifiedSyncConflicts: (): Promise<UnifiedSyncConflict[]> =>
-    ipcRenderer.invoke('sync:list-conflicts'),
+  listUnifiedSyncConflicts: (query?: import('@shared/sync/runtime').ConflictRead):
+    Promise<Array<UnifiedSyncConflict | import('@shared/sync/runtime').ConflictListItem>> =>
+    ipcRenderer.invoke('sync:list-conflicts', query),
   resolveUnifiedSyncConflict: (
     conflictId: number,
     decision: 'keep-local' | 'take-peer'

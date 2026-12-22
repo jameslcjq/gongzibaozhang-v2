@@ -48,6 +48,23 @@ function deferred<T>(){let resolve!:(v:T)=>void;const promise=new Promise<T>(r=>
 afterEach(()=>{vi.unstubAllGlobals();vi.clearAllMocks()})
 
 describe('同步冲突明细只在展开时读取',()=>{
+  it('摘要不能直接处理，展开一条只取该条正文', async () => {
+    const summary = { id: 1, tableName: 'app_settings', createdAt: 'today', summaryOnly: true }
+    const list = vi.fn().mockResolvedValueOnce([summary]).mockResolvedValueOnce([{ ...conflict(1), createdAt: 'today' }])
+    const {api,app,props,state} = fixture({listUnifiedSyncConflicts: list})
+    try {
+      props.modelValue = true
+      await settle()
+      await state.toggleConflictDetails()
+      const item = state.conflicts[0]
+      await state.resolveConflict(item, 'take-peer')
+      expect(api.resolveUnifiedSyncConflict).not.toHaveBeenCalled()
+      await state.expandConflict(item, [item])
+      expect(list).toHaveBeenLastCalledWith({mode:'detail', id:1})
+      expect(state.conflicts[0].summaryOnly).toBe(false)
+    } finally { app.unmount() }
+  })
+
   it('显示未处理数量但不读取明细，展开后才读取、收起后释放内容',async()=>{
     const {api,app,props,state}=fixture()
     try{

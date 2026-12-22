@@ -43,6 +43,8 @@ import {
   type SyncInitialActionResult,
   type SyncRowPayload,
   type UnifiedSyncConflict,
+  type ConflictRead,
+  type ConflictListItem,
   type UnifiedSyncPayload,
   type UnifiedSyncRunResult,
   type UnifiedSyncStatus
@@ -2103,15 +2105,31 @@ export async function initializeUnifiedSyncRuntime(
   }
 }
 
+export async function listUnifiedSyncConflicts(database: DatabaseConnection): Promise<UnifiedSyncConflict[]>
+export async function listUnifiedSyncConflicts(database: DatabaseConnection, query: ConflictRead): Promise<Array<ConflictListItem | UnifiedSyncConflict>>
 export async function listUnifiedSyncConflicts(
-  database: DatabaseConnection
-): Promise<UnifiedSyncConflict[]> {
+  database: DatabaseConnection, query?: ConflictRead
+): Promise<Array<ConflictListItem | UnifiedSyncConflict>> {
   assertDevelopmentExternalAction('统一同步')
-  return withExclusiveBusinessOperation('核对同步冲突', () => listUnifiedSyncConflictsExclusive(database))
+  return withExclusiveBusinessOperation('核对同步冲突', async () => {
+    if (query === undefined) return listUnifiedSyncConflictsExclusive(database)
+    if (query?.mode === 'detail' && Number.isSafeInteger(query.id) && query.id > 0) {
+      return listUnifiedSyncConflictsExclusive(database, query.id)
+    }
+    if (query?.mode !== 'summary') throw new Error('无效的冲突查询')
+    const cursor = query.before
+    if (cursor !== undefined && (!Number.isSafeInteger(cursor?.id) || cursor.id <= 0 ||
+        typeof cursor.createdAt !== 'string' || cursor.createdAt.length > 100)) throw new Error('无效的冲突分页位置')
+    const rows = await all<{ id: number; table_name: string; created_at: string }>(database,
+      `SELECT id, table_name, created_at FROM sync_conflicts WHERE status = 'open'
+       ${cursor ? 'AND (created_at, id) < (?, ?)' : ''}
+       ORDER BY created_at DESC, id DESC LIMIT 51`, cursor ? [cursor.createdAt, cursor.id] : [])
+    return rows.map(row => ({ summaryOnly: true as const, id: row.id, tableName: row.table_name, createdAt: row.created_at }))
+  })
 }
 
 async function listUnifiedSyncConflictsExclusive(
-  database: DatabaseConnection
+  database: DatabaseConnection, id?: number
 ): Promise<UnifiedSyncConflict[]> {
   const rows = await all<{
     id: number
@@ -2130,8 +2148,9 @@ async function listUnifiedSyncConflictsExclusive(
     `SELECT id, table_name, sync_uid, source_node_id, sequence, base_revision,
             local_revision, incoming_payload_json, local_payload_json, status, created_at
      FROM sync_conflicts
-     WHERE status = 'open'
-     ORDER BY created_at DESC, id DESC`
+     WHERE status = 'open' ${id === undefined ? '' : 'AND id = ?'}
+     ORDER BY created_at DESC, id DESC`,
+    id === undefined ? [] : [id]
   )
   const registrations = await listSyncableTableRegistrations(database).catch(() => [])
   const byName = registrationMap(registrations)

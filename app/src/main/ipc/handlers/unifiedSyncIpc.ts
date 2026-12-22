@@ -39,8 +39,9 @@ export function registerUnifiedSyncIpc(ipcMain: Pick<IpcMain, 'handle'>): void {
   ipcMain.handle('sync:reset', async () => {
     return resetUnifiedSync(await getDatabase())
   })
-  ipcMain.handle('sync:list-conflicts', async () => {
-    return listUnifiedSyncConflicts(await getDatabase())
+  ipcMain.handle('sync:list-conflicts', async (_event, query) => {
+    const db = await getDatabase()
+    return query === undefined ? listUnifiedSyncConflicts(db) : listUnifiedSyncConflicts(db, query)
   })
   ipcMain.handle(
     'sync:resolve-conflict',

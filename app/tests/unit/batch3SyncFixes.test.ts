@@ -184,6 +184,27 @@ describe('R-AUDIT-20261126-25 同步落库后自动刷新人员状态', () => {
   })
 })
 
+it('同时间戳的千条冲突按游标读取，不预读正文，新插入不挤掉旧行', async () => {
+  const insert = a.prepare(`INSERT INTO sync_conflicts(table_name,sync_uid,source_node_id,sequence,
+    incoming_payload_json,local_payload_json,created_at) VALUES ('test',?,'B',?,'{}','{}','2026-01-01')`)
+  for (let i = 0; i < 1000; i++) insert.run('synthetic-' + i, i)
+  const ids: number[] = []
+  let before: { createdAt: string; id: number } | undefined
+  for (let page = 0; page < 20; page++) {
+    const items = await listUnifiedSyncConflicts(a as never, { mode: 'summary', before })
+    expect(items).toHaveLength(page === 19 ? 50 : 51)
+    expect(Object.keys(items[0]).sort()).toEqual(['createdAt','id','summaryOnly','tableName'])
+    ids.push(...items.slice(0, 50).map(item => item.id))
+    before = { id: items[49].id, createdAt: items[49].createdAt }
+    if (page === 0) insert.run('late', 1001)
+  }
+  expect(new Set(ids).size).toBe(1000)
+  expect(ids).toEqual([...ids].sort((x, y) => y - x))
+  const detail = await listUnifiedSyncConflicts(a as never, { mode: 'detail', id: ids[0] })
+  expect(detail).toHaveLength(1)
+  expect(detail[0]).toHaveProperty('localValues')
+})
+
 describe('R-AUDIT-20261126-26 双机独立新建同设置项冲突处理与无关表隔离', () => {
   it('同 key 内容相同且 sync_uid 不同时自动合并，不报错不造冲突', async () => {
     a.prepare(`INSERT INTO app_settings (key, value, sync_uid) VALUES ('unit_name', '测试学校', 'uid-z')`).run()
