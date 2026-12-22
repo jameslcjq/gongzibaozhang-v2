@@ -135,17 +135,39 @@ function inferPeriodFromMasterRows(rows: Record<string, unknown>[]): string {
   return ''
 }
 
+type MasterSourceSummary = { rowCount: number; period: string }
+
+async function readMasterSourceSummary(tableName: '在职工资' | '退休工资' | '其他工资'): Promise<MasterSourceSummary> {
+  try {
+    const db = await getDatabase()
+    // Overview needs count and the first recognizable period, never salary/identity columns.
+    // The retained schema uses id INTEGER PRIMARY KEY (rowid). Preserve the original
+    // table-scan order of the first occurrence and let the existing JS parser interpret values.
+    const groups = await all<Record<string, unknown>>(db, `SELECT
+      t."业务年度" AS "业务年度", t."月份" AS "月份", COUNT(*) AS row_count
+      FROM "${tableName}" AS t
+      GROUP BY typeof(t."业务年度"), t."业务年度" COLLATE BINARY, typeof(t."月份"), t."月份" COLLATE BINARY
+      ORDER BY MIN(t.rowid)`)
+    return {
+      rowCount: groups.reduce((sum, group) => sum + Number(group.row_count), 0),
+      period: inferPeriodFromMasterRows(groups)
+    }
+  } catch {
+    // Old/malformed schemas may omit the period columns. Preserve the former safe
+    // fallback and counts rather than assuming the table is empty.
+    const rows = await readTableRowsSafe(tableName)
+    return { rowCount: rows.length, period: inferPeriodFromMasterRows(rows) }
+  }
+}
+
 export async function getBudgetSalarySourceSummary(): Promise<BudgetPersonnelSalarySourceSummary> {
   const periods = await listHistorySalaryPeriods()
-  const [activeRows, retiredRows, otherRows] = await Promise.all([
-    readTableRowsSafe('在职工资'),
-    readTableRowsSafe('退休工资'),
-    readTableRowsSafe('其他工资')
+  const [active, retired, other] = await Promise.all([
+    readMasterSourceSummary('在职工资'),
+    readMasterSourceSummary('退休工资'),
+    readMasterSourceSummary('其他工资')
   ])
-  const currentPeriod =
-    inferPeriodFromMasterRows(activeRows) ||
-    inferPeriodFromMasterRows(retiredRows) ||
-    inferPeriodFromMasterRows(otherRows)
+  const currentPeriod = active.period || retired.period || other.period
 
   return {
     historyPeriods: periods.map((p) => ({
@@ -157,11 +179,11 @@ export async function getBudgetSalarySourceSummary(): Promise<BudgetPersonnelSal
       snapshotSource: p.snapshotSource
     })),
     currentMaster: {
-      available: activeRows.length + retiredRows.length + otherRows.length > 0,
+      available: active.rowCount + retired.rowCount + other.rowCount > 0,
       period: currentPeriod,
-      activeCount: activeRows.length,
-      retiredCount: retiredRows.length,
-      otherCount: otherRows.length
+      activeCount: active.rowCount,
+      retiredCount: retired.rowCount,
+      otherCount: other.rowCount
     }
   }
 }
