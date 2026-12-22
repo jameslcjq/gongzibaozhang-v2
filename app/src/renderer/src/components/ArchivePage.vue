@@ -1654,110 +1654,135 @@ async function autoMatchEntireBatch(): Promise<void> {
   }
 }
 
-async function applySuggestedNameCorrection(row: ArchiveRowDetail, silent = false): Promise<boolean> {
-  const corr = row.suggestedNameCorrection
-  if (!corr || !selectedPageId.value) return false
+// A delayed acknowledgement may still describe a successful write on the old page.
+// Do not use the new selection to finish that operation, even after A → B → A.
+let reviewEpoch = 0
+let activeReview: symbol | undefined
+watch([() => props.active, selectedBatchId, selectedPageId, activeTab, archiveViewMode], () => {
+  reviewEpoch++
+  activeReview = undefined
+  if (fixDialogVisible.value) fixDialogVisible.value = false
+  if (assignDialogVisible.value) assignDialogVisible.value = false
+}, { flush: 'sync' })
+
+function captureReview() {
+  const pageId = selectedPageId.value
+  const batchId = selectedBatchId.value
+  const epoch = reviewEpoch
+  const scope = archiveScope
+  const batch = batchRequest
+  const request = pageRequest
+  const current = () => props.active && canReview.value && hasPerm('archive.view') &&
+    scope === archiveScope && epoch === reviewEpoch && batch === batchRequest &&
+    request === pageRequest && selectedPageId.value === pageId && selectedBatchId.value === batchId
+  return { pageId, batchId, current }
+}
+
+function invalidateRowPreview(pageId: string): void {
+  previewCacheRevision++
+  pageSliceCache.delete(pageId)
+}
+
+async function runPageReview(action: (target: ReturnType<typeof captureReview>) => Promise<void>) {
+  const target = captureReview()
+  if (!target.current() || !target.pageId || activeReview) return
+  const token = Symbol()
+  activeReview = token
   try {
-    const sourceCells = [...(row.latestRevision?.reviewedCells ?? row.rawCells)]
-    const norm = (s: string) => String(s ?? '').replace(/[\s\u3000·•.]/g, '').trim()
-    let replaced = false
-    const updatedCells = sourceCells.map((cell) => {
-      if (!replaced && norm(cell) === norm(corr.wrongName)) {
-        replaced = true
-        return corr.targetName
-      }
-      return String(cell ?? '')
-    })
-
-    if (replaced) {
-      pageDetail.value = await window.salaryApi.payrollArchive.fixRowAndRematch({
-        pageId: selectedPageId.value,
-        rowId: row.rowId,
-        runId: row.runId,
-        reviewedCells: updatedCells
-      })
-      const refreshedRow = pageDetail.value?.rows.find((r) => r.rowId === row.rowId && r.runId === row.runId)
-      if (corr.teacherKey && refreshedRow && refreshedRow.matchStatus !== 'ready') {
-        pageDetail.value = await window.salaryApi.payrollArchive.assignRowTeacher({
-          pageId: selectedPageId.value,
-          rowId: row.rowId,
-          runId: row.runId,
-          teacherKey: corr.teacherKey
-        })
-      }
-    } else if (corr.teacherKey) {
-      pageDetail.value = await window.salaryApi.payrollArchive.assignRowTeacher({
-        pageId: selectedPageId.value,
-        rowId: row.rowId,
-        runId: row.runId,
-        teacherKey: corr.teacherKey
-      })
-    } else {
-      return false
-    }
-
-    if (!silent) {
-      batchPublishState.value = await window.salaryApi.payrollArchive.getBatchPublishState(selectedBatchId.value)
-      activeRowId.value = row.rowId
-      markEditedIfPublished()
-      ElMessage.success(`已自动将「${corr.wrongName}」更新为「${corr.targetName}」并重新匹配`)
-      await nextTick()
-      await renderWhitelistMaskCanvas()
-    }
-    return true
+    await action(target)
   } catch (error) {
-    if (!silent) ElMessage.error(error instanceof Error ? error.message : String(error))
-    return false
+    if (target.current()) ElMessage.error(error instanceof Error ? error.message : String(error))
+  } finally {
+    if (activeReview === token) activeReview = undefined
   }
+}
+
+type ReviewTarget = ReturnType<typeof captureReview>
+
+async function acceptReviewedPage(target: ReviewTarget, result: Promise<ArchivePageDetail>) {
+  const detail = await result
+  invalidateRowPreview(target.pageId)
+  if (!target.current() || detail.page.pageId !== target.pageId) return false
+  pageDetail.value = detail
+  markEditedIfPublished()
+  return true
+}
+
+async function refreshReviewedBatch(target: ReviewTarget) {
+  if (!target.current()) return false
+  const state = await window.salaryApi.payrollArchive.getBatchPublishState(target.batchId)
+  if (!target.current()) return false
+  batchPublishState.value = state
+  markEditedIfPublished()
+  await nextTick()
+  if (target.current()) await renderWhitelistMaskCanvas()
+  return target.current()
+}
+
+async function correctSuggestedRow(target: ReviewTarget, row: ArchiveRowDetail): Promise<boolean> {
+  const corr = row.suggestedNameCorrection
+  if (!corr || !target.current()) return false
+  const { pageId } = target
+  const ref = { pageId, rowId: row.rowId, runId: row.runId }
+  const norm = (s: string) => String(s ?? '').replace(/[\s\u3000·•.]/g, '').trim()
+  const reviewedCells = [...(row.latestRevision?.reviewedCells ?? row.rawCells)]
+  const index = reviewedCells.findIndex(cell => norm(cell) === norm(corr.wrongName))
+  if (index >= 0) {
+    reviewedCells[index] = corr.targetName
+    const saved = await acceptReviewedPage(target, window.salaryApi.payrollArchive.fixRowAndRematch({
+      ...ref, reviewedCells
+    }))
+    if (!saved) return false
+    const refreshed = pageDetail.value?.rows.find(r => r.rowId === row.rowId && r.runId === row.runId)
+    if (!refreshed || !corr.teacherKey || refreshed.matchStatus === 'ready') return true
+  }
+  if (!corr.teacherKey || !target.current()) return false
+  return acceptReviewedPage(target, window.salaryApi.payrollArchive.assignRowTeacher({
+    ...ref, teacherKey: corr.teacherKey
+  }))
+}
+
+async function applySuggestedNameCorrection(row: ArchiveRowDetail): Promise<void> {
+  await runPageReview(async target => {
+    if (!await correctSuggestedRow(target, row) || !target.current()) return
+    activeRowId.value = row.rowId
+    if (await refreshReviewedBatch(target)) ElMessage.success('已更新姓名并重新匹配')
+  })
 }
 
 async function applyAllSuggestedNameFixesOnPage(): Promise<void> {
-  const targets = [...suggestedNameFixRowsOnPage.value]
-  if (!targets.length || !selectedPageId.value) return
-  const preview = targets
-    .slice(0, 6)
-    .map((r) => `${r.suggestedNameCorrection?.wrongName} → ${r.suggestedNameCorrection?.targetName}`)
-    .join('、')
-  const suffix = targets.length > 6 ? ` 等共 ${targets.length} 条` : `（共 ${targets.length} 条）`
-  try {
-    await ElMessageBox.confirm(
-      `检测到本页有历史 OCR 常见错名：${preview}${suffix}。确认后将自动修改姓名并重新匹配，是否继续？`,
-      '确认应用历史 OCR 纠错',
-      { type: 'warning', confirmButtonText: '确认自动更新', cancelButtonText: '取消' }
-    )
-  } catch {
-    return
-  }
-
-  let applied = 0
-  for (const row of targets) {
-    if (await applySuggestedNameCorrection(row, true)) applied += 1
-  }
-  batchPublishState.value = await window.salaryApi.payrollArchive.getBatchPublishState(selectedBatchId.value)
-  markEditedIfPublished()
-  ElMessage.success(`已自动更新 ${applied} 条常见错名并完成重新匹配`)
-  await nextTick()
-  await renderWhitelistMaskCanvas()
+  const rows = [...suggestedNameFixRowsOnPage.value]
+  if (!rows.length) return
+  await runPageReview(async target => {
+    const preview = rows.slice(0, 6).map(r =>
+      `${r.suggestedNameCorrection?.wrongName} → ${r.suggestedNameCorrection?.targetName}`).join('、')
+    try {
+      await ElMessageBox.confirm(
+        `本页有 ${rows.length} 条历史错名建议（${preview}），确认修改并重新匹配？`,
+        '确认应用历史 OCR 纠错', { type: 'warning', confirmButtonText: '确认自动更新', cancelButtonText: '取消' }
+      )
+    } catch { return }
+    let applied = 0
+    for (const row of rows) {
+      if (!target.current()) return
+      if (await correctSuggestedRow(target, row)) applied++
+    }
+    if (await refreshReviewedBatch(target)) {
+      if (applied === rows.length) ElMessage.success(`已更新 ${applied} 条常见错名`)
+      else ElMessage.warning(`已更新 ${applied} 条，另有 ${rows.length - applied} 条待核对`)
+    }
+  })
 }
 
 async function quickAssignTeacher(row: ArchiveRowDetail, teacherKey: string): Promise<void> {
-  if (!selectedPageId.value || !teacherKey) return
-  try {
-    pageDetail.value = await window.salaryApi.payrollArchive.assignRowTeacher({
-      pageId: selectedPageId.value,
-      rowId: row.rowId,
-      runId: row.runId,
-      teacherKey
-    })
-    batchPublishState.value = await window.salaryApi.payrollArchive.getBatchPublishState(selectedBatchId.value)
+  if (!teacherKey) return
+  await runPageReview(async target => {
+    if (!await acceptReviewedPage(target, window.salaryApi.payrollArchive.assignRowTeacher({
+      pageId: target.pageId, rowId: row.rowId, runId: row.runId, teacherKey
+    })) || !target.current()) return
     activeRowId.value = row.rowId
-    markEditedIfPublished()
-    ElMessage.success('已确认对应教师，该行已就绪')
-    await nextTick()
-    await renderWhitelistMaskCanvas()
-  } catch (error) {
-    ElMessage.error(error instanceof Error ? error.message : String(error))
-  }
+    if (await refreshReviewedBatch(target)) ElMessage.success('已确认对应教师，该行已就绪')
+  })
 }
 
 function openAssignDialog(row: ArchiveRowDetail): void {
@@ -1809,7 +1834,8 @@ async function saveFixAndRematch(): Promise<void> {
     fixCells.value[fixNameIndex.value] = name
   }
   const targetPage = fixPageId.value
-  const batchId = selectedBatchId.value
+  const target = captureReview()
+  if (!target.current()) return
   fixSaving.value = true
   try {
     const updated = await window.salaryApi.payrollArchive.fixRowAndRematch({
@@ -1818,88 +1844,69 @@ async function saveFixAndRematch(): Promise<void> {
       runId: fixTargetRow.value.runId,
       reviewedCells: fixCells.value.map((cell) => String(cell ?? ''))
     })
-    if (selectedPageId.value === targetPage) pageDetail.value = updated
+    invalidateRowPreview(targetPage)
+    if (!target.current() || updated.page.pageId !== targetPage || fixPageId.value !== targetPage) return
+    if (target.pageId === targetPage) pageDetail.value = updated
     fixDialogVisible.value = false
-    const refreshed = await window.salaryApi.payrollArchive.getBatchPublishState(batchId)
-    if (selectedBatchId.value !== batchId) return
-    batchPublishState.value = refreshed
-    markEditedIfPublished()
-    ElMessage.success('已保存修正内容并重新自动匹配')
-    await nextTick()
-    await renderWhitelistMaskCanvas()
+    if (await refreshReviewedBatch(target)) ElMessage.success('已保存修正内容并重新自动匹配')
   } catch (error) {
-    ElMessage.error(error instanceof Error ? error.message : String(error))
+    if (target.current()) ElMessage.error(error instanceof Error ? error.message : String(error))
   } finally {
     fixSaving.value = false
   }
 }
 
 async function markVoided(row: ArchiveRowDetail): Promise<void> {
-  if (!selectedPageId.value) return
-  try {
+  await runPageReview(async target => {
     await window.salaryApi.payrollArchive.markRowVoided({
-      pageId: selectedPageId.value,
-      rowId: row.rowId,
-      runId: row.runId,
-      reason: '纸面划掉/作废'
+      pageId: target.pageId, rowId: row.rowId, runId: row.runId, reason: '纸面划掉/作废'
     })
+    invalidateRowPreview(target.pageId)
+    if (!target.current()) return
     ElMessage.success('已标记作废，不会向教师公开')
     markEditedIfPublished()
-    await loadBatch(selectedBatchId.value)
-  } catch (error) {
-    ElMessage.error(error instanceof Error ? error.message : String(error))
-  }
+    await loadBatch(target.batchId)
+  })
 }
 
 async function dismissSuspectedVoid(row: ArchiveRowDetail): Promise<void> {
-  if (!selectedPageId.value) return
-  try {
-    pageDetail.value = await window.salaryApi.payrollArchive.dismissSuspectedVoid({
-      pageId: selectedPageId.value,
-      rowId: row.rowId
-    })
-    batchPublishState.value = await window.salaryApi.payrollArchive.getBatchPublishState(selectedBatchId.value)
-    markEditedIfPublished()
-    ElMessage.success('已确认保留有效并重新匹配')
-    await nextTick()
-    await renderWhitelistMaskCanvas()
-  } catch (error) {
-    ElMessage.error(error instanceof Error ? error.message : String(error))
-  }
+  await runPageReview(async target => {
+    if (!await acceptReviewedPage(target, window.salaryApi.payrollArchive.dismissSuspectedVoid({
+      pageId: target.pageId, rowId: row.rowId
+    }))) return
+    if (await refreshReviewedBatch(target)) ElMessage.success('已确认保留有效并重新匹配')
+  })
 }
 
 async function toggleLocalOnly(row: ArchiveRowDetail, localOnly: boolean): Promise<void> {
-  if (!selectedPageId.value) return
-  try {
-    pageDetail.value = await window.salaryApi.payrollArchive.setRowLocalOnly({
-      pageId: selectedPageId.value,
-      rowId: row.rowId,
-      localOnly
-    })
-    batchPublishState.value = await window.salaryApi.payrollArchive.getBatchPublishState(selectedBatchId.value)
-    markEditedIfPublished()
-    ElMessage.success(localOnly ? '已跳过该行（仅本地留档，不对教师公开）' : '已恢复公开匹配')
-  } catch (error) {
-    ElMessage.error(error instanceof Error ? error.message : String(error))
-  }
+  await runPageReview(async target => {
+    if (!await acceptReviewedPage(target, window.salaryApi.payrollArchive.setRowLocalOnly({
+      pageId: target.pageId, rowId: row.rowId, localOnly
+    }))) return
+    if (await refreshReviewedBatch(target)) ElMessage.success(localOnly ? '已标记为仅本地留档' : '已恢复自动匹配')
+  })
 }
 
 async function skipAllUnmatchedOnPage(): Promise<void> {
-  if (!selectedPageId.value || unmatchedRowsOnPage.value.length === 0) return
-  const targets = [...unmatchedRowsOnPage.value]
-  try {
-    for (const row of targets) {
-      pageDetail.value = await window.salaryApi.payrollArchive.setRowLocalOnly({
-        pageId: selectedPageId.value,
-        rowId: row.rowId,
-        localOnly: true
-      })
+  const rows = [...unmatchedRowsOnPage.value]
+  if (!rows.length) return
+  await runPageReview(async target => {
+    let completed = 0
+    for (const row of rows) {
+      if (!target.current()) return
+      try {
+        if (!await acceptReviewedPage(target, window.salaryApi.payrollArchive.setRowLocalOnly({
+          pageId: target.pageId, rowId: row.rowId, localOnly: true
+        }))) return
+        completed++
+      } catch (error) {
+        if (target.current()) ElMessage.warning(`已跳过 ${completed} 条，当前行待核对，未执行 ${rows.length - completed - 1} 条。 ${error instanceof Error ? error.message : String(error)}`)
+        await refreshReviewedBatch(target)
+        return
+      }
     }
-    batchPublishState.value = await window.salaryApi.payrollArchive.getBatchPublishState(selectedBatchId.value)
-    ElMessage.success(`已一键跳过本页 ${targets.length} 条查无此人记录（仅本地留档）`)
-  } catch (error) {
-    ElMessage.error(error instanceof Error ? error.message : String(error))
-  }
+    if (await refreshReviewedBatch(target)) ElMessage.success(`已跳过本页 ${completed} 条查无此人记录（仅本地留档）`)
+  })
 }
 
 async function openHistoryLookup(row: ArchiveRowDetail): Promise<void> {
@@ -2200,6 +2207,8 @@ async function renameIssue(issue: ArchiveBatchIssueItem): Promise<void> {
 
 async function quickAssignIssueTeacher(issue: ArchiveBatchIssueItem, teacherKey: string): Promise<void> {
   if (!issue.rowId || !issue.runId || !teacherKey) return
+  const target = captureReview()
+  if (!target.current() || issueActionBusy.value) return
   issueActionBusy.value = true
   try {
     await window.salaryApi.payrollArchive.assignRowTeacher({
@@ -2208,11 +2217,13 @@ async function quickAssignIssueTeacher(issue: ArchiveBatchIssueItem, teacherKey:
       runId: issue.runId,
       teacherKey
     })
+    invalidateRowPreview(issue.pageId)
+    if (!target.current()) return
     markEditedIfPublished()
     ElMessage.success('已确认对应教师，修改后请点「更新发布」同步结果')
-    await loadBatch(selectedBatchId.value)
+    await loadBatch(target.batchId)
   } catch (error) {
-    ElMessage.error(error instanceof Error ? error.message : String(error))
+    if (target.current()) ElMessage.error(error instanceof Error ? error.message : String(error))
   } finally {
     issueActionBusy.value = false
   }
@@ -2220,6 +2231,8 @@ async function quickAssignIssueTeacher(issue: ArchiveBatchIssueItem, teacherKey:
 
 async function markIssueVoided(issue: ArchiveBatchIssueItem): Promise<void> {
   if (!issue.rowId || !issue.runId) return
+  const target = captureReview()
+  if (!target.current() || issueActionBusy.value) return
   issueActionBusy.value = true
   try {
     await window.salaryApi.payrollArchive.markRowVoided({
@@ -2228,11 +2241,13 @@ async function markIssueVoided(issue: ArchiveBatchIssueItem): Promise<void> {
       runId: issue.runId,
       reason: '纸面划掉/作废'
     })
+    invalidateRowPreview(issue.pageId)
+    if (!target.current()) return
     markEditedIfPublished()
     ElMessage.success('已标记作废')
-    await loadBatch(selectedBatchId.value)
+    await loadBatch(target.batchId)
   } catch (error) {
-    ElMessage.error(error instanceof Error ? error.message : String(error))
+    if (target.current()) ElMessage.error(error instanceof Error ? error.message : String(error))
   } finally {
     issueActionBusy.value = false
   }
@@ -2240,17 +2255,21 @@ async function markIssueVoided(issue: ArchiveBatchIssueItem): Promise<void> {
 
 async function dismissIssueSuspectedVoid(issue: ArchiveBatchIssueItem): Promise<void> {
   if (!issue.rowId) return
+  const target = captureReview()
+  if (!target.current() || issueActionBusy.value) return
   issueActionBusy.value = true
   try {
     await window.salaryApi.payrollArchive.dismissSuspectedVoid({
       pageId: issue.pageId,
       rowId: issue.rowId
     })
+    invalidateRowPreview(issue.pageId)
+    if (!target.current()) return
     markEditedIfPublished()
     ElMessage.success('已确认保留有效并自动重新匹配')
-    await loadBatch(selectedBatchId.value)
+    await loadBatch(target.batchId)
   } catch (error) {
-    ElMessage.error(error instanceof Error ? error.message : String(error))
+    if (target.current()) ElMessage.error(error instanceof Error ? error.message : String(error))
   } finally {
     issueActionBusy.value = false
   }
@@ -2258,6 +2277,8 @@ async function dismissIssueSuspectedVoid(issue: ArchiveBatchIssueItem): Promise<
 
 async function skipIssueUnmatched(issue: ArchiveBatchIssueItem): Promise<void> {
   if (!issue.rowId) return
+  const target = captureReview()
+  if (!target.current() || issueActionBusy.value) return
   issueActionBusy.value = true
   try {
     await window.salaryApi.payrollArchive.setRowLocalOnly({
@@ -2265,11 +2286,13 @@ async function skipIssueUnmatched(issue: ArchiveBatchIssueItem): Promise<void> {
       rowId: issue.rowId,
       localOnly: true
     })
+    invalidateRowPreview(issue.pageId)
+    if (!target.current()) return
     markEditedIfPublished()
     ElMessage.success('已跳过该行（仅本地留档）')
-    await loadBatch(selectedBatchId.value)
+    await loadBatch(target.batchId)
   } catch (error) {
-    ElMessage.error(error instanceof Error ? error.message : String(error))
+    if (target.current()) ElMessage.error(error instanceof Error ? error.message : String(error))
   } finally {
     issueActionBusy.value = false
   }
@@ -2278,36 +2301,44 @@ async function skipIssueUnmatched(issue: ArchiveBatchIssueItem): Promise<void> {
 async function skipAllUnmatchedInBatch(): Promise<void> {
   const targets = batchIssues.value.filter((item) => item.kind === 'unmatched' && item.rowId)
   if (!targets.length) return
+  const target = captureReview()
+  if (!target.current() || issueActionBusy.value) return
   issueActionBusy.value = true
   try {
     for (const item of targets) {
+      if (!target.current()) return
       await window.salaryApi.payrollArchive.setRowLocalOnly({
         pageId: item.pageId,
         rowId: item.rowId!,
         localOnly: true
       })
+      invalidateRowPreview(item.pageId)
+      if (!target.current()) return
     }
     markEditedIfPublished()
     ElMessage.success(`已一键跳过本批次全部 ${targets.length} 条查无此人记录`)
-    await loadBatch(selectedBatchId.value)
+    await loadBatch(target.batchId)
   } catch (error) {
-    ElMessage.error(error instanceof Error ? error.message : String(error))
+    if (target.current()) ElMessage.error(error instanceof Error ? error.message : String(error))
   } finally {
     issueActionBusy.value = false
   }
 }
 
 async function runOcrForIssuePage(issue: ArchiveBatchIssueItem): Promise<void> {
+  const target = captureReview()
+  if (!target.current() || issueActionBusy.value) return
   issueActionBusy.value = true
   try {
     const res = await window.salaryApi.payrollArchive.runPageOcr(issue.pageId)
     previewCacheRevision += 1
     pageSliceCache.delete(issue.pageId)
+    if (!target.current()) return
     markEditedIfPublished()
     ElMessage.success(`第 ${issue.pageNo} 页识别完成：${res.rowCount} 行`)
-    await loadBatch(selectedBatchId.value)
+    await loadBatch(target.batchId)
   } catch (error) {
-    ElMessage.error(error instanceof Error ? error.message : String(error))
+    if (target.current()) ElMessage.error(error instanceof Error ? error.message : String(error))
   } finally {
     issueActionBusy.value = false
   }

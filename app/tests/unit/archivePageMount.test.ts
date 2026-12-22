@@ -293,6 +293,48 @@ describe('ArchivePage.vue 挂载防白屏回归', () => {
     } finally { finishImage(null); app.unmount() }
   })
 
+  it('批量跳过的第一条迟到时，翻页不得把剩余行写到新页或显示旧明细', async () => {
+    let finish!: () => void
+    const first = new Promise<void>(resolve => { finish = resolve })
+    const detail = (id: string) => ({
+      page: { pageId: id, batchId: 'batch' }, runs: [{ runId: id }],
+      rows: [1,2].map(i => ({ rowId: id + i, runId: id, rawCells: ['1','模拟甲'],
+        kind: 'main', matchStatus: 'unmatched' }))
+    })
+    const api = {
+      getOverview: async () => ({ unit: { unitId: 'u' }, stats: {} }),
+      listBatches: async () => [{batchId:'batch', pageCount:2, recognizedPageCount:1}],
+      listPages: async () => [{pageId:'A',pageNo:1},{pageId:'B',pageNo:2}],
+      getWatcherStatus: async () => ({ recentLogs: [] }), getOcrStatus: async () => ({}),
+      listTeachers: async () => [], getHubStatus: async () => null, getRosterTable: async () => null,
+      getPageDetail: vi.fn(async (id:string) => detail(id)), getMaskLayout: async () => null,
+      getBatchPublishState: async () => ({batchId:'batch',status:'draft',issues:[]}),
+      setRowLocalOnly: vi.fn(async () => { await first; return detail('A') })
+    }
+    vi.stubGlobal('window', {salaryApi:{payrollArchive:api},localStorage:{getItem:()=>null},
+      setInterval:()=>1,clearInterval:vi.fn()})
+    const root = makeNode('root')
+    const app = renderer.createApp(compileArchivePage(),{active:true,permissions:['archive.view','archive.review']})
+    for(const el of ['el-dialog','el-table-column','el-dropdown']) app.component(el,{render:()=>null})
+    app.config.warnHandler=()=>{}
+    app.mount(root)
+    const click = (text:string) => (findNode(root,n=>!!n.props.onClick && collectText(n).includes(text))!.props.onClick as ()=>Promise<void>)()
+    try {
+      await vi.waitFor(()=>expect(findNode(root,n=>!!n.props['onUpdate:modelValue'] && collectText(n).includes('逐页原图核对'))).toBeDefined())
+      const group = findNode(root,n=>!!n.props['onUpdate:modelValue'] && collectText(n).includes('逐页原图核对'))!
+      ;(group.props['onUpdate:modelValue'] as (v:string)=>void)('pages')
+      await vi.waitFor(()=>expect(collectText(root)).toContain('跳过查无此人'))
+      const op = click('跳过查无此人')
+      await click('第 2 页')
+      finish()
+      await op
+      await Vue.nextTick()
+      expect(api.getPageDetail).toHaveBeenCalledWith('B')
+      expect(api.setRowLocalOnly).toHaveBeenCalledTimes(1)
+      expect(api.setRowLocalOnly).toHaveBeenCalledWith(expect.objectContaining({pageId:'A',rowId:'A1'}))
+    } finally {finish();app.unmount()}
+  })
+
   it('快速翻页时迟到的前一页图片不能覆盖当前页', async () => {
     let finishFirst!: (value: unknown) => void
     const first = new Promise(resolve => { finishFirst = resolve })

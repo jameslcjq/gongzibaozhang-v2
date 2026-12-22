@@ -43,6 +43,7 @@ import {
 } from '../../src/main/services/archiveService'
 import { detectHorizontalStrikethroughFromGray } from '../../src/main/services/archiveStrikethrough'
 import {
+  buildSchoolTeacherIndex,
   extractRowStructuredSummary,
   assignArchiveRowTeacher,
   autoMatchArchivePageRows,
@@ -172,6 +173,36 @@ describe('阶段 2：工资档案极简自动化流水线（监听入库 / 划�
     }
     makeWritable(root)
     rmSync(root, { recursive: true, force: true })
+  })
+
+  it('跨页或过期识别行不写决策、修订和绑定', () => {
+    const { unitId, unitKey } = ensureArchiveUnit(db, 'TEST-SCHOOL-01')
+    const { items } = importArchiveBatchFiles(db, originalsRoot, {
+      unitId, batchId: 'test', actor: '测试',
+      files: [{ fileName: 'a.png', bytes: VALID_PNG }, { fileName: 'b.png', bytes: VALID_PNG_2 }]
+    })
+    const [a,b] = items.map(i => i.pageId!)
+    const run = (pageId: string) => recordArchiveOcrRun(db, {
+      unitId, pageId, engine: 'synthetic', template: 'grid', rotation: 0, actor: '测试',
+      rows: [{ kind: 'main', cells: ['1','模拟甲','100'] }]
+    })
+    const first = run(a)
+    run(b)
+    const teacherKey = buildSchoolTeacherIndex(db, unitKey)[0].key
+    for (const pageId of [b,a]) {
+      if (pageId === a) run(a)
+      const target = { pageId, unitKey, rowId: first.rowIds[0], runId: first.runId }
+      const stamp = () => db.prepare('SELECT total_changes() n').get()
+      const before = stamp()
+      for (const localOnly of [true,false]) {
+        expect(() => setArchiveRowLocalOnly(db,unitId,{...target,localOnly},'测试')).toThrow()
+      }
+      expect(() => dismissSuspectedVoidAndRematch(db,unitId,target,'测试')).toThrow()
+      expect(() => assignArchiveRowTeacher(db,unitId,{...target,teacherKey},'测试')).toThrow()
+      expect(() => fixArchiveRowAndRematch(db,unitId,{...target,reviewedCells:['1','测试']},'测试')).toThrow()
+      expect(() => markArchiveRowVoided(db,unitId,target,'测试')).toThrow()
+      expect(stamp()).toEqual(before)
+    }
   })
 
   it('连续名册和按人查档每次只建一次教师索引，下一次查询可见工资数据更新', () => {

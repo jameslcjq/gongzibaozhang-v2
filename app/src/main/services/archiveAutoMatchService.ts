@@ -10,6 +10,7 @@ import type {
   ArchiveTeacherCandidate
 } from '../../shared/archiveTypes'
 import {
+  assertCurrentArchiveRow,
   confirmArchiveBinding,
   getArchiveBatchMetadata,
   getArchivePageDetail,
@@ -510,6 +511,7 @@ export function savePageRowDecision(
   actor: string
 ): RowDecisionMap {
   const cleanActor = String(actor ?? '').trim() || 'system'
+  assertCurrentArchiveRow(db, unitId, { pageId, rowId })
   const existing = loadPageRowDecisions(db, unitId, pageId)
   const next: RowDecisionMap = {
     ...existing,
@@ -1269,6 +1271,7 @@ export function assignArchiveRowTeacher(
   },
   actor: string
 ): ArchivePageDetail {
+  assertCurrentArchiveRow(db, unitId, input)
   const teachers = buildSchoolTeacherIndex(db, input.unitKey)
   const teacher = teachers.find((t) => t.key === input.teacherKey)
   if (!teacher) throw new Error('未找到所选教师，请刷新后重试。')
@@ -1338,6 +1341,7 @@ export function fixArchiveRowAndRematch(
   },
   actor: string
 ): ArchivePageDetail {
+  assertCurrentArchiveRow(db, unitId, input)
   const detail = getArchivePageDetail(db, unitId, input.pageId)
   const row = detail.rows.find((r) => r.rowId === input.rowId && r.runId === input.runId)
   if (!row) throw new Error('未找到目标识别行。')
@@ -1379,6 +1383,7 @@ export function setArchiveRowLocalOnly(
   input: { pageId: string; rowId: string; localOnly: boolean; unitKey?: string },
   actor: string
 ): ArchivePageDetail {
+  assertCurrentArchiveRow(db, unitId, input)
   if (input.localOnly) {
     const detail = getArchivePageDetail(db, unitId, input.pageId)
     const row = detail.rows.find((r) => r.rowId === input.rowId)
@@ -1400,6 +1405,7 @@ export function dismissSuspectedVoidAndRematch(
   input: { pageId: string; rowId: string; unitKey?: string },
   actor: string
 ): ArchivePageDetail {
+  assertCurrentArchiveRow(db, unitId, input)
   savePageRowDecision(db, unitId, input.pageId, input.rowId, { dismissedSuspectedVoid: true }, actor)
   autoMatchArchivePageRows(db, unitId, input.pageId, input.unitKey ?? '', actor)
   return getEnrichedArchivePageDetail(db, unitId, input.pageId, input.unitKey)

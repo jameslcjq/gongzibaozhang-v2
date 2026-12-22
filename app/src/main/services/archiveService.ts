@@ -1113,6 +1113,21 @@ export function confirmArchiveBinding(
   return { bindingId }
 }
 
+export function assertCurrentArchiveRow(
+  db: Database,
+  unitId: string,
+  target: { pageId: string; rowId: string; runId?: string }
+): void {
+  // Host-issued row IDs belong to one OCR run. Validate before revoking any binding.
+  const row = db.prepare(`SELECT r.run_id FROM archive_rows r
+    WHERE r.unit_id=? AND r.page_id=? AND r.row_id=? AND r.run_id=(
+      SELECT run_id FROM archive_runs WHERE unit_id=? AND page_id=? ORDER BY rowid DESC LIMIT 1
+    )`).get(unitId, target.pageId, target.rowId, unitId, target.pageId) as { run_id: string } | undefined
+  if (!row || (target.runId !== undefined && row.run_id !== target.runId)) {
+    throw new Error('未找到目标识别行或识别结果已更新，请刷新后重试。')
+  }
+}
+
 /** 将纸面被手动画线划掉/作废的行记录为不可绑定的复核版本（若已有生效绑定，先自动撤销再作废，全程留审计链）。 */
 export function markArchiveRowVoided(
   db: Database,
@@ -1121,6 +1136,7 @@ export function markArchiveRowVoided(
   actor: string
 ): ArchiveRowRevisionItem {
   const cleanActor = requireActor(actor)
+  assertCurrentArchiveRow(db, unitId, input)
   const reason = String(input.reason ?? '').trim() || '纸面划掉/作废'
   const activeBinding = db
     .prepare<[string, string, string], { binding_id: string }>(
