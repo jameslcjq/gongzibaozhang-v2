@@ -1079,6 +1079,7 @@ async function refreshWatcherOnly(): Promise<void> {
   try {
     const prevCount = overview.value?.stats.pages ?? 0
     const prevRows = overview.value?.stats.rows ?? 0
+    const wasProcessing = Boolean(watcherStatus.value?.processingCount)
     const prevRecognizedIds = new Set(pages.value.filter((p) => p.runCount > 0).map((p) => p.pageId))
     const prevBatchRecMap = new Map(batches.value.map((b) => [b.batchId, b.recognizedPageCount]))
     const [wStatus, ov] = await Promise.all([
@@ -1086,9 +1087,9 @@ async function refreshWatcherOnly(): Promise<void> {
       window.salaryApi.payrollArchive.getOverview()
     ])
     watcherStatus.value = wStatus
-    if (ov.stats.pages !== prevCount || ov.stats.rows !== prevRows) {
+    if (ov.stats.pages !== prevCount || ov.stats.rows !== prevRows || (wasProcessing && !wStatus.processingCount)) {
       await refreshAll()
-      if (autoUploadAfterOcr.value && !publishBusy.value && !autoUploading.value) {
+      if (autoUploadAfterOcr.value && !publishBusy.value && !autoUploading.value && !ocrRunning.value && !batchOcrRunning.value) {
         if (selectedBatchId.value) {
           const newlyRecognizedIds = pages.value
             .filter((p) => p.runCount > 0 && !prevRecognizedIds.has(p.pageId))
@@ -1159,7 +1160,8 @@ async function loadPageDetail(pageId: string): Promise<void> {
     activeRowId.value = preferred?.rowId ?? ''
   }
 
-  const initialTurn = (detail.layoutMeta?.turn ?? 0) as 0 | 1 | 2 | 3
+  const initialTurn = (detail.orientationReview?.turn ?? detail.layoutMeta?.turn ?? 0) as 0 | 1 | 2 | 3
+  if (detail.orientationReview && canViewOriginal.value) previewMode.value = 'original'
   previewTurn.value = initialTurn
 
   if (canViewOriginal.value && detail.page.fileId) {
@@ -1307,6 +1309,7 @@ async function runPageOcrNow(explicitTurn?: 0 | 1 | 2 | 3): Promise<void> {
       targetPageId,
       forcedTurn !== undefined ? { forcedTurn } : undefined
     )
+    pageSliceCache.delete(targetPageId)
     markEditedIfPublished()
     ElMessage.success(
       `识别完成：${res.rowCount} 行（${res.template}），已自动完成本校人员匹配`
@@ -1318,6 +1321,7 @@ async function runPageOcrNow(explicitTurn?: 0 | 1 | 2 | 3): Promise<void> {
     }
   } catch (error) {
     ElMessage.error(error instanceof Error ? error.message : String(error))
+    if (targetPageId === selectedPageId.value) await loadBatch(selectedBatchId.value)
   } finally {
     ocrRunning.value = false
   }
@@ -1332,9 +1336,12 @@ async function runBatchOcr(onlyUnprocessed = true): Promise<void> {
       onlyUnprocessed
     })
     lastBatchOcrResult.value = res
-    ElMessage.success(
-      `批量识别完成：成功 ${res.succeededCount} 页，跳过 ${res.skippedCount} 页，失败 ${res.failedCount} 页`
-    )
+    for (const item of res.items) {
+      if (item.status === 'succeeded') pageSliceCache.delete(item.pageId)
+    }
+    const summary = `批量识别完成：成功 ${res.succeededCount} 页，跳过 ${res.skippedCount} 页，失败 ${res.failedCount} 页`
+    if (res.failedCount) ElMessage.warning(summary + '，请检查失败页')
+    else ElMessage.success(summary)
     await loadBatch(selectedBatchId.value)
     if (autoUploadAfterOcr.value) {
       const succeededIds = res.items.filter((it) => it.status === 'succeeded').map((it) => it.pageId)
@@ -1729,7 +1736,7 @@ async function syncCurrentBatchToHub(
       hubSyncProgress.value = `${i + 1}/${targetPages.length}`
       try {
         const detail = await window.salaryApi.payrollArchive.getPageDetail(p.pageId)
-        if (!detail.layoutMeta || detail.layoutMeta.bands.length === 0) {
+        if (detail.orientationReview || !detail.layoutMeta || detail.layoutMeta.bands.length === 0) {
           skipped += 1
           continue
         }
@@ -1779,6 +1786,8 @@ async function autoUploadRecognizedPages(pageIds: string[], explicitBatchId?: st
     const res = await syncCurrentBatchToHub(pageIds, true, targetBatchId)
     if (!res.synced) return
     if (res.created > 0 || res.updated > 0) {
+      const latest = await window.salaryApi.payrollArchive.listPages(targetBatchId)
+      if (latest.some((p) => p.needsOrientationReview)) return
       const pubState = await window.salaryApi.payrollArchive.publishBatch(targetBatchId)
       if (targetBatchId === selectedBatchId.value) {
         batchPublishState.value = pubState
@@ -2390,7 +2399,7 @@ onBeforeUnmount(() => {
                   @click="loadPageDetail(p.pageId)"
                 >
                   <span class="item-main">第 {{ p.pageNo }} 页</span>
-                  <span class="item-sub">{{ p.runCount > 0 ? `${p.boundRowCount}/${p.rowCount}` : '待识' }}</span>
+                  <span class="item-sub">{{ p.needsOrientationReview ? '待人工处理' : p.runCount > 0 ? `${p.boundRowCount}/${p.rowCount}` : '待识' }}</span>
                 </div>
               </div>
             </template>
@@ -2641,7 +2650,7 @@ onBeforeUnmount(() => {
                 ↻ 右旋90°
               </el-button>
               <el-button
-                v-if="canCollect && hasPendingRotation"
+                v-if="canCollect && (hasPendingRotation || pageDetail?.orientationReview)"
                 size="small"
                 type="primary"
                 :loading="ocrRunning"
@@ -2654,7 +2663,16 @@ onBeforeUnmount(() => {
             </div>
           </div>
 
-          <div v-if="hasPendingRotation" class="rotate-pending-bar">
+          <div v-if="pageDetail?.orientationReview" class="rotate-pending-bar">
+            <span>{{ pageDetail.orientationReview.message }}。请旋转至正向后点击「按当前方向重识」。</span>
+            <details v-if="canViewOriginal && pageDetail.orientationReview.rows.length">
+              <summary>候选文字（仅供核对）</summary>
+              <div style="max-height: 120px; overflow: auto; overflow-wrap: anywhere">
+                <div v-for="(cells, i) in pageDetail.orientationReview.rows" :key="i">{{ cells.join(' ') }}</div>
+              </div>
+            </details>
+          </div>
+          <div v-else-if="hasPendingRotation" class="rotate-pending-bar">
             <span>已手动调整画面方向（{{ previewTurn * 90 }}°），确认画面端正后请点击</span>
             <el-button
               v-if="canCollect"

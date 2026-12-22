@@ -1,4 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
+import { existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 import type { Database } from 'better-sqlite3'
 import type {
   ArchiveAuditSummary,
@@ -34,9 +36,12 @@ import type {
   ArchiveUpdateBatchMetaInput
 } from '../../shared/archiveTypes'
 import {
+  ARCHIVE_CACHE_DIR_NAME,
+  assertValidArchiveUnitId,
   auditArchiveOriginals,
   readArchiveOriginal,
-  storeAndRegisterArchiveOriginal
+  storeAndRegisterArchiveOriginal,
+  validateArchiveStorageRoot
 } from './archiveStorage'
 
 function requireActor(actor: string): string {
@@ -440,9 +445,15 @@ export function listArchiveBatchPages(db: Database, unitId: string, batchId: str
     'SELECT COUNT(*) AS n FROM archive_bindings WHERE unit_id = ? AND page_id = ? AND revoked_at IS NULL'
   )
 
+  const reviewStmt = db.prepare<[string, string], { pending: number }>(
+    `SELECT status = 'failed' AND json_type(payload_json, '$.orientationReview') = 'object' AS pending
+     FROM archive_jobs WHERE unit_id = ? AND target_ref = ? AND job_kind = 'ocr'
+       AND status IN ('succeeded','failed') ORDER BY rowid DESC LIMIT 1`
+  )
   return rows.map((row) => {
     const rowStats = rowStmt.get(unitId, row.page_id) ?? { total: 0, unknown_n: 0 }
     return {
+      needsOrientationReview: Boolean(reviewStmt.get(unitId, row.page_id)?.pending),
       pageId: row.page_id,
       batchId: row.batch_id,
       pageNo: row.page_no,
@@ -534,7 +545,7 @@ export function getArchivePageDetail(db: Database, unitId: string, pageId: strin
 
   const runs = db
     .prepare<[string, string], { run_id: string; engine: string; template: string; rotation: number }>(
-      'SELECT run_id, engine, template, rotation FROM archive_runs WHERE unit_id = ? AND page_id = ? ORDER BY run_id ASC'
+      'SELECT run_id, engine, template, rotation FROM archive_runs WHERE unit_id = ? AND page_id = ? ORDER BY rowid ASC'
     )
     .all(unitId, pageId)
     .map((r) => ({ runId: r.run_id, engine: r.engine, template: r.template, rotation: r.rotation }))
@@ -655,6 +666,23 @@ export function getArchivePageDetail(db: Database, unitId: string, pageId: strin
     unknownRowCount: rows.filter((r) => r.kind === 'unknown').length
   }
 
+  const lastJob = db.prepare<[string, string], { review: string | null; message: string }>(
+    `SELECT json_extract(payload_json, '$.orientationReview') AS review, error_message AS message
+     FROM archive_jobs WHERE unit_id = ? AND target_ref = ? AND job_kind = 'ocr'
+       AND status IN ('succeeded','failed') ORDER BY rowid DESC LIMIT 1`
+  ).get(unitId, pageId)
+  if (lastJob?.review) {
+    const review = JSON.parse(lastJob.review) as { turn: number; rows: unknown }
+    page.needsOrientationReview = true
+    return {
+      page, runs, layoutMeta, rows,
+      orientationReview: {
+        turn: review.turn === 1 || review.turn === 2 || review.turn === 3 ? review.turn : 0,
+        message: lastJob.message,
+        rows: Array.isArray(review.rows) ? review.rows.filter(Array.isArray) : []
+      }
+    }
+  }
   return { page, runs, layoutMeta, rows }
 }
 
@@ -1203,6 +1231,118 @@ export function getArchivePersonTimeline(db: Database, unitId: string, personId:
   return { person, positions, bindings, events }
 }
 
+// Electron 的 nativeImage 读取原始像素。OCR 在旋转前还会应用相机的 EXIF 方向。
+function exifOrientation(bytes: Buffer): number {
+  if (bytes[0] !== 0xff || bytes[1] !== 0xd8) return 1
+  for (let p = 2; p + 4 <= bytes.length && bytes[p] === 0xff;) {
+    const marker = bytes[p + 1]
+    const length = bytes.readUInt16BE(p + 2)
+    const end = p + 2 + length
+    if (marker === 0xda || length < 2 || end > bytes.length) break
+    if (marker === 0xe1 && length >= 16 && bytes.toString('ascii', p + 4, p + 10) === 'Exif\0\0') {
+      const tiff = bytes.subarray(p + 10, end)
+      const le = tiff.toString('ascii', 0, 2) === 'II'
+      const short = (offset: number) => le ? tiff.readUInt16LE(offset) : tiff.readUInt16BE(offset)
+      const start = le ? tiff.readUInt32LE(4) : tiff.readUInt32BE(4)
+      if (start + 2 > tiff.length) return 1
+      const count = short(start)
+      for (let i = 0; i < count; i++) {
+        const pos = start + 2 + i * 12
+        if (pos + 12 > tiff.length) break
+        if (short(pos) === 274 && short(pos + 2) === 3) return short(pos + 8)
+      }
+    }
+    p = end
+  }
+  return 1
+}
+
+export function orientArchiveBitmap(bitmap: Buffer, width: number, height: number, turn: number, exif: number) {
+  const rotation = (turn + ([0, 0, 0, 2, 2, 3, 1, 1, 3][exif] ?? 0)) % 4
+  const mirror = [2, 4, 5, 7].includes(exif)
+  if (!rotation && !mirror) return { bitmap, width, height }
+  const pixels = new Uint32Array(bitmap.buffer, bitmap.byteOffset, width * height)
+  const out = new Uint32Array(pixels.length)
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const u = mirror ? width - x - 1 : x
+      const index = rotation === 1 ? u * height + height - 1 - y
+        : rotation === 2 ? (height - 1 - y) * width + width - 1 - u
+        : rotation === 3 ? (width - 1 - u) * height + y : y * width + u
+      out[index] = pixels[y * width + x]
+    }
+  }
+  return { bitmap: Buffer.from(out.buffer), width: rotation % 2 ? height : width, height: rotation % 2 ? width : height }
+}
+
+function orientedPagePath(root: string, unitId: string, pageId: string, forbiddenRoots: readonly string[]) {
+  if (!/^[a-f0-9-]{36}$/i.test(pageId)) throw new Error('无效的档案页标识')
+  const dir = validateArchiveStorageRoot(
+    join(root, ARCHIVE_CACHE_DIR_NAME, '正向副本', assertValidArchiveUnitId(unitId)), forbiddenRoots
+  )
+  return { dir, path: join(dir, pageId + '.jpg') }
+}
+
+/** 仅保存可再生的查看副本，原件、哈希和离线备份不变。 */
+export function cacheOrientedArchivePage(
+  root: string, unitId: string, pageId: string, bytes: Buffer,
+  layout: { turn: number }, forbiddenRoots: readonly string[] = [], onlyMissing = false
+): void {
+  if (!process.versions.electron || process.env.ELECTRON_RUN_AS_NODE === '1') return
+  try {
+    const { dir, path } = orientedPagePath(root, unitId, pageId, forbiddenRoots)
+    if (onlyMissing && existsSync(path)) return
+    const { nativeImage } = require('electron') as typeof import('electron')
+    if (!nativeImage) return
+    const source = nativeImage.createFromBuffer(bytes)
+    const { width, height } = source.getSize()
+    if (!width || !height || width * height > 24_000_000) throw new Error('图片尺寸异常')
+    const oriented = orientArchiveBitmap(source.toBitmap(), width, height, layout.turn, exifOrientation(bytes))
+    const jpeg = nativeImage.createFromBitmap(oriented.bitmap, { width: oriented.width, height: oriented.height }).toJPEG(96)
+    if (!jpeg.length) throw new Error('图片编码失败')
+    mkdirSync(dir, { recursive: true })
+    const tmp = join(dir, randomUUID() + '.tmp')
+    try {
+      writeFileSync(tmp, jpeg, { flag: 'wx' })
+      renameSync(tmp, path)
+    } finally {
+      rmSync(tmp, { force: true })
+    }
+  } catch (error) {
+    console.warn('工资档案正向副本生成失败，原件及识别结果仍保留', error)
+  }
+}
+
+// 本机升级后首次有权查看原件时，为该单位旧页逐张补齐副本。每次只解码一页。
+const scheduledUnits = new WeakMap<Database, Set<string>>()
+function scheduleMissingArchiveCopies(db: Database, root: string, unitId: string, forbiddenRoots: readonly string[]) {
+  if (!process.versions.electron || process.env.ELECTRON_RUN_AS_NODE === '1') return
+  const units = scheduledUnits.get(db) ?? new Set<string>()
+  if (units.has(unitId)) return
+  units.add(unitId)
+  scheduledUnits.set(db, units)
+  const pages = db.prepare<[string], { page_id: string; sha256: string; byte_length: number }>(
+    `SELECT p.page_id, f.sha256, f.byte_length FROM archive_pages p
+     JOIN archive_files f USING(unit_id, file_id) WHERE p.unit_id = ?`
+  ).all(unitId)
+  function next() {
+    if (!db.open) return
+    const page = pages.pop()
+    if (!page) return
+    try {
+      const layout = loadLatestPageOcrLayoutMeta(db, unitId, page.page_id)
+      if (!layout || existsSync(orientedPagePath(root, unitId, page.page_id, forbiddenRoots).path)) return
+      const original = readArchiveOriginal(root, unitId, page.sha256, page.byte_length, forbiddenRoots)
+      cacheOrientedArchivePage(root, unitId, page.page_id, original.bytes, layout, forbiddenRoots, true)
+    } catch (error) {
+      console.warn('跳过无法生成正向副本的旧档案页', error)
+    } finally {
+      if (pages.length) setTimeout(next, 500).unref()
+    }
+  }
+  setTimeout(next, 500).unref()
+}
+
 /** 读取原图并返回 dataUrl，实时校验 SHA-256，绝不向渲染层泄露本机绝对路径。 */
 export function readArchiveFilePreview(
   db: Database,
@@ -1221,6 +1361,15 @@ export function readArchiveFilePreview(
   if (!fileRow) throw new Error(`未找到原件登记记录：${fileId}`)
 
   const original = readArchiveOriginal(originalsRoot, unitId, fileRow.sha256, fileRow.byte_length, forbiddenRoots)
+  // 老档案首次打开时利用已存角度补齐副本，不重新识别。预览仍从原件旋转一次。
+  const pages = db.prepare<[string, string], { page_id: string }>(
+    'SELECT page_id FROM archive_pages WHERE unit_id = ? AND file_id = ?'
+  ).all(unitId, fileId)
+  for (const { page_id } of pages) {
+    const layout = loadLatestPageOcrLayoutMeta(db, unitId, page_id)
+    if (layout) cacheOrientedArchivePage(originalsRoot, unitId, page_id, original.bytes, layout, forbiddenRoots, true)
+  }
+  scheduleMissingArchiveCopies(db, originalsRoot, unitId, forbiddenRoots)
   recordActivity(db, unitId, 'view_original', cleanActor, 'file', fileId, fileRow.sha256.slice(0, 12), {})
   const mime = original.ext === 'png' ? 'image/png' : 'image/jpeg'
   return {

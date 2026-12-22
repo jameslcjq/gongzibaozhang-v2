@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { createHash } from 'node:crypto'
+import { spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -7,7 +8,9 @@ import { join } from 'node:path'
 import { ensureArchiveSchema } from '../../src/main/db/archiveSchema'
 import {
   ARCHIVE_OCR_EXPECTED_ENGINE_SHA256,
+  type ArchiveOcrWorkerPayload,
   classifyOcrRows,
+  recognizeArchiveOrientation,
   runArchiveBatchOcr,
   runArchivePageOcr,
   validateArchiveOcrPayload
@@ -22,6 +25,8 @@ import {
   ensureArchiveUnit,
   getArchivePageDetail,
   importArchiveBatchFiles,
+  listArchiveBatchPages,
+  orientArchiveBitmap,
   recordArchiveEvent
 } from '../../src/main/services/archiveService'
 
@@ -46,6 +51,71 @@ afterEach(() => {
 
 /** 写入一个极简 Node 测试 worker（用当前 Node 可执行文件按同一 -I/-B 或脚本协议？注意 invokeArchiveOcrWorker 传 ['-I','-B', workerPath, jobId]，Node 不识别 -I/-B，因此用本机 python 或仅在有 python 时跑真实子进程，同时全量测试纯协议/分类/数据库逻辑）。 */
 describe('阶段 3/4：离线 OCR 协议守卫与任务调度', () => {
+  const sample = (turn: ArchiveOcrWorkerPayload['turn'], name = '测试甲'): ArchiveOcrWorkerPayload => ({
+    v: 1, job: 'rotation', sha: SAMPLE_SHA, engine: ARCHIVE_OCR_EXPECTED_ENGINE_SHA256,
+    turn, angle: 0, width: 600, height: 300, xs: [0, 100, 200, 300, 400, 500],
+    bands: [[20, 40]], headings: ['序号', '人员编号', '姓名', '岗位工资', '薪级工资'],
+    rows: [['1', '001', name, '2651', '1234']], warnings: ['']
+  })
+
+  it('方向异常、只有网格和未知版式均继续，首个可靠结果立即停止', async () => {
+    const tried: number[] = []
+    const result = await recognizeArchiveOrientation(async (turn) => {
+      tried.push(turn)
+      if (turn === 0) throw new Error('no text')
+      if (turn === 1) return sample(turn, '---')
+      if (turn === 2) return { ...sample(turn), warnings: ['未知版式'] }
+      return sample(turn)
+    })
+    expect(tried).toEqual([0, 1, 2, 3])
+    expect(result.accepted).toBe(true)
+    expect(result.page?.turn).toBe(3)
+    tried.length = 0
+    await recognizeArchiveOrientation(async (turn) => {
+      tried.push(turn)
+      return sample(turn, turn === 0 ? '姓名' : '模拟乙')
+    })
+    expect(tried).toEqual([0, 1])
+  })
+
+  it('手动指定只尝试一次，全部失败的候选只供参考，取消时不再旋转', async () => {
+    const tried: number[] = []
+    const fail = async (turn: ArchiveOcrWorkerPayload['turn']) => {
+      tried.push(turn)
+      const page = sample(turn, turn === 2 ? '模拟甲' : '!')
+      page.rows[0].splice(3, 2, '', '')
+      return page
+    }
+    expect((await recognizeArchiveOrientation(fail, 0)).accepted).toBe(false)
+    expect(tried).toEqual([0])
+    tried.length = 0
+    const pending = await recognizeArchiveOrientation(fail)
+    expect(tried).toEqual([0, 1, 2, 3])
+    expect(pending.accepted).toBe(false)
+    expect(pending.page?.turn).toBe(2)
+    const controller = new AbortController()
+    tried.length = 0
+    await expect(recognizeArchiveOrientation(async (turn) => {
+      controller.abort()
+      return fail(turn)
+    }, undefined, controller.signal)).rejects.toThrow('取消')
+    expect(tried).toEqual([0])
+  })
+
+  it('正向副本按 EXIF 后再顺时针旋转，不修改源像素', () => {
+    const input = Buffer.from(new Uint32Array([1, 2, 3, 4, 5, 6]).buffer)
+    const pixels = (turn: number, exif = 1) => {
+      const out = orientArchiveBitmap(input, 3, 2, turn, exif)
+      return [...new Uint32Array(out.bitmap.buffer, out.bitmap.byteOffset, 6)]
+    }
+    expect(pixels(1)).toEqual([4, 1, 5, 2, 6, 3])
+    expect(pixels(2)).toEqual([6, 5, 4, 3, 2, 1])
+    expect(pixels(3)).toEqual([3, 6, 2, 5, 1, 4])
+    expect(pixels(0, 6)).toEqual(pixels(1))
+    expect(pixels(3, 6)).toEqual([1, 2, 3, 4, 5, 6])
+    expect(pixels(0)).toEqual([1, 2, 3, 4, 5, 6])
+  })
+
   it('严格校验 JSON v1 协议，拒绝错误引擎哈希、错误原件哈希与非法坐标', () => {
     const valid = {
       v: 1,
@@ -97,7 +167,9 @@ describe('阶段 3/4：离线 OCR 协议守卫与任务调度', () => {
   })
 
   it('通过受控 Python 子进程完成识别落库、未知版式留待核以及崩溃失败记录 archive_jobs', async () => {
-    const pythonPath = 'E:/工资档案采集/.venv/Scripts/python.exe'
+    const pythonPath = spawnSync('python', ['-I', '-B', '-c', 'import sys; print(sys.executable)'], {
+      windowsHide: true, encoding: 'utf8'
+    }).stdout?.trim() || 'E:/工资档案采集/.venv/Scripts/python.exe'
     // 若运行环境无本机 python（如干净 CI），跳过子进程部分，保留上面纯协议单测。
     const { existsSync } = await import('node:fs')
     if (!existsSync(pythonPath)) return
@@ -223,6 +295,40 @@ sys.stdout.buffer.write(json.dumps(out, ensure_ascii=False).encode("utf-8"))
       expect(failedCount).toEqual({ n: 1 })
       // 初始 run 2 行 + forcedTurn=2 run 2 行 = 4 行，崩溃 run 不应破坏既有行
       expect(getArchivePageDetail(db, unit.unitId, pageId).rows).toHaveLength(4)
+      const failed = getArchivePageDetail(db, unit.unitId, pageId)
+      expect(failed.orientationReview?.message).toContain('待人工处理')
+      expect(failed.layoutMeta?.turn).toBe(2)
+      expect(failed.runs.at(-1)?.runId).toBe(rotatedRes.runId)
+      expect(listArchiveBatchPages(db, unit.unitId, '2026-OCR测试')[0].needsOrientationReview).toBe(true)
+      const restored = await runArchivePageOcr(db, originalsRoot, {
+        unitId: unit.unitId, pageId, actor: '测试员', forcedTurn: 3,
+        runtimeOverride: { pythonPath, workerPath: okWorker, runtimeSource: 'env' }
+      })
+      expect(restored.rotation).toBe(3)
+      expect(getArchivePageDetail(db, unit.unitId, pageId).orientationReview).toBeUndefined()
+
+      // 同一批第一张四向全失败，第二张仍应正常处理。
+      importArchiveBatchFiles(db, originalsRoot, {
+        unitId: unit.unitId, batchId: '失败继续', actor: '测试员',
+        files: [
+          { fileName: 'bad.jpg', bytes: Buffer.concat([SAMPLE_JPG, Buffer.from('bad')]), pageNo: 1 },
+          { fileName: 'good.jpg', bytes: SAMPLE_JPG, pageNo: 2 }
+        ]
+      })
+      const { readFileSync } = await import('node:fs')
+      writeFileSync(okWorker, readFileSync(okWorker, 'utf8').replace(
+        'sys.stdout.buffer.write', 'if data.endswith(b"bad"): out["rows"][0][1] = "---"\nsys.stdout.buffer.write'
+      ))
+      const batch = await runArchiveBatchOcr(db, originalsRoot, {
+        unitId: unit.unitId, batchId: '失败继续', actor: '测试员',
+        runtimeOverride: { pythonPath, workerPath: okWorker, runtimeSource: 'env' }
+      })
+      expect(batch.items.map((item) => item.status)).toEqual(['failed', 'succeeded'])
+      const bad = getArchivePageDetail(db, unit.unitId, batch.items[0].pageId)
+      expect(bad.runs).toHaveLength(0)
+      expect(bad.rows).toHaveLength(0)
+      expect(bad.orientationReview?.rows[0][1]).toBe('---')
+      expect(db.prepare('SELECT attempts FROM archive_jobs WHERE target_ref = ?').get(bad.page.pageId)).toEqual({ attempts: 4 })
     } finally {
       db.close()
     }

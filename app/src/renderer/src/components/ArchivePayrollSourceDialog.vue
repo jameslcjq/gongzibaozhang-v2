@@ -83,21 +83,45 @@ const totalAutoVerified = computed(() =>
   activeSummaries.value.reduce((acc, s) => acc + s.autoVerifiedCount, 0)
 )
 
+let previewRequest = 0
 async function loadIssuePreview(issue: ArchiveBatchCalibrationRowIssue | null): Promise<void> {
+  const request = ++previewRequest
+  previewDataUrl.value = ''
   if (!issue) {
     editCells.value = []
-    previewDataUrl.value = ''
+    previewLoading.value = false
     return
   }
   editCells.value = [...issue.cells]
   previewLoading.value = true
   try {
-    const res = await window.salaryApi.payrollArchive.viewOriginal(issue.fileId)
-    previewDataUrl.value = res.dataUrl
+    const [res, detail] = await Promise.all([
+      window.salaryApi.payrollArchive.viewOriginal(issue.fileId),
+      window.salaryApi.payrollArchive.getPageDetail(issue.pageId)
+    ])
+    if (request !== previewRequest) return
+    const turn = detail.layoutMeta?.turn ?? 0
+    if (!turn) {
+      previewDataUrl.value = res.dataUrl
+      return
+    }
+    const img = new Image()
+    img.src = res.dataUrl
+    await img.decode()
+    if (request !== previewRequest) return
+    const canvas = document.createElement('canvas')
+    canvas.width = turn % 2 ? img.naturalHeight : img.naturalWidth
+    canvas.height = turn % 2 ? img.naturalWidth : img.naturalHeight
+    const ctx = canvas.getContext('2d')
+    if (!ctx) return
+    ctx.translate(canvas.width / 2, canvas.height / 2)
+    ctx.rotate(turn * Math.PI / 2)
+    ctx.drawImage(img, -img.naturalWidth / 2, -img.naturalHeight / 2)
+    previewDataUrl.value = canvas.toDataURL('image/jpeg', 0.92)
   } catch {
-    previewDataUrl.value = ''
+    if (request === previewRequest) previewDataUrl.value = ''
   } finally {
-    previewLoading.value = false
+    if (request === previewRequest) previewLoading.value = false
   }
 }
 

@@ -66,6 +66,8 @@ export type ArchiveBatchSummary = {
 }
 
 export type ArchivePageSummary = {
+  /** 最新一次方向识别失败，候选结果只供人工核对。 */
+  needsOrientationReview?: boolean
   pageId: string
   batchId: string
   pageNo: number
@@ -181,6 +183,7 @@ export type ArchiveRowDetail = {
 
 export type ArchivePageDetail = {
   page: ArchivePageSummary
+  orientationReview?: { turn: 0 | 1 | 2 | 3; message: string; rows: string[][] }
   runs: Array<{
     runId: string
     engine: string

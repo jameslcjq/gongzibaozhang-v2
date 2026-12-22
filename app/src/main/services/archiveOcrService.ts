@@ -11,7 +11,7 @@ import type {
   ArchiveRowKind
 } from '../../shared/archiveTypes'
 import { ARCHIVE_MAX_ORIGINAL_BYTES, readArchiveOriginal } from './archiveStorage'
-import { recordArchiveOcrRun } from './archiveService'
+import { cacheOrientedArchivePage, recordArchiveOcrRun } from './archiveService'
 import { detectSuspectedVoidRowIndices } from './archiveStrikethrough'
 
 export const ARCHIVE_OCR_EXPECTED_ENGINE_SHA256 =
@@ -274,27 +274,24 @@ export function invokeArchiveOcrWorker(
   }
   const expectedSha = createHash('sha256').update(bytes).digest('hex')
   const timeoutMs = options.timeoutMs ?? DEFAULT_OCR_TIMEOUT_MS
+  const spawnCmd = options.runtime.executablePath ?? options.runtime.pythonPath
+  if (!spawnCmd) return Promise.reject(new Error('OCR 运行时配置缺少可执行程序路径'))
 
   return new Promise((resolvePromise, rejectPromise) => {
     let settled = false
+    const onCancel = () => abortRun('离线 OCR 识别已取消')
     const finish = (fn: () => void) => {
       if (settled) return
       settled = true
       clearTimeout(timer)
-      activeOcrJobs.delete(options.jobId)
+      options.signal?.removeEventListener('abort', onCancel)
       fn()
     }
 
-    const spawnCmd = options.runtime.executablePath ?? options.runtime.pythonPath
     const turnArgs = options.forcedTurn !== undefined ? [`--turn=${options.forcedTurn}`] : []
     const spawnArgs = options.runtime.executablePath
       ? [options.jobId, ...turnArgs]
       : ['-I', '-B', options.runtime.workerPath ?? '', options.jobId, ...turnArgs]
-    if (!spawnCmd) {
-      finish(() => rejectPromise(new Error('离线 OCR 运行时配置缺少可执行程序路径')))
-      return
-    }
-
     const child = spawn(spawnCmd, spawnArgs, {
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'ignore'],
@@ -322,7 +319,7 @@ export function invokeArchiveOcrWorker(
         abortRun('离线 OCR 识别已取消')
         return
       }
-      options.signal.addEventListener('abort', () => abortRun('离线 OCR 识别已取消'), { once: true })
+      options.signal.addEventListener('abort', onCancel, { once: true })
     }
 
     child.on('error', () => finish(() => rejectPromise(new Error('离线 OCR 引擎启动失败'))))
@@ -361,6 +358,71 @@ export function invokeArchiveOcrWorker(
 
     child.stdin.end(bytes)
   })
+}
+
+type Turn = ArchiveOcrWorkerPayload['turn']
+
+/** 表头由引擎按列数生成，不能单靠表头或网格判断方向。 */
+function orientationEvidence(page: ArchiveOcrWorkerPayload): { accepted: boolean; score: number } {
+  const { headings, rows, warnings, xs } = page
+  if (!xs.length || warnings.some((w) => w.includes('未知版式'))) return { accepted: false, score: 0 }
+  const nameIndex = headings.findIndex((h) => h.includes('姓名'))
+  const generic = headings.every((h) => /^列\d+$/.test(h))
+  let usable = 0
+  let names = 0
+  let main = 0
+  for (const [i, row] of rows.entries()) {
+    const cells = row.map((v) => v.replace(/\s+/g, ''))
+    if (/续行/.test(warnings[i]) || cells.slice(0, 3).some((v) => /^(本页)?[小合总]计$/.test(v))) continue
+    // 调标花名册每人可能占两行，续行只有金额或序号，不能按缺失姓名的主行计数。
+    if (generic && !cells.slice(1, 3).some((v) => /[\d\u3400-\u9fff]/.test(v))) continue
+    main++
+    // 部分旧版 22/23 列表没有命名表头。允许人员编号列缺失产生的一列偏移。
+    const indices = generic ? [1, 2] : [nameIndex, nameIndex - 1]
+    const index = indices.find((j) => j >= 0 && /^[\u3400-\u9fff·]{2,8}$/.test(cells[j]) &&
+      !/^(姓名|性别|学历|工作时间|本科|大专|硕士|高中|中专|岗位工资|薪级工资)$/.test(cells[j]))
+    if (index === undefined) continue
+    names++
+    const amounts = cells.slice(index + 1).filter((v) => /^\d{3,6}(?:\.\d{1,2})?$/.test(v)).length
+    const personnel = /^(男|女)$/.test(cells[index + 1]) ||
+      cells.slice(index + 1).some((v) => /^(专技|管理|工勤|见习|试用|\d{1,2}级|(?:19|20)\d{2}[./-]\d{1,2})/.test(v))
+    if (headings.length >= 10 ? personnel && amounts >= 2 : index === nameIndex && amounts >= 1) usable++
+  }
+  return {
+    accepted: usable > 0 && usable * 2 >= main && (rows.length <= 2 || usable >= 2),
+    score: usable * 1000 + names
+  }
+}
+
+export async function recognizeArchiveOrientation(
+  recognize: (turn: Turn) => Promise<ArchiveOcrWorkerPayload>,
+  forcedTurn?: Turn,
+  signal?: AbortSignal
+) {
+  const turns: readonly Turn[] = forcedTurn === undefined ? [0, 1, 2, 3] : [forcedTurn]
+  let best: ArchiveOcrWorkerPayload | undefined
+  let bestScore = -1
+  let lastError = ''
+  for (const turn of turns) {
+    if (signal?.aborted) throw new Error('离线 OCR 识别已取消')
+    try {
+      const page = await recognize(turn)
+      if (signal?.aborted) throw new Error('离线 OCR 识别已取消')
+      if (page.turn !== turn) throw new Error('识别引擎返回的方向与指定方向不一致')
+      const { accepted, score } = orientationEvidence(page)
+      if (accepted) return { accepted: true as const, page }
+      if (score > bestScore) {
+        best = page
+        bestScore = score
+      }
+    } catch (error) {
+      if (signal?.aborted) throw new Error('离线 OCR 识别已取消')
+      lastError = error instanceof Error ? error.message : String(error)
+    }
+  }
+  const prefix = forcedTurn === undefined ? '四个方向均未可靠识别' : '指定方向未可靠识别'
+  const message = prefix + '，待人工处理' + (best || !lastError ? '' : '（' + lastError + '）')
+  return { accepted: false as const, page: best, message }
 }
 
 export function cancelArchiveOcrJob(jobId: string): boolean {
@@ -555,25 +617,27 @@ export async function runArchivePageOcr(
     actor
   )
 
+  let attempts = 0
+  let review: { turn: Turn; rows: string[][] } | undefined
   try {
-    const payload = await invokeArchiveOcrWorker(original.bytes, {
-      jobId,
-      runtime,
-      forcedTurn: input.forcedTurn,
-      timeoutMs: input.timeoutMs,
-      signal: controller.signal
-    })
+    const result = await recognizeArchiveOrientation(
+      (turn) => {
+        attempts++
+        return invokeArchiveOcrWorker(original.bytes, {
+          jobId, runtime, forcedTurn: turn, timeoutMs: input.timeoutMs, signal: controller.signal
+        })
+      },
+      input.forcedTurn,
+      controller.signal
+    )
+    if (controller.signal.aborted) throw new Error('离线 OCR 识别已取消')
+    if (!result.accepted) {
+      // 失败候选只留在任务记录，不生成正式行，不触发人员匹配及发布。
+      review = { turn: result.page?.turn ?? input.forcedTurn ?? 0, rows: result.page?.rows ?? [] }
+      throw new Error(result.message)
+    }
+    const payload = result.page
     const classified = classifyOcrRows(payload)
-    const run = recordArchiveOcrRun(db, {
-      unitId: input.unitId,
-      pageId: input.pageId,
-      engine: payload.engine.slice(0, 16),
-      template: classified.template,
-      rotation: payload.turn,
-      rows: classified.rows,
-      actor
-    })
-
     const suspectedVoidIndices = detectSuspectedVoidRowIndices(original.bytes, {
       turn: payload.turn,
       width: payload.width,
@@ -582,29 +646,43 @@ export async function runArchivePageOcr(
       bands: payload.bands,
       warnings: payload.warnings
     })
-
-    db.prepare(
-      `UPDATE archive_jobs
-       SET status = 'succeeded', payload_json = ?, error_message = NULL, updated_at = CURRENT_TIMESTAMP
-       WHERE unit_id = ? AND job_id = ?`
-    ).run(
-      JSON.stringify({
-        runId: run.runId,
+    const run = db.transaction(() => {
+      const recorded = recordArchiveOcrRun(db, {
+        unitId: input.unitId,
+        pageId: input.pageId,
+        engine: payload.engine.slice(0, 16),
         template: classified.template,
-        turn: payload.turn,
-        angle: payload.angle,
-        width: payload.width,
-        height: payload.height,
-        xs: payload.xs,
-        bands: payload.bands,
-        headings: payload.headings,
-        warnings: payload.warnings,
-        suspectedVoidIndices
-      }),
-      input.unitId,
-      jobId
-    )
+        rotation: payload.turn,
+        rows: classified.rows,
+        actor
+      })
 
+      db.prepare(
+        `UPDATE archive_jobs
+         SET status = 'succeeded', attempts = ?, payload_json = ?, error_message = NULL, updated_at = CURRENT_TIMESTAMP
+         WHERE unit_id = ? AND job_id = ?`
+      ).run(
+        attempts,
+        JSON.stringify({
+          runId: recorded.runId,
+          template: classified.template,
+          turn: payload.turn,
+          angle: payload.angle,
+          width: payload.width,
+          height: payload.height,
+          xs: payload.xs,
+          bands: payload.bands,
+          headings: payload.headings,
+          warnings: payload.warnings,
+          suspectedVoidIndices
+        }),
+        input.unitId,
+        jobId
+      )
+
+      return recorded
+    })()
+    cacheOrientedArchivePage(originalsRoot, input.unitId, input.pageId, original.bytes, payload, input.forbiddenRoots)
     return {
       jobId,
       runId: run.runId,
@@ -620,12 +698,13 @@ export async function runArchivePageOcr(
     }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
-    const cancelled = /取消/.test(message)
+    const cancelled = controller.signal.aborted
     db.prepare(
       `UPDATE archive_jobs
-       SET status = ?, error_message = ?, updated_at = CURRENT_TIMESTAMP
+       SET status = ?, error_message = ?, attempts = ?, updated_at = CURRENT_TIMESTAMP,
+           payload_json = json_patch(payload_json, ?)
        WHERE unit_id = ? AND job_id = ?`
-    ).run(cancelled ? 'cancelled' : 'failed', message, input.unitId, jobId)
+    ).run(cancelled ? 'cancelled' : 'failed', message, attempts, JSON.stringify({ orientationReview: review }), input.unitId, jobId)
     throw error
   } finally {
     activeOcrJobs.delete(jobId)
