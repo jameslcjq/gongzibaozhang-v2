@@ -27,6 +27,7 @@ import { ensureArchiveSchema } from './archiveSchema'
 import { ensureHistorySalarySchema } from './historySalarySchema'
 import { ensurePayrollAnnualReportSchema } from './payrollAnnualReportSchema'
 import { ensureTemporaryPayrollSchema } from './temporaryPayrollSchema'
+import { clearStatementCache, prepareCached } from './statementCache'
 
 const require = createRequire(import.meta.url)
 const BetterSqlite = require('better-sqlite3') as new (path: string) => BetterSqliteDatabase
@@ -85,9 +86,12 @@ async function initDatabase(): Promise<DatabaseConnection> {
     await ensurePerformanceIndexes(database)
     await ensureIdentityUniqueIndexes(database)
 
+    // Initialization may have performed schema work via the raw connection.
+    clearStatementCache(database)
     return database
   } catch (error) {
     try {
+      clearStatementCache(database)
       database.close()
     } catch (closeError) {
       console.error('[db] 初始化失败后关闭连接失败', closeError)
@@ -137,6 +141,7 @@ export function closeDatabaseSync(): void {
   if (dbInitPromise) throw new Error('数据库正在初始化，请稍后重试')
   const current = db
   if (!current) return
+  clearStatementCache(current)
   current.close()
   db = undefined
   dbInitPromise = undefined
@@ -181,6 +186,8 @@ function openDatabase(path: string): Promise<DatabaseConnection> {
 export function exec(database: DatabaseConnection, sql: string): Promise<void> {
   return Promise.resolve().then(() => {
     assertConnectionUsable(database)
+    // exec can run multiple statements including DDL. Do not keep cached statements across it.
+    clearStatementCache(database)
     database.exec(sql)
   })
 }
@@ -205,7 +212,7 @@ export function all<T>(
   params: unknown[] = []
 ): Promise<T[]> {
   assertConnectionUsable(database)
-  return Promise.resolve(database.prepare(sql).all(params) as T[])
+  return Promise.resolve(prepareCached(database, sql).all(params) as T[])
 }
 
 export function get<T>(
@@ -214,7 +221,7 @@ export function get<T>(
   params: unknown[] = []
 ): Promise<T | undefined> {
   assertConnectionUsable(database)
-  return Promise.resolve(database.prepare(sql).get(params) as T | undefined)
+  return Promise.resolve(prepareCached(database, sql).get(params) as T | undefined)
 }
 
 // ── 写事务全局串行 ──────────────────────────────────────────────────────
@@ -256,7 +263,7 @@ async function acquireWriteTx(database: DatabaseConnection): Promise<void> {
     try { if (database.inTransaction) database.exec('ROLLBACK') }
     catch (error) { console.error('[db] 超时事务回滚失败', error) }
     finally {
-      try { database.close() } catch (error) { console.error('[db] 超时连接关闭失败', error) }
+      try { clearStatementCache(database); database.close() } catch (error) { console.error('[db] 超时连接关闭失败', error) }
       if (db === database) db = undefined
       finish()
     }
@@ -305,7 +312,7 @@ function runStatement(
 ): Promise<void> {
   return Promise.resolve().then(() => {
     assertConnectionUsable(database)
-    database.prepare(sql).run(params)
+    prepareCached(database, sql).run(params)
   })
 }
 
@@ -344,7 +351,7 @@ export function runWithLastId(
 ): Promise<{ lastId: number; changes: number }> {
   return Promise.resolve().then(() => {
     assertConnectionUsable(database)
-    const result = database.prepare(sql).run(params)
+    const result = prepareCached(database, sql).run(params)
     return {
       lastId: Number(result.lastInsertRowid ?? 0),
       changes: result.changes

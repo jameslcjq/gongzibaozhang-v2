@@ -336,6 +336,7 @@ export function listArchiveBatches(db: Database, unitId: string): ArchiveBatchSu
     )
     .all(unitId)
 
+  if (!batchRows.length) return []
   const grouped = new Map<string, { pageNos: number[]; pageIds: string[] }>()
   for (const row of batchRows) {
     const bucket = grouped.get(row.batch_id) ?? { pageNos: [], pageIds: [] }
@@ -344,30 +345,39 @@ export function listArchiveBatches(db: Database, unitId: string): ArchiveBatchSu
     grouped.set(row.batch_id, bucket)
   }
 
-  const recognizedPageCountStmt = db.prepare<[string, string], { n: number }>(
-    `SELECT COUNT(DISTINCT r.page_id) AS n FROM archive_runs r
-     JOIN archive_pages p USING(unit_id, page_id)
-     WHERE p.unit_id = ? AND p.batch_id = ?`
+  // Aggregate each child relation independently: joining all children together
+  // multiplies historical OCR rows, revisions and bindings.
+  type BatchCount = { batch_id: string; n: number }
+  const batchCounts = (sql: string) => new Map(
+    db.prepare<[string], BatchCount>(sql).all(unitId).map(row => [row.batch_id, Number(row.n)])
   )
-  const publishMetaStmt = db.prepare<[string, string], { payload_json: string }>(
-    `SELECT payload_json FROM archive_jobs
-     WHERE unit_id = ? AND job_kind = 'hub_sync' AND target_ref = ?
-     ORDER BY rowid DESC LIMIT 1`
-  )
-  const rowCountStmt = db.prepare<[string, string], { n: number }>(
-    `SELECT COUNT(*) AS n FROM archive_rows r
+  const recognized = batchCounts(
+    `SELECT p.batch_id, COUNT(DISTINCT r.page_id) AS n FROM archive_runs r
      JOIN archive_pages p USING(unit_id, page_id)
-     WHERE p.unit_id = ? AND p.batch_id = ?`
+     WHERE p.unit_id = ? GROUP BY p.batch_id`
   )
-  const reviewedCountStmt = db.prepare<[string, string], { n: number }>(
-    `SELECT COUNT(DISTINCT v.page_id || ':' || v.row_id) AS n FROM archive_revisions v
+  const rows = batchCounts(
+    `SELECT p.batch_id, COUNT(*) AS n FROM archive_rows r
      JOIN archive_pages p USING(unit_id, page_id)
-     WHERE p.unit_id = ? AND p.batch_id = ?`
+     WHERE p.unit_id = ? GROUP BY p.batch_id`
   )
-  const boundCountStmt = db.prepare<[string, string], { n: number }>(
-    `SELECT COUNT(*) AS n FROM archive_bindings b
+  const reviewed = batchCounts(
+    `SELECT p.batch_id, COUNT(DISTINCT v.page_id || ':' || v.row_id) AS n FROM archive_revisions v
      JOIN archive_pages p USING(unit_id, page_id)
-     WHERE p.unit_id = ? AND p.batch_id = ? AND b.revoked_at IS NULL`
+     WHERE p.unit_id = ? GROUP BY p.batch_id`
+  )
+  const bound = batchCounts(
+    `SELECT p.batch_id, COUNT(*) AS n FROM archive_bindings b
+     JOIN archive_pages p USING(unit_id, page_id)
+     WHERE p.unit_id = ? AND b.revoked_at IS NULL GROUP BY p.batch_id`
+  )
+  const publish = new Map(
+    db.prepare<[string], { target_ref: string; payload_json: string }>(
+      `SELECT j.target_ref, j.payload_json FROM archive_jobs j
+       JOIN (SELECT MAX(rowid) AS latest_rowid FROM archive_jobs
+             WHERE unit_id = ? AND job_kind = 'hub_sync' AND target_ref GLOB 'batch-publish:*' GROUP BY target_ref) latest
+       ON j.rowid = latest.latest_rowid`
+    ).all(unitId).map(row => [row.target_ref, row.payload_json])
   )
 
   const results: ArchiveBatchSummary[] = []
@@ -375,10 +385,10 @@ export function listArchiveBatches(db: Database, unitId: string): ArchiveBatchSu
     const sorted = [...info.pageNos].sort((a, b) => a - b)
     const meta = getArchiveBatchMetadata(db, unitId, batchId)
     let publishStatus: ArchiveBatchPublishStatus = 'draft'
-    const pubRow = publishMetaStmt.get(unitId, `batch-publish:${batchId}`)
-    if (pubRow?.payload_json) {
+    const publishPayload = publish.get(`batch-publish:${batchId}`)
+    if (publishPayload) {
       try {
-        const parsed = JSON.parse(pubRow.payload_json) as { status?: string }
+        const parsed = JSON.parse(publishPayload) as { status?: string }
         if (parsed.status === 'published' || parsed.status === 'recalled' || parsed.status === 'draft') {
           publishStatus = parsed.status
         }
@@ -393,14 +403,14 @@ export function listArchiveBatches(db: Database, unitId: string): ArchiveBatchSu
       title: meta.title,
       yearInferred: meta.yearInferred,
       pageCount: sorted.length,
-      recognizedPageCount: Number(recognizedPageCountStmt.get(unitId, batchId)?.n ?? 0),
+      recognizedPageCount: recognized.get(batchId) ?? 0,
       publishStatus,
       minPageNo: sorted[0] ?? 0,
       maxPageNo: sorted[sorted.length - 1] ?? 0,
       missingPageNos: findMissingPageNos(sorted),
-      rowCount: Number(rowCountStmt.get(unitId, batchId)?.n ?? 0),
-      reviewedRowCount: Number(reviewedCountStmt.get(unitId, batchId)?.n ?? 0),
-      boundRowCount: Number(boundCountStmt.get(unitId, batchId)?.n ?? 0)
+      rowCount: rows.get(batchId) ?? 0,
+      reviewedRowCount: reviewed.get(batchId) ?? 0,
+      boundRowCount: bound.get(batchId) ?? 0
     })
   }
   results.sort((a, b) => {
@@ -431,39 +441,55 @@ export function listArchiveBatchPages(db: Database, unitId: string, batchId: str
     )
     .all(unitId, batchId)
 
-  const runStmt = db.prepare<[string, string], { n: number }>(
-    'SELECT COUNT(*) AS n FROM archive_runs WHERE unit_id = ? AND page_id = ?'
+  if (!rows.length) return []
+  type PageCount = { page_id: string; n: number }
+  const pageCounts = (sql: string) => new Map(
+    db.prepare<[string, string], PageCount>(sql).all(unitId, batchId).map(row => [row.page_id, Number(row.n)])
   )
-  const rowStmt = db.prepare<[string, string], { total: number; unknown_n: number }>(
-    `SELECT COUNT(*) AS total, SUM(CASE WHEN kind = 'unknown' THEN 1 ELSE 0 END) AS unknown_n
-     FROM archive_rows WHERE unit_id = ? AND page_id = ?`
+  const runs = pageCounts(
+    `SELECT r.page_id, COUNT(*) AS n FROM archive_runs r JOIN archive_pages p USING(unit_id,page_id)
+     WHERE p.unit_id = ? AND p.batch_id = ? GROUP BY r.page_id`
   )
-  const revStmt = db.prepare<[string, string], { n: number }>(
-    'SELECT COUNT(DISTINCT row_id) AS n FROM archive_revisions WHERE unit_id = ? AND page_id = ?'
+  const rowCounts = new Map(
+    db.prepare<[string, string], { page_id: string; total: number; unknown_n: number }>(
+      `SELECT r.page_id, COUNT(*) AS total, SUM(CASE WHEN r.kind = 'unknown' THEN 1 ELSE 0 END) AS unknown_n
+       FROM archive_rows r JOIN archive_pages p USING(unit_id,page_id)
+       WHERE p.unit_id = ? AND p.batch_id = ? GROUP BY r.page_id`
+    ).all(unitId, batchId).map(row => [row.page_id, row])
   )
-  const bindStmt = db.prepare<[string, string], { n: number }>(
-    'SELECT COUNT(*) AS n FROM archive_bindings WHERE unit_id = ? AND page_id = ? AND revoked_at IS NULL'
+  const revisions = pageCounts(
+    `SELECT r.page_id, COUNT(DISTINCT r.row_id) AS n FROM archive_revisions r JOIN archive_pages p USING(unit_id,page_id)
+     WHERE p.unit_id = ? AND p.batch_id = ? GROUP BY r.page_id`
   )
+  const bindings = pageCounts(
+    `SELECT b.page_id, COUNT(*) AS n FROM archive_bindings b JOIN archive_pages p USING(unit_id,page_id)
+     WHERE p.unit_id = ? AND p.batch_id = ? AND b.revoked_at IS NULL GROUP BY b.page_id`
+  )
+  const orientation = new Map(db.prepare<[string, string], { page_id: string; pending: number }>(
+    `SELECT latest.page_id,
+       j.status = 'failed' AND json_type(j.payload_json, '$.orientationReview') = 'object' AS pending
+     FROM archive_jobs j JOIN (
+       SELECT p.page_id, MAX(o.rowid) AS latest_rowid
+       FROM archive_pages p JOIN archive_jobs o ON o.unit_id = p.unit_id AND o.target_ref = p.page_id
+       WHERE p.unit_id = ? AND p.batch_id = ? AND o.job_kind = 'ocr'
+         AND o.status IN ('succeeded','failed') GROUP BY p.page_id
+     ) latest ON j.rowid = latest.latest_rowid`
+  ).all(unitId, batchId).map(row => [row.page_id, Boolean(row.pending)]))
 
-  const reviewStmt = db.prepare<[string, string], { pending: number }>(
-    `SELECT status = 'failed' AND json_type(payload_json, '$.orientationReview') = 'object' AS pending
-     FROM archive_jobs WHERE unit_id = ? AND target_ref = ? AND job_kind = 'ocr'
-       AND status IN ('succeeded','failed') ORDER BY rowid DESC LIMIT 1`
-  )
   return rows.map((row) => {
-    const rowStats = rowStmt.get(unitId, row.page_id) ?? { total: 0, unknown_n: 0 }
+    const rowStats = rowCounts.get(row.page_id) ?? { total: 0, unknown_n: 0 }
     return {
-      needsOrientationReview: Boolean(reviewStmt.get(unitId, row.page_id)?.pending),
+      needsOrientationReview: orientation.get(row.page_id) ?? false,
       pageId: row.page_id,
       batchId: row.batch_id,
       pageNo: row.page_no,
       fileId: row.file_id,
       sha256: row.sha256,
       byteLength: row.byte_length,
-      runCount: Number(runStmt.get(unitId, row.page_id)?.n ?? 0),
+      runCount: runs.get(row.page_id) ?? 0,
       rowCount: Number(rowStats.total ?? 0),
-      reviewedRowCount: Number(revStmt.get(unitId, row.page_id)?.n ?? 0),
-      boundRowCount: Number(bindStmt.get(unitId, row.page_id)?.n ?? 0),
+      reviewedRowCount: revisions.get(row.page_id) ?? 0,
+      boundRowCount: bindings.get(row.page_id) ?? 0,
       unknownRowCount: Number(rowStats.unknown_n ?? 0)
     }
   })

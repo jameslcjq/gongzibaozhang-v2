@@ -15,6 +15,7 @@ import {
   getArchivePersonTimeline,
   importArchiveBatchFiles,
   listArchiveBatches,
+  listArchiveBatchPages,
   listSalaryCandidatePeople,
   markArchiveRowVoided,
   readArchiveFilePreview,
@@ -298,5 +299,55 @@ describe('阶段 3 工资档案服务完整业务闭环', () => {
     } finally {
       db.close()
     }
+  })
+})
+
+describe('档案批量聚合统计保留历史和单位边界', () => {
+  it('重复OCR、修订、撤销绑定不会形成笛卡尔积，最新撤回和方向状态正确', () => {
+    const db = new Sqlite(':memory:')
+    try {
+      db.pragma('foreign_keys = ON')
+      ensureArchiveSchema(db)
+      const batch = '2026-batch'
+      for (const u of ['u1', 'u2']) {
+        db.prepare('INSERT INTO archive_units(unit_id,unit_key) VALUES(?,?)').run(u, u)
+        db.prepare('INSERT INTO archive_people(unit_id,person_id,archive_no) VALUES(?,?,?)').run(u, 'teacher', 'archive-no')
+        for (const [id, n] of [['p1', 1], ['p2', 2]] as const) {
+          db.prepare('INSERT INTO archive_files(unit_id,file_id,sha256,byte_length) VALUES(?,?,?,?)').run(u, id, String(n).repeat(64), 100)
+          db.prepare('INSERT INTO archive_pages(unit_id,page_id,file_id,batch_id,page_no) VALUES(?,?,?,?,?)').run(u, id, id, batch, n)
+        }
+        for (const r of ['run1', 'run2']) {
+          db.prepare('INSERT INTO archive_runs(unit_id,page_id,run_id,engine,template,rotation) VALUES(?,?,?,?,?,0)').run(u, 'p1', r, 'synthetic', 'test')
+        }
+        for (const [row, run] of [['r1','run1'], ['r1','run2'], ['r2','run2']]) {
+          db.prepare("INSERT INTO archive_rows(unit_id,page_id,row_id,run_id,kind,raw_json) VALUES(?,?,?,?,'main','[]')").run(u, 'p1', row, run)
+        }
+        for (const [row, revision, run] of [['r1',1,'run1'], ['r1',2,'run2'], ['r2',1,'run2']]) {
+          db.prepare("INSERT INTO archive_revisions(unit_id,page_id,row_id,revision,run_id,reviewed_json,reviewer) VALUES(?,?,?,?,?,'[]','tester')").run(u, 'p1', row, revision, run)
+        }
+        db.prepare("INSERT INTO archive_bindings(unit_id,binding_id,page_id,row_id,revision,person_id,confirmed_by) VALUES(?,?,?,?,?,?,'tester')").run(u, 'b1', 'p1', 'r1', 2, 'teacher')
+        db.prepare("INSERT INTO archive_bindings(unit_id,binding_id,page_id,row_id,revision,person_id,confirmed_by,revoked_at,reason) VALUES(?,?,?,?,?,?,'tester','2026-01-01','synthetic revoke')").run(u, 'b2', 'p1', 'r2', 1, 'teacher')
+        const job = db.prepare("INSERT INTO archive_jobs(unit_id,job_id,job_kind,status,target_ref,payload_json,created_by) VALUES(?,?,?,?,?,?,'tester')")
+        job.run(u, 'pub1', 'hub_sync', 'succeeded', 'batch-publish:' + batch, '{"status":"published"}')
+        job.run(u, 'pub2', 'hub_sync', 'succeeded', 'batch-publish:' + batch, u === 'u1' ? '{"status":"recalled"}' : '{"status":"published"}')
+        job.run(u, 'ocr1', 'ocr', 'failed', 'p1', '{"orientationReview":{}}')
+        job.run(u, 'ocr2', 'ocr', 'succeeded', 'p1', '{}')
+        job.run(u, 'ocr3', 'ocr', 'failed', 'p2', '{"orientationReview":{}}')
+        job.run(u, 'ocr4', 'ocr', 'running', 'p2', '{}')
+      }
+      const result = listArchiveBatches(db, 'u1')
+      expect(result).toHaveLength(1)
+      expect(result[0]).toMatchObject({
+        batchId: batch, pageCount: 2, recognizedPageCount: 1,
+        rowCount: 3, reviewedRowCount: 2, boundRowCount: 1, publishStatus: 'recalled'
+      })
+      expect(listArchiveBatches(db, 'u2')[0].publishStatus).toBe('published')
+      expect(listArchiveBatchPages(db, 'u1', batch)).toMatchObject([
+        { pageId: 'p1', runCount: 2, rowCount: 3, reviewedRowCount: 2, boundRowCount: 1, unknownRowCount: 0, needsOrientationReview: false },
+        { pageId: 'p2', runCount: 0, rowCount: 0, reviewedRowCount: 0, boundRowCount: 0, unknownRowCount: 0, needsOrientationReview: true }
+      ])
+      expect(listArchiveBatchPages(db, 'u1', 'missing')).toEqual([])
+      expect(listArchiveBatches(db, 'missing')).toEqual([])
+    } finally { db.close() }
   })
 })

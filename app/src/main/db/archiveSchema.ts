@@ -190,6 +190,9 @@ CREATE TABLE IF NOT EXISTS archive_jobs(
 );
 CREATE UNIQUE INDEX IF NOT EXISTS archive_jobs_idempotency_unique
   ON archive_jobs(unit_id,idempotency_key) WHERE idempotency_key IS NOT NULL;
+-- Exact unit/kind/target lookup also supports latest rowid without a temp sort.
+CREATE INDEX IF NOT EXISTS idx_archive_jobs_unit_kind_target
+  ON archive_jobs(unit_id,job_kind,target_ref);
 
 -- 仅记录设备标识与可用性，禁止存入本机绝对路径。
 CREATE TABLE IF NOT EXISTS archive_file_locations(
