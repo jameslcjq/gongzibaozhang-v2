@@ -1,3 +1,4 @@
+import { passiveButtonTickSource } from './portalPassiveButtonPoll'
 import type { SalaryQuotaMatchLocalSummary } from '@shared/types'
 
 type SalarySendReviewScriptOptions = {
@@ -906,9 +907,14 @@ export function buildSalarySendReviewScript(options: SalarySendReviewScriptOptio
     for (var i = 0; i < docs.length; i++) ensureButtonInDoc(docs[i])
   }
 
-  ensureButton()
+  if (!window.__laojiuSalarySendReviewRunning) ensureButton()
+  window.__laojiuSalarySendReviewPassiveTick = ${passiveButtonTickSource('ensureButton', '__laojiuSalarySendReviewTimer')}
   if (!window.__laojiuSalarySendReviewTimer) {
-    window.__laojiuSalarySendReviewTimer = setInterval(ensureButton, 1500)
+    window.__laojiuSalarySendReviewTimer = setInterval(function () {
+      if (!window.__laojiuSalarySendReviewRunning && window.__laojiuSalarySendReviewPassiveTick) {
+        window.__laojiuSalarySendReviewPassiveTick()
+      }
+    }, 1500)
   }
   if (AUTO_START) return runAutoSendReview(getFirstSalaryAuditDoc() || document)
 })()

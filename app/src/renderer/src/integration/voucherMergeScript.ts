@@ -1759,6 +1759,7 @@ ${pdfLibBundle}
   }
 
   function injectButton() {
+    if (document.visibilityState === 'hidden') return // passive UI probe only
     // 脚本会被注入到每一个 frame；从当前 frame 自己的 window 开始扫，
     // 跨域 frame 不会互相打扰（油猴脚本就是这个行为）。
     const mount = findButtonMount(window) || findButtonMount(window.top)

@@ -1007,9 +1007,9 @@
     }
   }
 
-  function boot() {
+  function boot(passiveTick) {
     try {
-      injectListButton()
+      if (!passiveTick || document.visibilityState !== 'hidden') injectListButton()
       applyDraftToBatch()
     } catch (error) {
       console.warn('[salary-plan-input] boot failed', error)
@@ -1043,7 +1043,7 @@
   if (window.__salaryPlanInputTimer) {
     clearInterval(window.__salaryPlanInputTimer)
   }
-  window.__salaryPlanInputTimer = setInterval(boot, 2000)
+  window.__salaryPlanInputTimer = setInterval(function () { boot(true) }, 2000)
   if (window.__salaryPlanInputObserver) {
     try {
       window.__salaryPlanInputObserver.disconnect()

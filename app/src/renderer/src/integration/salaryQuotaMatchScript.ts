@@ -1,3 +1,4 @@
+import { passiveButtonTickSource } from './portalPassiveButtonPoll'
 import type { SalaryQuotaMatchLocalSummary } from '@shared/types'
 
 type SalaryQuotaMatchScriptOptions = {
@@ -1840,7 +1841,7 @@ export function buildSalaryQuotaMatchScript(
   }
 
   window.addEventListener('load', injectButton)
-  window.__salaryQuotaMatchTimer = setInterval(injectButton, 1500)
+  window.__salaryQuotaMatchTimer = setInterval(${passiveButtonTickSource('injectButton', '__salaryQuotaMatchTimer')}, 1500)
   injectButton()
 
   if (AUTO_START) return start()

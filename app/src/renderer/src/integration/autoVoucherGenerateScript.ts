@@ -939,6 +939,7 @@ export function buildAutoVoucherGenerateScript(options: AutoVoucherGenerateScrip
   }
 
   function injectButton() {
+    if (document.visibilityState === 'hidden') return // passive UI probe only
     var docs = getAllDocs()
     for (var i = 0; i < docs.length; i++) {
       var doc = docs[i]

@@ -1038,6 +1038,7 @@ export function buildAutoVoucherEntryScript(
   }
 
   function injectButton() {
+    if (document.visibilityState === 'hidden') return // passive UI probe only
     var docs = getReachableDocs()
     for (var i = 0; i < docs.length; i++) {
       var doc = docs[i]
