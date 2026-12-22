@@ -20,10 +20,28 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=['tkinter', 'matplotlib', 'openpyxl'],
+    excludes=['tkinter', 'matplotlib', 'openpyxl', 'ssl'],
     noarchive=False,
     optimize=0,
 )
+
+# 排除识别链路未使用的二进制：OpenCV 视频解码、PIL 非 JPEG/PNG 插件与字体/色彩管理、OpenSSL/SSL。
+_SLIM_DROP = (
+    'opencv_videoio_ffmpeg',
+    '_avif.',
+    '_webp.',
+    '_imagingft.',
+    '_imagingcms.',
+    'libssl-',
+    'libcrypto-',
+    '_ssl.',
+    '_hashlib.',
+)
+a.binaries = [
+    b for b in a.binaries
+    if not any(k in b[0].replace('\\', '/').split('/')[-1] for k in _SLIM_DROP)
+]
+
 pyz = PYZ(a.pure)
 
 exe = EXE(

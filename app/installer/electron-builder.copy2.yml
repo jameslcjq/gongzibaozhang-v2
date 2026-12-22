@@ -2,11 +2,21 @@ appId: com.laojiu.gongzibaozhang2
 productName: 老九工资报账系统2
 directories:
   output: release
+electronLanguages:
+  - zh-CN
+  - en-US
 files:
   - dist/**
   - dist-electron/**
   - package.json
   - workers/**
+  - "!**/*.map"
+  - "!node_modules/exceljs/dist/**"
+  - "!node_modules/xlsx/dist/**"
+  - node_modules/xlsx/dist/cpexcel.js
+  - "!node_modules/better-sqlite3/deps/**"
+  - "!node_modules/better-sqlite3/src/**"
+  - "!node_modules/better-sqlite3/docs/**"
 extraResources:
   - from: ../docs/data
     to: docs/data

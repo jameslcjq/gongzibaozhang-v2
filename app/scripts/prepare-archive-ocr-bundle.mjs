@@ -20,7 +20,14 @@ const LAB_DIR = join(APP_ROOT, 'scripts', 'archive-lab')
 const TARGET_DIR = join(APP_ROOT, 'installer', 'resources', 'archive-ocr')
 const EXPECTED_CORE_SHA = '041cda8e4f2c40179aa47b48038473a0aca2d8a76a82afad7c5092ceb72fe083'
 
-const pythonExe = process.env.PAYROLL_ARCHIVE_OCR_PYTHON || 'E:/工资档案采集/.venv/Scripts/python.exe'
+const DEFAULT_PYTHON_CANDIDATES = [
+  'E:/payroll-ocr-env/Scripts/python.exe',
+  'E:/工资档案采集/.venv/Scripts/python.exe'
+]
+const pythonExe =
+  process.env.PAYROLL_ARCHIVE_OCR_PYTHON ||
+  DEFAULT_PYTHON_CANDIDATES.find((candidate) => existsSync(candidate)) ||
+  DEFAULT_PYTHON_CANDIDATES[0]
 if (!existsSync(pythonExe)) {
   console.error(`未找到用于构建离线 OCR 运行时的 Python 环境：${pythonExe}`)
   console.error('可通过环境变量 PAYROLL_ARCHIVE_OCR_PYTHON 指定包含 pyinstaller / rapidocr_onnxruntime 的虚拟环境。')
