@@ -12,13 +12,14 @@ import {
   readdir,
   rm,
   stat,
-  writeFile
+  rename
 } from 'node:fs/promises'
 import { basename, dirname, join, resolve, sep } from 'node:path'
 import { tmpdir } from 'node:os'
 import { pipeline } from 'node:stream/promises'
 import type { Readable } from 'node:stream'
-import JSZip from 'jszip'
+import { Worker } from 'node:worker_threads'
+import { createRequire } from 'node:module'
 import {
   dataRoot,
   dataOutputRoot,
@@ -579,23 +580,7 @@ async function buildFullBackupPackage(destinationPath: string): Promise<FullBack
 
 async function buildFullBackupPackageExclusive(destinationPath: string): Promise<FullBackupSummary> {
   assertDevelopmentFilePath(destinationPath)
-  const databaseSnapshot = await withDatabaseSnapshot((snapshotPath) => readFile(snapshotPath))
-  const zip = new JSZip()
-  zip.file('data/salary-system.sqlite', databaseSnapshot)
-  const files: FullBackupFileEntry[] = [describeBackupBytes('data', 'salary-system.sqlite', databaseSnapshot)]
-
-  files.push(
-    ...(await appendFolderToZip(zip, 'data', dataRoot, {
-      excludeRootNames: new Set([...DATA_ROOT_EXCLUDED_NAMES, 'salary-system.sqlite']),
-      excludeFileNames: SQLITE_VOLATILE_FILES
-    })),
-    ...(await appendFolderToZip(zip, 'import', businessImportRoot)),
-    // 工资数据（月结归档）与数据输出已移出 gzbzdata，成为顶层目录，必须显式纳入全量备份。
-    ...(await appendFolderToZip(zip, 'salary-output', salaryOutputRoot)),
-    ...(await appendFolderToZip(zip, 'data-output', dataOutputRoot))
-  )
-
-  const manifest: FullBackupManifest = {
+  const metadata: Omit<FullBackupManifest, 'contains'> = {
     format: FULL_BACKUP_FORMAT,
     version: 1,
     appName: app.getName(),
@@ -611,25 +596,54 @@ async function buildFullBackupPackageExclusive(destinationPath: string): Promise
       salaryOutputRoot,
       dataOutputRoot
     },
-    contains: {
-      database: files.some((entry) => entry.root === 'data' && entry.relativePath === 'salary-system.sqlite'),
-      dataFiles: files.filter((entry) => entry.root === 'data').length,
-      importFiles: files.filter((entry) => entry.root === 'import').length,
-      exchangeFiles: files.filter((entry) => entry.root === 'exchange').length,
-      salaryOutputFiles: files.filter((entry) => entry.root === 'salary-output').length,
-      dataOutputFiles: files.filter((entry) => entry.root === 'data-output').length
-    },
     excluded: ['授权文件', '授权缓存', '备份库', '网页登录缓存', '临时文件', '调试日志'],
-    files
+    files: []
   }
-  zip.file('manifest.json', stableJson(manifest))
-
   await mkdir(dirname(destinationPath), { recursive: true })
-  const packageBuffer = await zip.generateAsync({
-    type: 'nodebuffer',
-    compression: 'STORE'
-  })
-  await writeFile(destinationPath, packageBuffer)
+  const staging = await mkdtemp(join(dirname(destinationPath), '.payroll-backup-'))
+  const output = join(staging, 'pending.ljgzbackup')
+  let manifest: FullBackupManifest
+  try {
+    assertDevelopmentFilePath(output)
+    await withDatabaseSnapshot(async snapshot => {
+      const require = createRequire(import.meta.url)
+      const root = resolve(require.resolve('xlsx'), '../../..')
+      const script = await readFile(join(root, 'workers/write-full-backup.cjs'), 'utf8')
+      await new Promise<void>((resolveJob, rejectJob) => {
+        const worker = new Worker(script, {
+          eval: true, resourceLimits: { maxOldGenerationSizeMb: 512 },
+          workerData: {
+            requireFrom: join(root, 'package.json'), snapshot, output, manifest: metadata,
+            limits: BUSINESS_BACKUP_ZIP_LIMITS, backupExtensions: [...BACKUP_FILE_EXTENSIONS],
+            roots: [
+              { key: 'data', path: dataRoot, excludeRootNames: new Set([...DATA_ROOT_EXCLUDED_NAMES, 'salary-system.sqlite']),
+                excludeFileNames: SQLITE_VOLATILE_FILES },
+              { key: 'import', path: businessImportRoot },
+              { key: 'salary-output', path: salaryOutputRoot },
+              { key: 'data-output', path: dataOutputRoot }
+            ]
+          }
+        })
+        let settled = false
+        const finish = (error?: Error) => {
+          if (settled) return
+          settled = true
+          clearTimeout(timer)
+          void worker.terminate().then(() => error ? rejectJob(error) : resolveJob(), rejectJob)
+        }
+        const timer = setTimeout(() => finish(new Error('备份写入超时，请检查磁盘后重试')), 30 * 60_000)
+        worker.once('message', result => finish(result?.ok ? undefined : new Error(result?.error || '备份失败')))
+        worker.once('error', error => finish(error instanceof Error ? error : new Error(String(error))))
+        worker.once('exit', () => finish(new Error('备份组件异常退出')))
+      })
+    })
+    // Reuse the existing restore reader before publishing the completed file.
+    manifest = await readFullBackupManifest(output)
+    await validateFullBackupContents(output, manifest)
+    await rename(output, destinationPath)
+  } finally {
+    await rm(staging, { recursive: true, force: true })
+  }
   const fileStat = await stat(destinationPath)
 
   return {
@@ -637,51 +651,11 @@ async function buildFullBackupPackageExclusive(destinationPath: string): Promise
     filePath: destinationPath,
     sizeBytes: fileStat.size,
     createdAt: fileStat.mtime.toISOString(),
-    includedFiles: files.length,
+    includedFiles: manifest.files.length,
     databaseIncluded: manifest.contains.database,
     importFolderIncluded: manifest.contains.importFiles > 0,
     exchangeFolderIncluded: manifest.contains.exchangeFiles > 0
   }
-}
-
-async function appendFolderToZip(
-  zip: JSZip,
-  rootKey: BackupRootKey,
-  folderPath: string,
-  options: {
-    excludeRootNames?: Set<string>
-    excludeFileNames?: Set<string>
-  } = {}
-): Promise<FullBackupFileEntry[]> {
-  if (!existsSync(folderPath)) return []
-  const entries: FullBackupFileEntry[] = []
-
-  async function walk(currentFolder: string, relativeParts: string[]): Promise<void> {
-    const children = await readdir(currentFolder, { withFileTypes: true })
-    for (const child of children) {
-      const lowerName = child.name.toLowerCase()
-      if (relativeParts.length === 0 && options.excludeRootNames?.has(lowerName)) continue
-      if (child.isDirectory()) {
-        await walk(join(currentFolder, child.name), [...relativeParts, child.name])
-        continue
-      }
-      if (!child.isFile()) continue
-      if (options.excludeFileNames?.has(lowerName)) continue
-      if (isBackupPackageFile(lowerName)) continue
-
-      const sourcePath = join(currentFolder, child.name)
-      const relativePath = [...relativeParts, child.name].join('/')
-      assertSafeRelativePath(relativePath)
-      const fileBuffer = await readFile(sourcePath)
-      const fileStat = await stat(sourcePath)
-      const zipPath = `${rootKey}/${relativePath}`
-      zip.file(zipPath, fileBuffer, { date: fileStat.mtime })
-      entries.push(describeBackupBytes(rootKey, relativePath, fileBuffer))
-    }
-  }
-
-  await walk(folderPath, [])
-  return entries
 }
 
 export function describeBackupBytes(
@@ -888,8 +862,4 @@ function buildTimestamp(): string {
 
 function sha256(data: Buffer): string {
   return createHash('sha256').update(data).digest('hex')
-}
-
-function stableJson(value: unknown): string {
-  return `${JSON.stringify(value, null, 2)}\n`
 }

@@ -155,3 +155,26 @@ it('R-GZ-20261020-BACKUP-WAL: 快照失败不能返回成功或发布半份备�
   expect(readdirSync(state.root)).not.toContain('failed.ljgzbackup')
   expect(state.db!.prepare('SELECT COUNT(*) AS n FROM sample').get()).toMatchObject({ n: 2 })
 })
+
+it('流式备份保留工资数据和数据输出，排除授权及旧备份，清理暂存目录', async () => {
+  const data = Buffer.alloc(3 * 1024 * 1024, 9)
+  for (const dir of ['salary','output','data/license']) mkdirSync(join(state.root, dir), {recursive:true})
+  writeFileSync(join(state.root,'salary','synthetic.bin'), data)
+  writeFileSync(join(state.root,'output','synthetic.bin'), data)
+  writeFileSync(join(state.root,'data','license','excluded'), 'synthetic')
+  writeFileSync(join(state.root,'output','old.ljgzbackup'), 'synthetic')
+  const path = join(state.root, 'output', 'new.ljgzbackup')
+  const result = await createFullBackupAtPath(path)
+  const zip = await JSZip.loadAsync(readFileSync(result.filePath))
+  for (const prefix of ['salary-output','data-output']) {
+    const bytes = await zip.file(prefix + '/synthetic.bin')!.async('nodebuffer')
+    expect(bytes.equals(data)).toBe(true)
+  }
+  expect(zip.file('data/license/excluded')).toBeNull()
+  expect(zip.file('data-output/old.ljgzbackup')).toBeNull()
+  expect(readdirSync(join(state.root,'output')).filter(name => name.startsWith('.payroll-backup-'))).toEqual([])
+  const prior = readFileSync(path)
+  state.failSnapshot = true
+  await expect(createFullBackupAtPath(path)).rejects.toThrow()
+  expect(readFileSync(path).equals(prior)).toBe(true)
+})
