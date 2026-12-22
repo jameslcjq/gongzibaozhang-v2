@@ -5,6 +5,7 @@ import * as XLSX from 'xlsx'
 import { all, getDatabase } from '../db/connection'
 import { dataRoot, getUniqueDataOutputPath, importFolder } from '../config/paths'
 import { readExternalWorkbook } from './readExternalWorkbook'
+import { hashPayrollSourceAsync } from './monthly-payroll/payrollSourceHash'
 import { readUnitSettings } from './unitSettings'
 import { listHistorySalaryPeriods, listHistorySalaryRecords } from './historySalary'
 import { normalizeHeader, roundMoney, text } from './monthly-payroll/monthlyPayrollUtils'
@@ -236,11 +237,10 @@ export async function loadLocalBudgetBaseline(year: number): Promise<LocalBudget
       (p) => p.year === year && (p.sealed || p.snapshotSource === 'integrated')
     )
     for (const period of periods) {
+      // 已有正式月结凭证优先，历史工资只用于缺少凭证快照的月份。
+      if (byMonth.has(period.month)) continue
       const records = await listHistorySalaryRecords({ year: period.year, month: period.month })
       if (!records.length) continue
-
-      const existing = byMonth.get(period.month)
-      if (existing) continue
 
       const subjects = createZeroSubjectMap()
 
@@ -326,6 +326,68 @@ export async function loadLocalBudgetBaseline(year: number): Promise<LocalBudget
   }
 }
 
+type BudgetSheetHeaderKinds = { plan: boolean; indicator: boolean; voucher: boolean }
+const BUDGET_HEADER_CACHE_LIMIT = 128
+const budgetHeaderCache = new Map<string, { sha256: string; sheets: BudgetSheetHeaderKinds[] }>()
+const budgetHeaderPending = new Map<string, Promise<BudgetSheetHeaderKinds[]>>()
+
+/** Only cache header classifications, never workbook rows or budget amounts. */
+async function readBudgetHeaderKinds(path: string): Promise<BudgetSheetHeaderKinds[]> {
+  const sha256 = await hashPayrollSourceAsync(path)
+  const cached = budgetHeaderCache.get(path)
+  if (cached?.sha256 === sha256) {
+    budgetHeaderCache.delete(path)
+    budgetHeaderCache.set(path, cached)
+    return cached.sheets
+  }
+  const key = JSON.stringify([path, sha256])
+  const pending = budgetHeaderPending.get(key)
+  if (pending) return pending
+  const request = (async () => {
+    const workbook = await readExternalWorkbook(path, { cellDates: false, type: 'buffer', sheetRows: 15 })
+    const sheets = workbook.SheetNames.map((sheetName) => {
+      const matrix = sheetToMatrix(workbook.Sheets[sheetName])
+      return {
+        plan: Boolean(findHeaderRow(matrix, (headers) =>
+          (headers.includes(normalizeHeader('指标摘要')) || headers.includes(normalizeHeader('指标说明'))) &&
+          headers.includes(normalizeHeader('指标文号')) &&
+          (headers.includes(normalizeHeader('部门支出经济分类')) || headers.includes(normalizeHeader('部门经济科目'))) &&
+          headers.includes(normalizeHeader('指标总金额')) &&
+          headers.includes(normalizeHeader('指标可用余额'))
+        )),
+        indicator: Boolean(findHeaderRow(matrix, (headers) =>
+          headers.includes(normalizeHeader('指标说明')) &&
+          headers.includes(normalizeHeader('指标文号')) &&
+          (headers.includes(normalizeHeader('部门支出经济分类')) || headers.includes(normalizeHeader('部门经济科目'))) &&
+          (headers.includes(normalizeHeader('指标下达数')) || headers.includes(normalizeHeader('指标生效金额')))
+        )),
+        voucher: Boolean(findHeaderRow(matrix, (headers) =>
+          headers.includes(normalizeHeader('凭证编号')) &&
+          headers.includes(normalizeHeader('部门支出经济分类')) &&
+          headers.includes(normalizeHeader('支付金额')) &&
+          (headers.includes(normalizeHeader('指标摘要')) || headers.includes(normalizeHeader('指标文号')))
+        ))
+      }
+    })
+    // Not a metadata-only cache: even same-size/same-timestamp replacement is detected.
+    if (await hashPayrollSourceAsync(path) !== sha256) throw new Error('预算来源文件已变化，暂不采用扫描结果')
+    budgetHeaderCache.delete(path)
+    budgetHeaderCache.set(path, { sha256, sheets })
+    while (budgetHeaderCache.size > BUDGET_HEADER_CACHE_LIMIT) {
+      const oldest = budgetHeaderCache.keys().next().value
+      if (oldest === undefined) break
+      budgetHeaderCache.delete(oldest)
+    }
+    return sheets
+  })()
+  budgetHeaderPending.set(key, request)
+  try {
+    return await request
+  } finally {
+    if (budgetHeaderPending.get(key) === request) budgetHeaderPending.delete(key)
+  }
+}
+
 /** 自动扫描「数据导入」根目录，找出最新的指标余额表与集中支付凭证明细查询表。 */
 export async function detectBudgetFilesInImportFolder(
   folderPath = importFolder
@@ -355,50 +417,18 @@ export async function detectBudgetFilesInImportFolder(
   for (const file of files) {
     if (planEntryFilePath && indicatorFilePath && voucherFilePath) break
     try {
-      const workbook = await readExternalWorkbook(file.fullPath, { cellDates: false, type: 'buffer', sheetRows: 15 })
-      for (const sheetName of workbook.SheetNames) {
-        const matrix = sheetToMatrix(workbook.Sheets[sheetName])
-        if (
-          !planEntryFilePath &&
-          findHeaderRow(
-            matrix,
-            (headers) =>
-              (headers.includes(normalizeHeader('指标摘要')) || headers.includes(normalizeHeader('指标说明'))) &&
-              headers.includes(normalizeHeader('指标文号')) &&
-              (headers.includes(normalizeHeader('部门支出经济分类')) || headers.includes(normalizeHeader('部门经济科目'))) &&
-              headers.includes(normalizeHeader('指标总金额')) &&
-              headers.includes(normalizeHeader('指标可用余额'))
-          )
-        ) {
+      for (const sheet of await readBudgetHeaderKinds(file.fullPath)) {
+        // 保留原检测优先级及同工作表 continue 行为；缓存只代替工作簿解析。
+        if (!planEntryFilePath && sheet.plan) {
           planEntryFilePath = file.fullPath
           planEntryFileName = file.name
           continue
         }
-        if (
-          !indicatorFilePath &&
-          findHeaderRow(
-            matrix,
-            (headers) =>
-              headers.includes(normalizeHeader('指标说明')) &&
-              headers.includes(normalizeHeader('指标文号')) &&
-              (headers.includes(normalizeHeader('部门支出经济分类')) || headers.includes(normalizeHeader('部门经济科目'))) &&
-              (headers.includes(normalizeHeader('指标下达数')) || headers.includes(normalizeHeader('指标生效金额')))
-          )
-        ) {
+        if (!indicatorFilePath && sheet.indicator) {
           indicatorFilePath = file.fullPath
           indicatorFileName = file.name
         }
-        if (
-          !voucherFilePath &&
-          findHeaderRow(
-            matrix,
-            (headers) =>
-              headers.includes(normalizeHeader('凭证编号')) &&
-              headers.includes(normalizeHeader('部门支出经济分类')) &&
-              headers.includes(normalizeHeader('支付金额')) &&
-              (headers.includes(normalizeHeader('指标摘要')) || headers.includes(normalizeHeader('指标文号')))
-          )
-        ) {
+        if (!voucherFilePath && sheet.voucher) {
           voucherFilePath = file.fullPath
           voucherFileName = file.name
         }
