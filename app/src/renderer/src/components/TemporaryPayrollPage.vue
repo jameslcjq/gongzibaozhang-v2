@@ -324,7 +324,15 @@ async function loadMonth(): Promise<void> {
     installLedger(nextLedger)
     if (!props.reportOnly) {
       const periods = await window.salaryApi.listTemporaryPayrollLedgerPeriods()
-      const others = await Promise.all(periods.filter(item => item.period !== nextLedger.period).map(item => window.salaryApi.getTemporaryPayrollLedger({ period: item.period })))
+      if (sequence !== loadSequence) return
+      // The worksheet includes every open month. Archived rows are only visible
+      // through the version/report picker and must not be fetched at startup.
+      const others: TemporaryPayrollLedger[] = []
+      for (const item of periods) {
+        if (item.status === 'archived' || item.period === nextLedger.period) continue
+        if (sequence !== loadSequence) return
+        others.push(await window.salaryApi.getTemporaryPayrollLedger({ period: item.period }))
+      }
       if (sequence !== loadSequence) return
       periodLedgers.value = [nextLedger, ...others].sort((a, b) => b.period.localeCompare(a.period))
     }

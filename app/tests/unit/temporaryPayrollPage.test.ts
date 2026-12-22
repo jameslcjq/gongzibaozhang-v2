@@ -289,6 +289,15 @@ async function editBasicSalary(amount: number, save = true): Promise<void> {
 }
 
 describe('临时工资页面实际挂载交互', () => {
+  it('36个月中仅加载未封存的工资明细', async () => {
+    api.listTemporaryPayrollLedgerPeriods.mockResolvedValueOnce(Array.from({ length: 35 }, (_, i) => ({
+      period: new Date(Date.UTC(2023, 10 + i, 1)).toISOString().slice(0, 7), status: 'archived'
+    })) as never[])
+    await mountPage()
+    expect(api.getTemporaryPayrollLedger).toHaveBeenCalledTimes(1)
+    expect(api.getTemporaryPayrollLedger).toHaveBeenCalledWith({})
+  })
+
   it('R-SCHOOLHIRE-PICKER-20261018: 不依赖监控文件，选文件并确认后导入', async () => {
     await mountPage()
     expect(byTestId('ledger-import').props.disabled).toBe(false)
