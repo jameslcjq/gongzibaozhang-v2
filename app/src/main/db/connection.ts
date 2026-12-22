@@ -1,5 +1,7 @@
 import { validateDevelopmentDatabase, assertDevelopmentDatabaseFile } from '../config/developmentIsolation'
-import { mkdir } from 'node:fs/promises'
+import { mkdir, stat } from 'node:fs/promises'
+import { totalmem } from 'node:os'
+import { selectSqliteCacheKiB } from './sqliteCachePolicy'
 import { createRequire } from 'node:module'
 import { dirname } from 'node:path'
 import type { Database as BetterSqliteDatabase } from 'better-sqlite3'
@@ -66,11 +68,14 @@ async function initDatabase(): Promise<DatabaseConnection> {
   const database = await openDatabase(databasePath)
   try {
     validateDevelopmentDatabase(database)
+    const databaseBytes = await stat(databasePath).then(info => info.size, () => 0)
+    const cacheKiB = selectSqliteCacheKiB(databaseBytes, totalmem())
     await exec(database, `
     PRAGMA journal_mode = WAL;
     PRAGMA synchronous = NORMAL;
     PRAGMA busy_timeout = 5000;
-    PRAGMA cache_size = -8000;
+    PRAGMA cache_size = -${cacheKiB};
+    PRAGMA mmap_size = 0;
     PRAGMA foreign_keys = ON;
     PRAGMA temp_store = MEMORY;
   `)

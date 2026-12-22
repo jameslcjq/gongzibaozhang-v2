@@ -3,9 +3,10 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 const state = vi.hoisted(() => ({
   connections: [] as Array<{ open: boolean; close: () => void }>,
   mkdir: vi.fn(async () => undefined),
+  stat: vi.fn(async () => ({ size: 1024 })),
   initialize: vi.fn(async () => undefined),
 }))
-vi.mock('node:fs/promises', () => ({ mkdir: state.mkdir }))
+vi.mock('node:fs/promises', () => ({ mkdir: state.mkdir, stat: state.stat }))
 vi.mock('node:module', () => ({ createRequire: () => () => class {
   open = true
   constructor() { state.connections.push(this) }
@@ -91,6 +92,13 @@ describe('数据库连接生命周期', () => {
     expect(() => api.getDatabaseSync()).toThrow('尚未初始化')
     expect((await api.getDatabase()).open).toBe(true)
     expect(state.connections).toHaveLength(2)
+    api.closeDatabaseSync()
+  })
+
+  it('无法取得文件大小时仍使用安全默认值初始化', async () => {
+    state.stat.mockRejectedValueOnce(new Error('metadata unavailable'))
+    const api = await import('../../src/main/db/connection')
+    expect((await api.getDatabase()).open).toBe(true)
     api.closeDatabaseSync()
   })
 
