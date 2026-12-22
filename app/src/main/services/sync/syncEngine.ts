@@ -7,7 +7,7 @@ import { seedHistoryMonths, prepareHistoryMonthChanges, receiveHistoryMonth, res
   historyBaselineStates, adoptHistoryBaselineStates, historyConflictView, type HistoryMonthSnapshot } from './historyMonthSync'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { mkdir, readFile, readdir, rename, unlink, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, rename, unlink, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import {
   all,
@@ -90,7 +90,7 @@ import {
   type SyncableTableRegistration
 } from './syncRegistryStore'
 import { assembleSyncInitialPackage } from './syncInitialPackage'
-import { readInitialPackageInWorker, readIncrementalPackageInWorker, readBaselinePackageInWorker } from './readSyncPackageInWorker'
+import { readBoundedSyncFile, readInitialPackageInWorker, readIncrementalPackageInWorker, readBaselinePackageInWorker } from './readSyncPackageInWorker'
 
 type StoredChangeRow = {
   node_id: string
@@ -1193,7 +1193,7 @@ async function cleanupSupersededOwnPackages(
     if (filePath === keepPath || !isUnifiedSyncPackageFileName(fileName)) continue
     try {
       assertExternalFileForRead(filePath, '同步数据包', { maxFileBytes: MAX_SYNC_PACKAGE_BYTES })
-      const bytes = await readFile(filePath)
+      const bytes = await readBoundedSyncFile(filePath, MAX_SYNC_PACKAGE_BYTES)
       const read = await readIncrementalPackageInWorker(bytes, key, recipientIdentity)
       if (!read) continue
       if (
@@ -1698,7 +1698,7 @@ async function importUnifiedSyncInitialPackageInternal(
   }
   const filePath = picked.filePaths[0]
   assertExternalFileForRead(filePath, '首次同步数据包', { maxFileBytes: 1024 * 1024 * 1024 })
-  const initial = await readInitialPackageInWorker(await readFile(filePath))
+  const initial = await readInitialPackageInWorker(await readBoundedSyncFile(filePath, 1024 * 1024 * 1024))
   assertInitialOffer(initial.offer)
   const key = Buffer.from(initial.offer.keyBase64, 'base64')
   if (key.length !== 32) throw new Error('首次同步数据包中的同步密钥无效')
@@ -1849,7 +1849,7 @@ export async function performUnifiedSync(
       let fileBytes: Buffer
       try {
         assertExternalFileForRead(filePath, '同步数据包', { maxFileBytes: MAX_SYNC_PACKAGE_BYTES })
-        fileBytes = await readFile(filePath)
+        fileBytes = await readBoundedSyncFile(filePath, MAX_SYNC_PACKAGE_BYTES)
       } catch (error) {
         result.failedPackages++
         result.warnings.push(
