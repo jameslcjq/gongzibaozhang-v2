@@ -60,8 +60,7 @@ import {
 } from '../../../shared/sync/packageNaming'
 import {
   assembleSyncPackage,
-  MAX_SYNC_PACKAGE_BYTES,
-  readSyncPackage
+  MAX_SYNC_PACKAGE_BYTES
 } from './syncPackageFile'
 import { sha256Hex } from './syncPackageCrypto'
 import { ensureSyncUidColumns } from './syncSchema'
@@ -90,11 +89,8 @@ import {
   listSyncableTableRegistrations,
   type SyncableTableRegistration
 } from './syncRegistryStore'
-import {
-  assembleSyncInitialPackage,
-  isSyncInitialPackage,
-  readSyncInitialPackage
-} from './syncInitialPackage'
+import { assembleSyncInitialPackage } from './syncInitialPackage'
+import { readInitialPackageInWorker, readIncrementalPackageInWorker, readBaselinePackageInWorker } from './readSyncPackageInWorker'
 
 type StoredChangeRow = {
   node_id: string
@@ -1198,8 +1194,8 @@ async function cleanupSupersededOwnPackages(
     try {
       assertExternalFileForRead(filePath, '同步数据包', { maxFileBytes: MAX_SYNC_PACKAGE_BYTES })
       const bytes = await readFile(filePath)
-      if (await isSyncInitialPackage(bytes)) continue
-      const read = await readSyncPackage(bytes, key, recipientIdentity)
+      const read = await readIncrementalPackageInWorker(bytes, key, recipientIdentity)
+      if (!read) continue
       if (
         read.ok &&
         read.manifest.fromNodeId === identity.nodeId &&
@@ -1702,7 +1698,7 @@ async function importUnifiedSyncInitialPackageInternal(
   }
   const filePath = picked.filePaths[0]
   assertExternalFileForRead(filePath, '首次同步数据包', { maxFileBytes: 1024 * 1024 * 1024 })
-  const initial = await readSyncInitialPackage(await readFile(filePath))
+  const initial = await readInitialPackageInWorker(await readFile(filePath))
   assertInitialOffer(initial.offer)
   const key = Buffer.from(initial.offer.keyBase64, 'base64')
   if (key.length !== 32) throw new Error('首次同步数据包中的同步密钥无效')
@@ -1749,7 +1745,7 @@ async function importUnifiedSyncInitialPackageInternal(
   }
 
   const identity = await getLocalSyncIdentity(database)
-  const read = await readSyncPackage(initial.baselinePackage, key, identity)
+  const read = await readBaselinePackageInWorker(initial.baselinePackage, key, identity)
   if (!read.ok) {
     throw new Error(read.decision.message || '首次同步数据包校验失败')
   }
@@ -1862,8 +1858,8 @@ export async function performUnifiedSync(
         )
         continue
       }
-      if (await isSyncInitialPackage(fileBytes)) continue
-      const read = await readSyncPackage(fileBytes, key, identity)
+      const read = await readIncrementalPackageInWorker(fileBytes, key, identity)
+      if (!read) continue
       if (!read.ok) {
         // loopback / wrong-target 是"这个包不归我处理"，对端还要用，必须原样留着。
         if (read.decision.reason === 'loopback' || read.decision.reason === 'wrong-target') continue

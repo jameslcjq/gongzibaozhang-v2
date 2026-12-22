@@ -99,3 +99,6 @@ app/.codex-dev/
 /.codex-doc-temp/
 /outputs/
 app/.sync-capture-test-*/
+
+# Generated Node worker bundle (rebuilt before dev/test/build)
+app/workers/sync-package-reader.cjs
