@@ -18,6 +18,11 @@ const actionLoading = ref('')
 const status = ref<UnifiedSyncStatus | null>(null)
 const result = ref<UnifiedSyncRunResult | null>(null)
 const conflicts = ref<UnifiedSyncConflict[]>([])
+const conflictDetailsVisible = ref(false)
+const conflictDetailsLoading = ref(false)
+const conflictDetailsError = ref('')
+let conflictReadId = 0
+let statusReadId = 0
 const initialMessage = ref('')
 const initialError = ref('')
 const canResumeInitial = computed(() => status.value?.paired &&
@@ -41,19 +46,56 @@ const baselineLabel = computed(() => {
   return labels[status.value?.baselineStatus || 'not-paired'] || '未知'
 })
 
+function clearConflictDetails(): void {
+  ++conflictReadId
+  conflicts.value = []
+  conflictDetailsLoading.value = false
+  conflictDetailsError.value = ''
+}
+
+async function refreshConflictDetails(): Promise<void> {
+  clearConflictDetails()
+  if (!props.modelValue || !conflictDetailsVisible.value || !status.value?.openConflicts) return
+  const requestId = conflictReadId
+  conflictDetailsLoading.value = true
+  try {
+    const items = await window.salaryApi.listUnifiedSyncConflicts()
+    if (requestId !== conflictReadId || !props.modelValue || !conflictDetailsVisible.value) return
+    conflicts.value = items
+  } catch (error) {
+    if (requestId !== conflictReadId) return
+    conflictDetailsError.value = error instanceof Error ? error.message : '读取冲突明细失败'
+  } finally {
+    if (requestId === conflictReadId) conflictDetailsLoading.value = false
+  }
+}
+
+async function toggleConflictDetails(): Promise<void> {
+  conflictDetailsVisible.value = !conflictDetailsVisible.value
+  await refreshConflictDetails()
+}
+
 async function refreshStatus(): Promise<void> {
+  const requestId = ++statusReadId
   loading.value = true
   try {
     const nextStatus = await window.salaryApi.getUnifiedSyncStatus()
+    if (requestId !== statusReadId || !props.modelValue) return
     status.value = nextStatus
-    conflicts.value = nextStatus.openConflicts
-      ? await window.salaryApi.listUnifiedSyncConflicts()
-      : []
+    await refreshConflictDetails()
   } catch (error) {
-    ElMessage.error(error instanceof Error ? error.message : '读取同步状态失败')
+    if (requestId === statusReadId && props.modelValue) ElMessage.error(error instanceof Error ? error.message : '读取同步状态失败')
   } finally {
-    loading.value = false
+    if (requestId === statusReadId) loading.value = false
   }
+}
+
+async function applyActionStatus(nextStatus: UnifiedSyncStatus): Promise<void> {
+  // A mutation result is authoritative over status requests issued before it completed.
+  ++statusReadId
+  loading.value = false
+  status.value = nextStatus
+  await refreshConflictDetails()
 }
 
 async function runInitialAction(
@@ -65,7 +107,7 @@ async function runInitialAction(
   initialError.value = ''
   try {
     const response = await action()
-    status.value = response.status
+    await applyActionStatus(response.status)
     initialMessage.value = response.message
     if (!response.canceled) ElMessage.success(response.message)
   } catch (error) {
@@ -82,7 +124,7 @@ async function chooseMedia(): Promise<void> {
   actionLoading.value = 'media'
   try {
     const nextStatus = await window.salaryApi.chooseUnifiedSyncMedia()
-    status.value = nextStatus
+    await applyActionStatus(nextStatus)
     if (nextStatus.mediaPath) ElMessage.success(`摆渡目录：${nextStatus.mediaPath}`)
   } catch (error) {
     ElMessage.error(error instanceof Error ? error.message : '选择摆渡目录失败')
@@ -107,11 +149,12 @@ async function resetSync(): Promise<void> {
   }
   actionLoading.value = 'reset'
   try {
-    status.value = await window.salaryApi.resetUnifiedSync()
+    const resetStatus = await window.salaryApi.resetUnifiedSync()
+    conflictDetailsVisible.value = false
+    await applyActionStatus(resetStatus)
     initialError.value = ''
     result.value = null
-    conflicts.value = []
-    initialMessage.value = `本机同步关系已重置，重建前完整备份：${status.value.lastResetBackupPath}。请在另一端也执行重建，旧同步包另行保留；核对资料后选择完整的一端创建首次同步包。`
+    initialMessage.value = `本机同步关系已重置，重建前完整备份：${resetStatus.lastResetBackupPath}。请在另一端也执行重建，旧同步包另行保留；核对资料后选择完整的一端创建首次同步包。`
     ElMessage.success('同步关系已重置，业务数据保持不变')
   } catch (error) {
     ElMessage.error(error instanceof Error ? error.message : '重建首次同步失败')
@@ -133,10 +176,7 @@ async function runSync(): Promise<void> {
   try {
     const nextResult = await window.salaryApi.runUnifiedSync()
     result.value = nextResult
-    status.value = nextResult.status
-    conflicts.value = nextResult.status.openConflicts
-      ? await window.salaryApi.listUnifiedSyncConflicts()
-      : []
+    await applyActionStatus(nextResult.status)
     const messageType = nextResult.failedPackages || nextResult.conflicts ? 'warning' : 'success'
     ElMessage[messageType](nextResult.message)
   } catch (error) {
@@ -152,7 +192,7 @@ async function resolveConflict(
   conflict: UnifiedSyncConflict,
   decision: 'keep-local' | 'take-peer'
 ): Promise<void> {
-  if (actionLoading.value) return
+  if (actionLoading.value || conflictDetailsLoading.value || !conflictDetailsVisible.value || !conflicts.value.some(item => item === conflict)) return
   const action = decision === 'keep-local' ? '保留本机数据' : '采用对端数据'
   const deletesMonth = conflict.historyMonth && (decision === 'keep-local' ? conflict.historyMonth.localDeleted : conflict.historyMonth.peerDeleted)
   try {
@@ -166,18 +206,16 @@ async function resolveConflict(
   } catch {
     return
   }
+  if (!props.modelValue || actionLoading.value || conflictDetailsLoading.value ||
+      !conflictDetailsVisible.value || !conflicts.value.some(item => item === conflict)) return
   actionLoading.value = `conflict-${conflict.id}`
   try {
-    status.value = await window.salaryApi.resolveUnifiedSyncConflict(conflict.id, decision)
-    conflicts.value = await window.salaryApi.listUnifiedSyncConflicts()
+    await applyActionStatus(await window.salaryApi.resolveUnifiedSyncConflict(conflict.id, decision))
     ElMessage.success(`已${action}`)
   } catch (error) {
     ElMessage.error(error instanceof Error ? error.message : '处理同步冲突失败')
-    try {
-      conflicts.value = await window.salaryApi.listUnifiedSyncConflicts()
-    } catch {
-      // 保留当前冲突列表，避免覆盖原始错误提示
-    }
+    // Reload status and details instead of retaining stale actionable conflict rows.
+    await refreshStatus()
   } finally {
     notifySyncDataChanged()
     actionLoading.value = ''
@@ -246,9 +284,15 @@ function summarizeValues(values: Record<string, unknown>, emptyText: string): st
 watch(
   () => props.modelValue,
   (opened) => {
+    ++statusReadId
+    conflictDetailsVisible.value = false
+    clearConflictDetails()
+    loading.value = false
     if (!opened) return
+    status.value = null
     void refreshStatus()
-  }
+  },
+  { immediate: true }
 )
 </script>
 
@@ -378,9 +422,15 @@ watch(
           </template>
         </el-alert>
 
-        <section v-if="conflicts.length" class="conflict-section">
-          <h3>同步冲突</h3>
-          <el-table :data="conflicts" border size="small" max-height="300">
+        <section v-if="status.openConflicts" class="conflict-section">
+          <h3>同步冲突（{{ status.openConflicts }} 条）</h3>
+          <el-button size="small" :disabled="Boolean(actionLoading)" @click="toggleConflictDetails">
+            {{ conflictDetailsVisible ? '收起冲突明细' : '查看冲突明细' }}
+          </el-button>
+          <div v-if="conflictDetailsVisible" v-loading="conflictDetailsLoading">
+            <el-alert v-if="conflictDetailsError" type="error" :closable="false" :title="conflictDetailsError" />
+            <el-button v-if="conflictDetailsError" size="small" @click="refreshConflictDetails">重新读取</el-button>
+          <el-table v-else :data="conflicts" border size="small" max-height="300">
             <el-table-column type="expand">
               <template #default="{ row }">
                 <div v-if="row.historyMonth" class="travel-conflict-details">
@@ -417,7 +467,7 @@ watch(
                   link
                   type="primary"
                   :loading="actionLoading === `conflict-${row.id}`"
-                  :disabled="Boolean(actionLoading)"
+                  :disabled="Boolean(actionLoading) || conflictDetailsLoading"
                   @click="resolveConflict(row, 'keep-local')"
                 >
                   保留本机
@@ -426,7 +476,7 @@ watch(
                   link
                   type="danger"
                   :loading="actionLoading === `conflict-${row.id}`"
-                  :disabled="Boolean(actionLoading)"
+                  :disabled="Boolean(actionLoading) || conflictDetailsLoading"
                   @click="resolveConflict(row, 'take-peer')"
                 >
                   采用对端
@@ -434,6 +484,7 @@ watch(
               </template>
             </el-table-column>
           </el-table>
+          </div>
         </section>
 
         <p v-if="status.lastSyncAt" class="last-sync">
