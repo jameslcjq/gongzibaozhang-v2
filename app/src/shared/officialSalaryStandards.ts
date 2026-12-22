@@ -1702,7 +1702,7 @@ function parseMoneyCell(raw: unknown): number | null {
   return Number.isFinite(n) ? n : null
 }
 
-function normalizeYmValue(raw: unknown): string {
+export function normalizeYmValue(raw: unknown): string {
   const s = String(raw ?? '').trim()
   if (!s) return ''
   const m = /((?:19|20)\d{2})\s*[.\-/年]\s*(\d{1,2})/.exec(s)
@@ -1937,7 +1937,7 @@ export function calibrateArchiveSalaryRow(
   const livingAllowIdxs = findHeadingIndices(safeHeadings, /生活补贴|义教补贴/)
   const subtotalIdxs = findHeadingIndices(safeHeadings, /小计|工资合计/)
   const deltaIdx = findHeadingIndices(safeHeadings, /月增资|增资额/)[0] ?? -1
-  const effIdxs = findHeadingIndices(safeHeadings, /起薪年月|起薪时间|执行时间|变动时间/)
+  const effIdxs = findHeadingIndices(safeHeadings, /起薪年月|起薪时间|执行时间|执行年月/)
   const workStartIdx = findHeadingIndices(safeHeadings, /工作时间|参加工作/)[0] ?? -1
   const workYearsIdx = findHeadingIndices(safeHeadings, /工作年限|工龄/)[0] ?? -1
   const schoolYearsIdx = findHeadingIndices(safeHeadings, /应计学龄|学龄/)[0] ?? -1

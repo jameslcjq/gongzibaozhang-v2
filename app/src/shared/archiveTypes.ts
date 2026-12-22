@@ -49,6 +49,9 @@ export type ArchiveUpdateBatchMetaInput = {
 }
 
 export type ArchiveBatchSummary = {
+  businessYears?: number[]
+  pageYears?: Record<string, number[]>
+  pageTypes?: Record<string, ArchiveBatchChangeType>
   batchId: string
   archiveYear: number
   changeType: ArchiveBatchChangeType | ''
@@ -140,6 +143,7 @@ export type ArchiveTeacherCandidate = {
 }
 
 export type ArchiveRowStructuredSummary = {
+  nameCleaned?: boolean
   name: string
   personnelNo: string
   workStartMonth: string

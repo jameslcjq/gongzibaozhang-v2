@@ -1,7 +1,7 @@
 import chokidar, { type FSWatcher } from 'chokidar'
 import { randomUUID } from 'node:crypto'
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, statSync, writeFileSync } from 'node:fs'
-import { basename, extname, join, normalize } from 'node:path'
+import { copyFileSync, existsSync, mkdirSync, lstatSync, realpathSync, readdirSync, readFileSync, renameSync, rmdirSync, statSync, writeFileSync } from 'node:fs'
+import { basename, dirname, extname, join, normalize, relative, resolve, sep } from 'node:path'
 import type { Database } from 'better-sqlite3'
 import type {
   ArchiveBatchImportResult,
@@ -287,20 +287,23 @@ export async function processWatchedArchiveImageFile(
     })
 
     const item = imported.items[0]
-    if (!item || item.status === 'failed') {
+    if (!item || item.status === 'failed' || (item.status === 'skipped' && !item.deduplicated)) {
       const message = item?.message || '归档原件落盘失败'
       moveToSubfolder(filePath, failedDir)
       pushWatcherLog({ fileName, batchId, status: 'failed', message })
       return { status: 'failed', message }
     }
 
+    if (item.deduplicated && item.status === 'skipped') {
+      moveToSubfolder(filePath, succeededDir)
+      pushWatcherLog({ fileName, batchId, status: 'deduplicated', message: item.message })
+      return { status: 'deduplicated', message: item.message }
+    }
     moveToSubfolder(filePath, succeededDir)
-    const status = item.deduplicated ? 'deduplicated' : 'imported'
-    const baseMsg = item.deduplicated
-      ? `SHA-256 自动去重，已归档至「${batchId}」第 ${item.pageNo} 页`
-      : `已自动入库「${batchId}」第 ${item.pageNo} 页`
+    const status = 'imported'
+    const baseMsg = `已自动入库「${batchId}」第 ${item.pageNo} 页`
 
-    let fullMsg = baseMsg
+    let fullMsg = item.message.startsWith('疑似重复') ? item.message : baseMsg
     if (item.pageId && options?.runOcr !== false) {
       const ocrRes = await runAutoOcrAndMatchForPage(db, originalsDir, {
         unitId,
@@ -310,9 +313,9 @@ export async function processWatchedArchiveImageFile(
         forbiddenRoots: forbidden
       })
       if (ocrRes.ocrRan) {
-        fullMsg = `${baseMsg}，并已完成离线识别与自动匹配`
+        fullMsg = `${fullMsg}，并已完成离线识别与自动匹配`
       } else if (ocrRes.ocrError) {
-        fullMsg = `${baseMsg}（离线识别失败：${ocrRes.ocrError}）`
+        fullMsg = `${fullMsg}（离线识别失败：${ocrRes.ocrError}）`
       }
     }
 
@@ -345,7 +348,11 @@ function handleDetectedFile(filePath: string, options?: { fromWatcher?: boolean 
 
   enqueuePipelineTask(async () => {
     try {
-      await processWatchedArchiveImageFile(filePath)
+      if (!safeImportPath(filePath, archiveImportFolder)) return
+      const sub = relative(archiveImportFolder, dirname(filePath))
+      await processWatchedArchiveImageFile(filePath, {
+        batchId: sub ? defaultAutoBatchId() + ' · ' + sub : undefined
+      })
     } finally {
       processingPaths.delete(key)
     }
@@ -373,10 +380,35 @@ async function writeWatcherEnabledSetting(enabled: boolean): Promise<void> {
   ).run(WATCHER_SETTING_KEY, enabled ? '1' : '0')
 }
 
+const ignoredFolders = new Set(['已归档', '已导入', '导入失败', '下载待识别', '待确认', '预算导出'])
+
+function safeImportPath(file: string, root: string) {
+  if (!resolve(file).toLowerCase().startsWith(resolve(root).toLowerCase() + sep)) return false
+  try {
+    return !lstatSync(file).isSymbolicLink() && realpathSync.native(file).toLowerCase() === resolve(file).toLowerCase()
+  } catch { return false }
+}
+
+export function scanArchiveImages(root: string): string[] {
+  const files: string[] = []
+  function walk(folder: string) {
+    for (const entry of readdirSync(folder, { withFileTypes: true }).sort((a,b) => a.name.localeCompare(b.name, 'zh', {numeric:true}))) {
+      if (entry.name.startsWith('.') || entry.name.startsWith('~$') || entry.isSymbolicLink()) continue
+      const full = join(folder, entry.name)
+      if (!safeImportPath(full, root)) continue
+      if (entry.isDirectory() && !ignoredFolders.has(entry.name)) walk(full)
+      if (entry.isFile() && ALLOWED_IMAGE_EXTS.has(extname(entry.name).toLowerCase())) files.push(full)
+    }
+  }
+  walk(root)
+  return files
+}
+
 function isIgnoredSubpath(filePath: string): boolean {
   const norm = normalize(filePath).toLowerCase()
   const root = normalize(archiveImportFolder).toLowerCase()
   if (norm === root) return false
+  if (relative(root, norm).split(sep).some(part => ignoredFolders.has(part) || part.startsWith('.'))) return true
   for (const sub of [archiveImportSucceededFolder, archiveImportFailedFolder]) {
     const subNorm = normalize(sub).toLowerCase()
     if (norm === subNorm || norm.startsWith(`${subNorm}\\`) || norm.startsWith(`${subNorm}/`)) {
@@ -547,7 +579,7 @@ export async function startArchiveImportWatcher(): Promise<ArchiveImportWatcherS
 
   if (!watcher) {
     watcher = chokidar.watch(archiveImportFolder, {
-      depth: 0,
+      followSymlinks: false,
       ignored: isIgnoredSubpath,
       ignoreInitial: false,
       awaitWriteFinish: {
@@ -614,11 +646,7 @@ export async function scanArchiveWatchFolderNow(): Promise<{
   mkdirSync(archiveImportFailedFolder, { recursive: true })
 
   let queuedCount = 0
-  for (const entry of readdirSync(archiveImportFolder, { withFileTypes: true })) {
-    if (!entry.isFile()) continue
-    const ext = extname(entry.name).toLowerCase()
-    if (!ALLOWED_IMAGE_EXTS.has(ext)) continue
-    const full = join(archiveImportFolder, entry.name)
+  for (const full of scanArchiveImages(archiveImportFolder)) {
     handleDetectedFile(full)
     queuedCount += 1
   }

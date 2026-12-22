@@ -132,7 +132,7 @@ describe('ArchivePage.vue 挂载防白屏回归', () => {
       getOcrStatus: async () => ({ available: true }),
       listTeachers: async () => [],
       getHubStatus: async () => null,
-      getRosterTable: async () => null,
+      getRosterTable: vi.fn(async () => null),
       listPages: async () => [{ pageId: 'p1' }, { pageId: 'p2' }],
       getBatchPublishState: state,
       getPageDetail: async (id: string) => page(id),
@@ -178,12 +178,15 @@ describe('ArchivePage.vue 挂载防白屏回归', () => {
     app.mount(root)
     try {
       await vi.waitFor(() => expect(state).toHaveBeenCalledTimes(1))
+      await vi.waitFor(() => expect(api.getRosterTable).toHaveBeenCalledTimes(1))
       expect(api.viewOriginal).not.toHaveBeenCalled()
       await click('问题汇总')
+      expect(api.viewOriginal).not.toHaveBeenCalled()
       const table = findNode(root, (n) => Boolean(n.props.onRowClick))!
       expect(table).toBeDefined()
       ;(table.props.onRowClick as (row: unknown) => void)(issue)
       await vi.waitFor(() => expect(findNode(root, (n) => n.type === 'img')?.props.src).toBe('slice-r2'))
+      expect(api.viewOriginal).toHaveBeenCalledWith('file-p2')
       expect(drawImage.mock.calls[1].slice(1, 5)).toEqual([0, 96, 800, 48])
       await click('查看整页原图')
       expect(findNode(root, (n) => n.type === 'img')?.props.src).toBe('image-file-p2')

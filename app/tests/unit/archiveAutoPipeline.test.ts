@@ -31,6 +31,9 @@ vi.mock('../../src/main/services/unitSettings', () => ({
 
 import { ensureArchiveSchema } from '../../src/main/db/archiveSchema'
 import {
+  archivePhotoGroup,
+  archivePixelKey,
+  orientArchiveBitmap,
   ensureArchiveUnit,
   importArchiveBatchFiles,
   listArchiveBatches,
@@ -40,6 +43,7 @@ import {
 } from '../../src/main/services/archiveService'
 import { detectHorizontalStrikethroughFromGray } from '../../src/main/services/archiveStrikethrough'
 import {
+  extractRowStructuredSummary,
   assignArchiveRowTeacher,
   autoMatchArchivePageRows,
   dismissSuspectedVoidAndRematch,
@@ -55,7 +59,7 @@ import {
   publishArchiveBatch,
   recallArchiveBatch
 } from '../../src/main/services/archivePublishService'
-import { processWatchedArchiveImageFile } from '../../src/main/services/archiveImportWatcher'
+import { scanArchiveImages, processWatchedArchiveImageFile } from '../../src/main/services/archiveImportWatcher'
 import { queryArchiveRosterTable, queryArchivePersonRecords } from '../../src/main/services/archiveRosterExportService'
 
 // 最小合法 PNG 字节（1x1 像素）
@@ -105,6 +109,53 @@ describe('阶段 2：工资档案极简自动化流水线（监听入库 / 划�
         ('王芳', '320101199506068910', 'P1003', '女', '2018-09', '002事业'),
         ('李雷', '320101199105052222', 'P1004', '男', '2014-09', '002事业');
     `)
+  })
+
+  it('递归扫描同名图片，跳过系统目录、非图片和临时文件', () => {
+    for (const name of ['甲','乙/第一组','已导入','导入失败','待确认','下载待识别','预算导出','.cache']) {
+      const path = join(watchDir,name)
+      mkdirSync(path,{recursive:true})
+      writeFileSync(join(path,'001.png'),VALID_PNG)
+      writeFileSync(join(path,'002.xls'),'')
+    }
+    expect(scanArchiveImages(watchDir).sort()).toEqual([join(watchDir,'甲','001.png'),join(watchDir,'乙/第一组','001.png')].sort())
+  })
+
+  it('旋转不产生新像素指纹，微小内容变化不自动合并',()=>{
+    const src = Buffer.alloc(24)
+    src[0] = 128
+    const rotated = orientArchiveBitmap(src,3,2,1,1)
+    expect(archivePixelKey(src,3,2)).toBe(archivePixelKey(rotated.bitmap,2,3))
+    src[5] = 1
+    expect(archivePixelKey(src,3,2)).not.toBe(archivePixelKey(rotated.bitmap,2,3))
+  })
+
+  it('清理姓名和编号中的线条，不吞掉生僻字、合法间隔号或数字',()=>{
+    const parse = (name:string)=>extractRowStructuredSummary(['|0007',name],['人员编号','姓名'])
+    expect(parse('|张 明，/')).toMatchObject({name:'张明',personnelNo:'0007',nameCleaned:true})
+    expect(parse('阿依·古丽').name).toBe('阿依·古丽')
+    expect(parse('王1明').name).toBe('王1明')
+    expect(parse('【𠮷明】').name).toBe('𠮷明')
+  })
+
+  it('跨年度按人筛选，工作时间不参与归档，跨批次重导不新建页面',()=>{
+    const unit=ensureArchiveUnit(db,'TEST-SCHOOL-01')
+    const batchId='2026-12-22 自动采集'
+    const input={unitId:unit.unitId,batchId,actor:'测试',files:[{fileName:'1.png',bytes:VALID_PNG}]}
+    const pageId=importArchiveBatchFiles(db,originalsRoot,input).items[0].pageId!
+    expect(importArchiveBatchFiles(db,originalsRoot,{...input,batchId:'另一批'})).toMatchObject({importedCount:0,deduplicatedCount:1})
+    const run=recordArchiveOcrRun(db,{unitId:unit.unitId,pageId,actor:'测试',engine:'test',template:'grid',rotation:0,
+      rows:['2024.12','2025.01',''].map((ym,i)=>({kind:'main' as const,cells:[String(i+1),['张明','李雷','王芳'][i],'2010.01',ym,'100']}))})
+    db.prepare("INSERT INTO archive_jobs(unit_id,job_id,job_kind,status,target_ref,engine_version,payload_json,attempts,created_by) VALUES(?, 'yr', 'ocr', 'succeeded', ?, 'test', ?, 1, '测试')")
+      .run(unit.unitId,pageId,JSON.stringify({runId:run.runId,headings:['序号','姓名','工作时间','起薪年月','月增资额'],width:900,height:600}))
+    expect(listArchiveBatches(db,unit.unitId)[0].businessYears).toEqual([2025,2024,0])
+    const roster=(year:number)=>queryArchiveRosterTable(db,unit.unitId,unit.unitKey,'测试',{year,batchId}).rows.map(r=>r.name)
+    expect(roster(2024)).toEqual(['张明'])
+    expect(roster(2025)).toEqual(['李雷'])
+    expect(roster(2010)).toEqual([])
+    expect(roster(0)).toEqual(['王芳'])
+    expect(archivePhotoGroup(['2024-12','2025-01'],'','晋级')).toMatchObject({year:'跨年度',label:'每年一次正常晋级'})
+    expect(archivePhotoGroup([''],'','')).toMatchObject({year:'年份待确认'})
   })
 
   afterEach(() => {

@@ -1,3 +1,4 @@
+import { cleanArchiveName, cleanArchiveNumber } from '../../shared/archiveName'
 import { createHash, randomUUID } from 'node:crypto'
 import type { Database } from 'better-sqlite3'
 import type {
@@ -69,8 +70,8 @@ export function normalizeWorkStartMonth(raw: unknown): string {
 }
 
 export function normalizeTeacherName(raw: unknown): string {
-  return String(raw ?? '')
-    .replace(/[\s\u3000·•.]/g, '')
+  return cleanArchiveName(String(raw ?? ''))
+    .replace(/[\s\u3000•.]/g, '')
     .trim()
 }
 
@@ -209,7 +210,7 @@ export function extractRowStructuredSummary(
   if (nameIdx < 0) {
     // 22/23 列通用占位表头（列1, 列2, ...）或无具名表头时，按前 4 列内容智能识别「序号 / 人员编号 / 姓名」
     const c0 = safeCells[0] ?? ''
-    const c1 = safeCells[1] ?? ''
+    const c1 = cleanArchiveNumber(safeCells[1] ?? '')
     const c2 = safeCells[2] ?? ''
     if (
       safeCells.length >= 3 &&
@@ -247,10 +248,10 @@ export function extractRowStructuredSummary(
   }
 
   const rawName = nameIdx >= 0 ? (safeCells[nameIdx] ?? '').trim() : ''
-  const name = isPlaceholderCell(rawName) ? '' : rawName
+  const name = isPlaceholderCell(rawName) ? '' : cleanArchiveName(rawName)
   const gender = genderIdx >= 0 ? (safeCells[genderIdx] ?? '').trim() : ''
   const rawPersonnelNo = personnelNoIdx >= 0 ? (safeCells[personnelNoIdx] ?? '').trim() : ''
-  const personnelNo = isPlaceholderCell(rawPersonnelNo) ? '' : rawPersonnelNo
+  const personnelNo = isPlaceholderCell(rawPersonnelNo) ? '' : cleanArchiveNumber(rawPersonnelNo)
   const workStartMonth = workStartIdx >= 0 ? normalizeWorkStartMonth(safeCells[workStartIdx]) : ''
 
   const firstThree = safeCells.slice(0, 3).join('')
@@ -289,6 +290,7 @@ export function extractRowStructuredSummary(
 
   return {
     name,
+    ...(name && name !== rawName ? {nameCleaned:true} : {}),
     personnelNo,
     workStartMonth,
     gender,
@@ -661,6 +663,10 @@ function findTeacherCandidatesForRow(
   if (!normName) return { unique: null, candidates: [], disambiguatedBy: '' }
   const hits = indexByName.get(normName) ?? []
   if (hits.length === 0) return { unique: null, candidates: [], disambiguatedBy: '' }
+  if (structured.nameCleaned && hits.length === 1 && structured.personnelNo && hits[0].personnelNo &&
+      !hits[0].personnelNo.startsWith('AUTO-') && hits[0].personnelNo !== structured.personnelNo) {
+    return { unique: null, candidates: hits, disambiguatedBy: '人员编号冲突，待确认' }
+  }
   if (hits.length === 1) return { unique: hits[0], candidates: hits, disambiguatedBy: '唯一姓名命中' }
 
   // 重名二次消歧：优先按人员编号精确命中，其次按参加工作时间(YYYY-MM)精确命中
@@ -1028,7 +1034,8 @@ export function getEnrichedArchivePageDetail(
   pageId: string,
   unitKey?: string,
   preloadedTeachers?: readonly ArchiveTeacherCandidate[],
-  preloadedNameLookup?: ReturnType<typeof buildNameLookup>
+  preloadedNameLookup?: ReturnType<typeof buildNameLookup>,
+  preloadedMeta?: {archiveYear:number}
 ): ArchivePageDetail {
   const detail = getArchivePageDetail(db, unitId, pageId)
   const teachers = preloadedTeachers ?? buildSchoolTeacherIndex(db, unitKey)
@@ -1055,7 +1062,7 @@ export function getEnrichedArchivePageDetail(
     carry = null
   }
 
-  const batchMeta = getArchiveBatchMetadata(db, unitId, detail.page.batchId)
+  const batchMeta = preloadedMeta ?? getArchiveBatchMetadata(db, unitId, detail.page.batchId)
   const nameCorrectionMap = loadOcrNameCorrectionMap()
 
   const enrichedRows: ArchiveRowDetail[] = detail.rows.map((row) => {
@@ -1170,6 +1177,10 @@ export function getEnrichedArchivePageDetail(
         matchStatus = 'duplicate_name'
         duplicateCandidates = match.candidates
         matchNote = `全校重名（${match.candidates.length} 人），请根据类别/参加工作时间/身份证后4位人工点选`
+      } else if (match.disambiguatedBy && !match.unique) {
+        matchStatus = 'unmatched'
+        duplicateCandidates = match.candidates
+        matchNote = match.disambiguatedBy
       } else if (match.unique) {
         matchStatus = 'unmatched'
         duplicateCandidates = [match.unique]

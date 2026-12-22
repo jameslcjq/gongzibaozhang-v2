@@ -145,6 +145,7 @@ changes = grid_adapter.attach(core)
 
 
 def recognize(data, job, forced_turn):
+    changes.clear()
     if len(data) > 12 * 1024 * 1024:
         raise ValueError("too large")
     with Image.open(io.BytesIO(data)) as image:
@@ -159,7 +160,7 @@ def recognize(data, job, forced_turn):
             raise ValueError("unsupported")
         image.verify()
 
-    changes.clear()
+
     if forced_turn is not None:
         im, turn, xs, bands, rows, notes, meta = _parse_at_turn(core, data, forced_turn)
         if id(xs) in changes and rows:
@@ -254,9 +255,33 @@ def serve():
         del data, encoded, request, line
 
 
+def serve_legacy_stream():
+    # Keep compatibility with the prior packaged stream client. New host
+    # negotiates jsonl-v1 and validates the executable marker before use.
+    while True:
+        header = sys.stdin.buffer.readline(128)
+        if not header:
+            return
+        if not header.endswith(b"\n"):
+            raise ValueError("invalid stream frame")
+        job, turn, length = header.decode("ascii").split()
+        size = int(length)
+        if not 0 < size <= MAX_IMAGE_BYTES or turn not in ("0", "1", "2", "3"):
+            raise ValueError("invalid stream frame")
+        data = sys.stdin.buffer.read(size)
+        if len(data) != size:
+            return
+        try:
+            write_frame(recognize(data, job, int(turn)))
+        except Exception:
+            write_frame({"error": "recognition failed"})
+
+
 if __name__ == "__main__":
     if len(sys.argv) == 2 and sys.argv[1] == "--serve":
         serve()
+    elif len(sys.argv) == 2 and sys.argv[1] == "--stream":
+        serve_legacy_stream()
     else:
         forced_turn = _parse_forced_turn_arg(sys.argv)
         data = sys.stdin.buffer.read(MAX_IMAGE_BYTES + 1)

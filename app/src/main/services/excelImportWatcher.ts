@@ -1,7 +1,9 @@
 import { assertDevelopmentExternalAction } from '../config/developmentIsolation'
 import { readExternalWorkbook } from './readExternalWorkbook'
+import { createHash } from 'node:crypto'
+import { saveSalaryBriefFile } from './salaryBrief/salaryBriefStore'
 import { shell } from 'electron'
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, renameSync, statSync } from 'node:fs'
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, statSync } from 'node:fs'
 import { basename, extname, join, normalize } from 'node:path'
 import type { FSWatcher } from 'chokidar'
 import * as XLSX from 'xlsx'
@@ -55,6 +57,7 @@ export type ImportWatcherFileResult =
 
 let importQueue: Promise<unknown> = Promise.resolve()
 const queuedImportFiles = new Set<string>()
+let detectedBrief: { path: string; name: string } | undefined
 
 function enqueueImport<T>(task: () => Promise<T>): Promise<T> {
   const next = importQueue.then(task, task)
@@ -227,7 +230,33 @@ async function importExcelFileUnguarded(filePath: string): Promise<void> {
       deferredImportFiles.add(filePath)
       return
     }
-    if ((await reservedWorkflowWorksheetName(filePath))) {
+    const reserved = await reservedWorkflowWorksheetName(filePath)
+    if (reserved === '社保个税' && factsProbe.facts.looksLikeSalaryBrief) {
+      await assertBackgroundImportLicense()
+      try {
+        const saved = await saveSalaryBriefFile(filePath)
+        const snapshot = JSON.parse(readFileSync(saved.snapshotPath,'utf8'))
+        if (!saved.recordCount || snapshot.sha256 !== saved.sha256 || snapshot.records?.length !== saved.recordCount ||
+            createHash('sha256').update(readFileSync(saved.storedPath)).digest('hex') !== saved.sha256) {
+          throw new Error('简表归档副本或快照校验失败')
+        }
+        if (createHash('sha256').update(readFileSync(filePath)).digest('hex') !== saved.sha256) {
+          deferredImportFiles.add(filePath)
+          return
+        }
+        detectedBrief = {path:saved.storedPath,name:saved.fileName}
+        moveProcessedFile(filePath, 'imported')
+        deferredImportFiles.delete(filePath)
+        pushMemoryLog({fileName:basename(filePath),ok:true,importedRows:saved.recordCount,
+          message:'工资简表已归档并校验',createdAt:new Date().toISOString()})
+      } catch (error) {
+        moveProcessedFile(filePath, 'failed')
+        pushMemoryLog({fileName:basename(filePath),ok:false,importedRows:0,
+          message:error instanceof Error ? error.message : '简表归档失败',createdAt:new Date().toISOString()})
+      }
+      return
+    }
+    if (reserved) {
       // 专项处理文件保留给业务模块使用，不在导入监控里刷提示。
       return
     }
@@ -618,7 +647,8 @@ async function detectAnnualAdjustmentFiles(path: string): Promise<AnnualAdjustme
   const briefCandidates = await Promise.all(
     files.map(async (filePath) => ({ filePath, matches: await isSalaryBriefWorkbook(filePath) }))
   )
-  const salaryBrief = pickLatestFile(briefCandidates.filter((item) => item.matches).map((item) => item.filePath))
+  const salaryBrief = pickLatestFile(briefCandidates.filter((item) => item.matches).map((item) => item.filePath)) ??
+    (detectedBrief && existsSync(detectedBrief.path) ? detectedBrief.path : undefined)
   const rosterCandidates = await Promise.all(
     files.map(async (filePath) => ({ filePath, matches: await isSalaryRosterWorkbook(filePath) }))
   )
@@ -640,7 +670,7 @@ async function detectAnnualAdjustmentFiles(path: string): Promise<AnnualAdjustme
     socialBaseTemplateWorkbookPath: socialBaseTemplate,
     socialBaseTemplateWorkbookName: socialBaseTemplate ? basename(socialBaseTemplate) : undefined,
     salaryBriefWorkbookPath: salaryBrief,
-    salaryBriefWorkbookName: salaryBrief ? basename(salaryBrief) : undefined,
+    salaryBriefWorkbookName: salaryBrief ? (detectedBrief?.path === salaryBrief ? detectedBrief.name : basename(salaryBrief)) : undefined,
     salaryRosterWorkbookPaths: salaryRosters,
     salaryRosterWorkbookNames: salaryRosters.map((filePath) => basename(filePath))
   }
@@ -861,7 +891,7 @@ function looksLikePersonnelDetailWorkbook(workbook: XLSX.WorkBook): boolean {
 
 /**
  * 调资简表：按内容认（表头同时有人员编号、姓名和 4 项工资列）。在职工资页点「调资」时手动选它，
- * 放在导入目录里也不自动入库、不当成导入失败挪走。
+ * 自动归档并校验，后续通过简表库读取。
  */
 async function isSalaryBriefWorkbook(filePath: string): Promise<boolean> {
   return (await getWorkbookFacts(filePath)).looksLikeSalaryBrief

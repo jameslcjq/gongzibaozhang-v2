@@ -1,3 +1,4 @@
+import { cleanArchiveName } from '../../shared/archiveName'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, readFileSync, statSync } from 'node:fs'
@@ -438,8 +439,8 @@ function orientationEvidence(page: ArchiveOcrWorkerPayload): { accepted: boolean
     main++
     // 部分旧版 22/23 列表没有命名表头。允许人员编号列缺失产生的一列偏移。
     const indices = generic ? [1, 2] : [nameIndex, nameIndex - 1]
-    const index = indices.find((j) => j >= 0 && /^[\u3400-\u9fff·]{2,8}$/.test(cells[j]) &&
-      !/^(姓名|性别|学历|工作时间|本科|大专|硕士|高中|中专|岗位工资|薪级工资)$/.test(cells[j]))
+    const index = indices.find((j) => j >= 0 && j < cells.length && /^[\p{Script=Han}·]{2,12}$/u.test(cleanArchiveName(cells[j])) &&
+      !/^(姓名|性别|学历|工作时间|本科|大专|硕士|高中|中专|岗位工资|薪级工资)$/.test(cleanArchiveName(cells[j])))
     if (index === undefined) continue
     names++
     const amounts = cells.slice(index + 1).filter((v) => /^\d{3,6}(?:\.\d{1,2})?$/.test(v)).length
@@ -741,7 +742,7 @@ export async function runArchivePageOcr(
 
       return recorded
     })()
-    cacheOrientedArchivePage(originalsRoot, input.unitId, input.pageId, original.bytes, payload, input.forbiddenRoots)
+    cacheOrientedArchivePage(originalsRoot, input.unitId, input.pageId, original.bytes, payload, input.forbiddenRoots, false, db)
     return {
       jobId,
       runId: run.runId,
@@ -764,6 +765,9 @@ export async function runArchivePageOcr(
            payload_json = json_patch(payload_json, ?)
        WHERE unit_id = ? AND job_id = ?`
     ).run(cancelled ? 'cancelled' : 'failed', message, attempts, JSON.stringify({ orientationReview: review }), input.unitId, jobId)
+    if (!cancelled && !db.prepare('SELECT 1 FROM archive_runs WHERE unit_id=? AND page_id=?').get(input.unitId,input.pageId)) {
+      cacheOrientedArchivePage(originalsRoot,input.unitId,input.pageId,original.bytes,{turn:review?.turn ?? 0},input.forbiddenRoots,false,db,true)
+    }
     throw error
   } finally {
     activeOcrJobs.delete(jobId)

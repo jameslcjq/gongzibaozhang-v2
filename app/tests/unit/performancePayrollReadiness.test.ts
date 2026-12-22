@@ -5,9 +5,11 @@ import { ref } from 'vue'
 import { describe, expect, it, vi } from 'vitest'
 function deferred<T>(){let resolve!:(v:T)=>void;const promise=new Promise<T>(r=>{resolve=r});return{promise,resolve}}
 function fixture(){
-  const src=readFileSync(resolve('src/renderer/src/components/PerformancePayrollPage.vue'),'utf8')
+  const src=readFileSync(resolve('src/renderer/src/components/PerformancePayrollPage.vue'),'utf8').replace(/\r\n/g,'\n')
   const begin=src.indexOf('let readinessRequestSeq =')
   const end=src.indexOf('watch(\n  () => props.importWatcher',begin)
+  expect(begin).toBeGreaterThanOrEqual(0)
+  expect(end).toBeGreaterThan(begin)
   const {code}=transformSync(src.slice(begin,end),{loader:'ts',target:'es2022'})
   const year=ref(2026),local=ref(null),busy=ref(1)
   const props:{yearReadiness?:{year:number}}={}

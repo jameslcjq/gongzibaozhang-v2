@@ -16,7 +16,7 @@ import type {
 import { ROSTER_TYPE_LABELS } from '../../shared/salaryRosterParser'
 import type { BackpayActivePerson } from '../../shared/salaryAdjustmentBackpay'
 import { compareYm, isValidYm } from '../../shared/salaryAdjustmentBackpay'
-import { getArchiveBatchMetadata, listArchiveBatches, listArchiveBatchPages } from './archiveService'
+import { rowArchiveYear, getArchiveBatchMetadata, listArchiveBatches, listArchiveBatchPages } from './archiveService'
 import { buildSchoolTeacherReadContext, getEnrichedArchivePageDetail } from './archiveAutoMatchService'
 import { getArchiveWatcherStatus } from './archiveImportWatcher'
 
@@ -37,6 +37,7 @@ function hashIdCard(raw: unknown): string {
 }
 
 export interface ExtractArchiveBatchOptions {
+  filterYear?: number
   /** 仅当经办人在核对弹窗明确选择「忽略剩余差异」时传 true；默认 false 拦截错位/异常行不入算。 */
   includeMismatch?: boolean
 }
@@ -81,7 +82,7 @@ export function extractArchiveBatchForPayroll(
 
   const teacherContext = recognizedPages.length ? buildSchoolTeacherReadContext(db, unitKey) : null
   for (const page of recognizedPages) {
-    const detail = getEnrichedArchivePageDetail(db, unitId, page.pageId, unitKey, teacherContext?.teachers, teacherContext?.byName)
+    const detail = getEnrichedArchivePageDetail(db, unitId, page.pageId, unitKey, teacherContext?.teachers, teacherContext?.byName, meta)
     const latestRunId = detail.runs[detail.runs.length - 1]?.runId ?? ''
     const headings = detail.layoutMeta?.headings ?? []
     const rows = latestRunId ? detail.rows.filter((r) => r.runId === latestRunId) : detail.rows
@@ -95,6 +96,15 @@ export function extractArchiveBatchForPayroll(
       const personCode = String(row.matchedTeacher?.personnelNo || row.structured?.personnelNo || '').trim()
       const identityHash = row.matchedTeacher?.identityHash || ''
       const cal = row.calibration
+      if (!rowArchiveYear(cal?.salary.effectiveYm,meta) && meta.yearInferred && batchId.includes('自动采集')) {
+        warnings.push('第 ' + page.pageNo + ' 页存在起薪年度待确认的记录，暂缓带入')
+        continue
+      }
+      if (row.structured?.nameCleaned && !row.matchedTeacher && !row.activeBinding) {
+        warnings.push('第 ' + page.pageNo + ' 页姓名清理后尚未确认归属，暂缓带入')
+        continue
+      }
+      if (options?.filterYear && rowArchiveYear(cal?.salary.effectiveYm,meta) !== options.filterYear) continue
 
       if (cal && cal.status === 'mismatch' && cal.issues.length > 0) {
         issues.push({
@@ -210,7 +220,7 @@ export function extractArchiveBatchForPayroll(
   const summary: ArchiveBatchPayrollSummary = {
     batchId,
     title: meta.title || batchId,
-    archiveYear: meta.archiveYear,
+    archiveYear: options?.filterYear ?? meta.archiveYear,
     changeType: meta.changeType,
     pageCount: pages.length,
     recognizedPageCount: recognizedPages.length,
@@ -464,10 +474,12 @@ export function extractBriefRecordsFromArchiveBatches(
   for (const batchId of batchIds) {
     const cleanId = String(batchId ?? '').trim()
     if (!cleanId) continue
+    // 保留上年十二月补充来源，不能把未来年度的调资带入当年。
     const { summary, roster } = extractArchiveBatchForPayroll(db, unitId, unitKey, cleanId, options)
     summaries.push(summary)
     warnings.push(...summary.warnings)
     for (const entry of roster.entries) {
+      if (targetYear && isValidYm(entry.effectiveYm) && Number(entry.effectiveYm.slice(0,4)) > targetYear) continue
       const cleanName = entry.name.replace(/\s+/g, '')
       if (!cleanName) continue
       const key = entry.identityHash
@@ -641,11 +653,11 @@ export function getArchivePayrollYearReadiness(
   }
 
   const batches = listArchiveBatches(db, unitId).filter(
-    (b) => b.archiveYear === targetYear && b.recognizedPageCount > 0 && b.publishStatus !== 'recalled'
+    (b) => (b.businessYears ?? [b.archiveYear]).includes(targetYear) && b.recognizedPageCount > 0 && b.publishStatus !== 'recalled'
   )
   const summaries: ArchiveBatchPayrollSummary[] = []
   for (const b of batches) {
-    const { summary } = extractArchiveBatchForPayroll(db, unitId, unitKey, b.batchId)
+    const { summary } = extractArchiveBatchForPayroll(db, unitId, unitKey, b.batchId, {filterYear:targetYear})
     if (summary.entryCount > 0 || summary.issueCount > 0) {
       summaries.push(summary)
     }

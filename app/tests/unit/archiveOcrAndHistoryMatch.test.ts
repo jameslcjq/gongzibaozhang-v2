@@ -309,7 +309,7 @@ sys.stdout.buffer.write(json.dumps(out, ensure_ascii=False).encode("utf-8"))
         unitId: unit.unitId,
         batchId: '2026-OCR测试',
         actor: '测试员',
-        files: [{ fileName: 'p2.jpg', bytes: SAMPLE_JPG, pageNo: 2 }]
+        files: [{ fileName: 'p2.jpg', bytes: Buffer.concat([SAMPLE_JPG,Buffer.from('page2')]), pageNo: 2 }]
       })
       expect(imported2.importedCount).toBe(1)
       const batchOcr = await runArchiveBatchOcr(db, originalsRoot, {
@@ -379,7 +379,7 @@ sys.stdout.buffer.write(json.dumps(out, ensure_ascii=False).encode("utf-8"))
         unitId: unit.unitId, batchId: '失败继续', actor: '测试员',
         files: [
           { fileName: 'bad.jpg', bytes: Buffer.concat([SAMPLE_JPG, Buffer.from('bad')]), pageNo: 1 },
-          { fileName: 'good.jpg', bytes: SAMPLE_JPG, pageNo: 2 }
+          { fileName: 'good.jpg', bytes: Buffer.concat([SAMPLE_JPG,Buffer.from('good')]), pageNo: 2 }
         ]
       })
       const { readFileSync } = await import('node:fs')

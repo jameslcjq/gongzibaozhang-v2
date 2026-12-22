@@ -177,7 +177,9 @@ export async function saveSalaryBriefFile(sourceFilePath: string): Promise<Saved
 
   // 同内容（SHA-256 相同）去重复用，并切换为当前默认简表
   const existing = index.items.find(
-    (entry) => entry.sha256 === sha256 && existsSync(join(getFilesDir(), entry.storedFileName))
+    (entry) => entry.sha256 === sha256 && existsSync(join(getFilesDir(), entry.storedFileName)) &&
+      existsSync(join(getSnapshotsDir(), entry.snapshotFileName)) &&
+      createHash('sha256').update(readFileSync(join(getFilesDir(), entry.storedFileName))).digest('hex') === sha256
   )
   if (existing) {
     index.currentId = existing.id

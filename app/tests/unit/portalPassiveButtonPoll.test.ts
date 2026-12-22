@@ -26,7 +26,7 @@ describe('only passive portal scans are reduced',()=>{
  it('all seven generated scripts retain valid JS; hidden draft application and business actions unchanged',()=>{
    const scripts=[buildVoucherMergeScript({autoStart:false}),buildVoucherCheckScript(),buildAutoVoucherGenerateScript(),buildAutoVoucherEntryScript(),buildSalaryQuotaMatchScript(),buildSalarySendReviewScript(),buildSalaryPlanInputScript()]
    for(const script of scripts)expect(()=>new Function(script)).not.toThrow()
-   const plan=scripts[6]
+   const plan=scripts[6].replace(/\r\n/g,'\n')
    expect(plan).toContain("if (!passiveTick || (document.visibilityState !== 'hidden' && window.__laojiuPortalPassiveVisible !== false)) injectListButton()\n      applyDraftToBatch()")
    expect(scripts[5]).toContain('if (AUTO_START) return runAutoSendReview')
    expect(scripts[5]).toContain('window.__laojiuSalarySendReviewPassiveTick()')

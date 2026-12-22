@@ -47,14 +47,14 @@ const recognizedBatches = computed(() =>
 const availableYears = computed(() => {
   const set = new Set<number>()
   for (const b of recognizedBatches.value) {
-    if (b.archiveYear) set.add(b.archiveYear)
+    (b.businessYears ?? [b.archiveYear]).forEach(y=>set.add(y))
   }
   return Array.from(set).sort((a, b) => b - a)
 })
 
 const filteredBatches = computed(() => {
   if (yearFilter.value === 'all') return recognizedBatches.value
-  return recognizedBatches.value.filter((b) => b.archiveYear === yearFilter.value)
+  return recognizedBatches.value.filter((b) => (b.businessYears ?? [b.archiveYear]).includes(Number(yearFilter.value)))
 })
 
 const allCalibrationIssues = computed<Array<ArchiveBatchCalibrationRowIssue & { key: string }>>(() => {
@@ -309,7 +309,7 @@ defineExpose({
           </span>
           <el-select v-if="availableYears.length > 1" v-model="yearFilter" size="small" style="width: 110px">
             <el-option label="全部年份" value="all" />
-            <el-option v-for="y in availableYears" :key="y" :label="`${y}年`" :value="y" />
+            <el-option v-for="y in availableYears" :key="y" :label="y ? y+'年' : '年份待确认'"  :value="y" />
           </el-select>
         </div>
 
@@ -327,7 +327,7 @@ defineExpose({
             <el-checkbox :value="b.batchId">
               <div class="batch-card-content">
                 <div class="batch-card-top">
-                  <el-tag size="small" effect="plain" type="primary">{{ b.archiveYear }}年</el-tag>
+                  <el-tag size="small" effect="plain" type="primary">{{ (b.businessYears ?? [b.archiveYear]).map(y=>y ? y+'年' : '待确认').join('、') }}</el-tag>
                   <strong>{{ b.title || b.batchId }}</strong>
                   <el-tag size="small" :type="b.recognizedPageCount >= b.pageCount ? 'success' : 'warning'" effect="light">
                     已识别 {{ b.recognizedPageCount }}/{{ b.pageCount }} 页
