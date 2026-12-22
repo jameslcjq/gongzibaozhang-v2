@@ -35,15 +35,16 @@ import type {
  */
 const props = withDefaults(
   defineProps<{
+    active?: boolean
     filePath?: string
     importWatcher?: ImportWatcherStatus | null
     yearReadiness?: ArchivePayrollYearReadiness | null
   }>(),
-  { filePath: '' }
+  { filePath: '', active: true }
 )
 const emit = defineEmits<{
   changed: []
-  refreshSources: []
+  refreshSources: [passive?: boolean]
   openImportFolder: []
 }>()
 
@@ -54,6 +55,10 @@ const showLocalApplyPanel = ref(false)
 const stagingBusy = ref(false)
 const isDraggingFiles = ref(false)
 let watcherPollTimer: number | null = null
+let mountedSourcesRequest = 0
+let previewRequest = 0
+let briefListRequest = 0
+let disposed = false
 
 // 步骤 1 全局参数
 const currentBriefPath = ref('')
@@ -201,7 +206,9 @@ function formatSavedBriefLabel(item: SavedSalaryBriefSummary): string {
 
 async function loadSavedBriefs(autoMount = false): Promise<boolean> {
   try {
+    const request = ++briefListRequest
     const list = await window.salaryApi.listSavedSalaryBriefs()
+    if (disposed || request !== briefListRequest) return false
     savedBriefs.value = list
     const matched = list.find((item) => item.storedPath === currentBriefPath.value)
     if (matched) {
@@ -324,11 +331,11 @@ function applyAutoMountedSourcesFromEnv(readiness: ArchivePayrollYearReadiness |
 }
 
 function ensureWatcherPollingState(): void {
-  if (watcherBusyCount.value > 0) {
+  if (props.active && watcherBusyCount.value > 0) {
     if (!watcherPollTimer) {
       watcherPollTimer = window.setInterval(() => {
-        void fetchYearReadinessAndAutoMount(adjustmentYear.value)
-        emit('refreshSources')
+        if (props.yearReadiness?.year !== adjustmentYear.value) void fetchYearReadinessAndAutoMount(adjustmentYear.value)
+        emit('refreshSources', true)
       }, 2500)
     }
   } else if (watcherPollTimer) {
@@ -338,9 +345,14 @@ function ensureWatcherPollingState(): void {
 }
 
 async function fetchYearReadinessAndAutoMount(targetYear = adjustmentYear.value): Promise<void> {
+  const request = ++mountedSourcesRequest
+  const current = () => !disposed && request === mountedSourcesRequest && targetYear === adjustmentYear.value
   const mountedFromStore = await loadSavedBriefs(true)
+  if (!current()) return
   try {
-    const res = await window.salaryApi.payrollArchive.getYearReadiness(targetYear)
+    const res = props.yearReadiness?.year === targetYear
+      ? props.yearReadiness : await window.salaryApi.payrollArchive.getYearReadiness(targetYear)
+    if (!current() || res.year !== targetYear) return
     localReadiness.value = res
     const changed = applyAutoMountedSourcesFromEnv(res) || mountedFromStore
     ensureWatcherPollingState()
@@ -348,6 +360,7 @@ async function fetchYearReadinessAndAutoMount(targetYear = adjustmentYear.value)
       await runPreview()
     }
   } catch {
+    if (!current()) return
     const changed = applyAutoMountedSourcesFromEnv(null) || mountedFromStore
     if ((changed || !preview.value) && hasAnySource.value && !previewLoading.value) {
       await runPreview()
@@ -372,6 +385,7 @@ watch(
   () => props.yearReadiness,
   async (next) => {
     if (next && next.year === adjustmentYear.value) {
+      ++mountedSourcesRequest
       localReadiness.value = next
       const changed = applyAutoMountedSourcesFromEnv(next)
       ensureWatcherPollingState()
@@ -384,6 +398,7 @@ watch(
 
 watch(adjustmentYear, (nextYear) => {
   if (Number.isInteger(nextYear) && nextYear >= 1900) {
+    localReadiness.value = null
     defaultPromotionEffectiveYm.value = `${nextYear}-01`
     dismissedBatchIds.value = new Set()
     archiveBatchIds.value = []
@@ -396,7 +411,14 @@ onMounted(() => {
   void fetchYearReadinessAndAutoMount(adjustmentYear.value)
 })
 
+watch(() => props.active, active => {
+  ensureWatcherPollingState()
+  if (active && props.yearReadiness?.year !== adjustmentYear.value) void fetchYearReadinessAndAutoMount()
+})
+
 onBeforeUnmount(() => {
+  disposed = true
+  ++previewRequest
   if (watcherPollTimer) {
     window.clearInterval(watcherPollTimer)
     watcherPollTimer = null
@@ -485,15 +507,23 @@ async function runPreview(options: { initializePeriod?: boolean; preserveResult?
     return
   }
   previewLoading.value = true
+  const request = ++previewRequest
+  let payload: ReturnType<typeof buildPreviewPayload>
+  const current = () => !disposed && request === previewRequest &&
+    JSON.stringify(payload) === JSON.stringify(buildPreviewPayload())
   try {
-    const res = await window.salaryApi.previewSalaryBriefWithBackpay(buildPreviewPayload())
+    payload = buildPreviewPayload()
+    const res = await window.salaryApi.previewSalaryBriefWithBackpay(payload)
+    if (!current()) return
     if (options.initializePeriod) {
       const periodYm = `${res.period.year}-${String(res.period.month).padStart(2, '0')}`
       if (periodYm !== cashOutYm.value) {
         cashOutYm.value = periodYm
         adjustmentYear.value = res.period.year
         defaultPromotionEffectiveYm.value = `${res.period.year}-01`
-        const refreshed = await window.salaryApi.previewSalaryBriefWithBackpay(buildPreviewPayload())
+        payload = buildPreviewPayload()
+        const refreshed = await window.salaryApi.previewSalaryBriefWithBackpay(payload)
+        if (!current()) return
         preview.value = refreshed
         rosterCards.value = refreshed.rosters
         if (!options.preserveResult) applyResult.value = null
@@ -504,9 +534,9 @@ async function runPreview(options: { initializePeriod?: boolean; preserveResult?
     rosterCards.value = res.rosters
     if (!options.preserveResult) applyResult.value = null
   } catch (error) {
-    ElMessage.error(error instanceof Error ? error.message : String(error))
+    if (!disposed && request === previewRequest) ElMessage.error(error instanceof Error ? error.message : String(error))
   } finally {
-    previewLoading.value = false
+    if (request === previewRequest) previewLoading.value = false
   }
 }
 

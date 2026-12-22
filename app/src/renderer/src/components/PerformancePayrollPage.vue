@@ -16,6 +16,7 @@ import type {
 
 const props = defineProps<{
   importWatcher?: ImportWatcherStatus | null
+  active?: boolean
   yearReadiness?: ArchivePayrollYearReadiness | null
 }>()
 
@@ -200,11 +201,12 @@ function syncDetectedBriefFromWatcher(): void {
   }
 }
 
+const manualBatchIds = new Set<string>()
 function syncAutoMountedArchiveBatches(readiness: ArchivePayrollYearReadiness | null): void {
   if (!readiness || readiness.year !== secondYear.value) return
   const map = new Map<string, ArchiveBatchPayrollSummary>(
     archiveBatches.value
-      .filter((b) => b.archiveYear === secondYear.value || !dismissedBatchIds.value.has(b.batchId))
+      .filter((b) => manualBatchIds.has(b.batchId) && !dismissedBatchIds.value.has(b.batchId))
       .map((item) => [item.batchId, item])
   )
   for (const batch of readiness.batches) {
@@ -220,6 +222,12 @@ let readinessInFlight: { year: number; promise: Promise<void> } | undefined
 
 function fetchYearReadiness(targetYear = secondYear.value, passive = false): Promise<void> {
   if (readinessDisposed) return Promise.resolve()
+  if (passive && props.yearReadiness?.year === targetYear) {
+    localReadiness.value = props.yearReadiness
+    syncAutoMountedArchiveBatches(props.yearReadiness)
+    ensureWatcherPollingState()
+    return Promise.resolve()
+  }
   if (passive && readinessInFlight?.year === targetYear) return readinessInFlight.promise
   const sequence = ++readinessRequestSeq
   const promise = (async () => {
@@ -241,7 +249,7 @@ function fetchYearReadiness(targetYear = secondYear.value, passive = false): Pro
 }
 
 function ensureWatcherPollingState(): void {
-  if (watcherBusyCount.value > 0) {
+  if (props.active !== false && watcherBusyCount.value > 0) {
     if (!watcherPollTimer) {
       watcherPollTimer = window.setInterval(() => {
         const year = secondYear.value
@@ -268,6 +276,7 @@ watch(
   () => props.yearReadiness,
   (next) => {
     if (next && next.year === secondYear.value) {
+      ++readinessRequestSeq
       localReadiness.value = next
       syncAutoMountedArchiveBatches(next)
       ensureWatcherPollingState()
@@ -279,15 +288,21 @@ watch(
 watch(secondYear, (nextYear) => {
   // 切换目标年份时，移除旧年份自动挂入的档案批次并自动加载新目标年份的档案批次
   dismissedBatchIds.value = new Set()
+  manualBatchIds.clear()
   archiveBatches.value = []
   localReadiness.value = null
-  void fetchYearReadiness(nextYear)
+  void fetchYearReadiness(nextYear, true)
 })
 
 onMounted(async () => {
   await loadSavedBriefs(true)
   syncDetectedBriefFromWatcher()
-  void fetchYearReadiness(secondYear.value)
+  if (!readinessDisposed) void fetchYearReadiness(secondYear.value, true)
+})
+
+watch(() => props.active, active => {
+  ensureWatcherPollingState()
+  if (active && props.yearReadiness?.year !== secondYear.value) void fetchYearReadiness(secondYear.value, true)
 })
 
 onBeforeUnmount(() => {
@@ -428,6 +443,7 @@ function calibrateArchiveBatch(batchId: string): void {
 }
 
 function removeArchiveBatch(batchId: string): void {
+  manualBatchIds.delete(batchId)
   dismissedBatchIds.value.add(batchId)
   archiveBatches.value = archiveBatches.value.filter((b) => b.batchId !== batchId)
 }
@@ -440,6 +456,7 @@ function onArchiveBatchesConfirmed(
     archiveBatches.value.map((item) => [item.batchId, item])
   )
   for (const sum of summaries) {
+    manualBatchIds.add(sum.batchId)
     dismissedBatchIds.value.delete(sum.batchId)
     map.set(sum.batchId, sum)
   }

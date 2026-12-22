@@ -61,3 +61,12 @@ describe('绩效年度准备状态轻量刷新',()=>{
     expect(f.read).toHaveBeenCalledExactlyOnceWith(2025)
   })
 })
+
+it('同年首开复用父组件，隐藏页面不启动额外轮询', async () => {
+  const f = fixture()
+  Object.assign(f.props, { yearReadiness: {year: 2026, batches: []}, active: false })
+  await f.state.fetchYearReadiness(2026, true)
+  expect(f.read).not.toHaveBeenCalled()
+  expect(f.local.value).toEqual(f.props.yearReadiness)
+  expect(f.getTick()).toBeUndefined()
+})

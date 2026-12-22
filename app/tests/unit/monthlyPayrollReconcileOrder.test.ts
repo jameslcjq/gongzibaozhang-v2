@@ -43,7 +43,7 @@ function screen(branch: 'normal' | 'identity' | 'writeback' | 'both' = 'normal',
     temporarySalaryImported: ref({ period: '2026-10' }), temporarySalaryPeriod: ref('2026-10'),
     temporaryReconcileRequestId: 0, temporaryStateRequestId: 0, temporaryReconciling: ref(false), temporaryReconcile: reconciliation,
     window: { salaryApi: { reconcileTemporaryPayroll: reconcile } },
-    showReportSnapshot: showReport, refreshHistory: vi.fn(async () => []), pickLatestMonthRun: () => undefined
+    historyListRequestId: 0, showReportSnapshot: showReport, refreshHistory: vi.fn(async () => []), pickLatestMonthRun: () => undefined
   }
   const source = parse(readFileSync(new URL('../../src/renderer/src/components/MonthlyPayrollPage.vue', import.meta.url), 'utf8')).descriptor.scriptSetup!.content
   const ast = ts.createSourceFile('page.ts', source, ts.ScriptTarget.Latest, true)

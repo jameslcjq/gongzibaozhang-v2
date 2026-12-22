@@ -175,6 +175,8 @@ type PayrollSubTab =
 const payrollSubTab = ref<PayrollSubTab>('monthly')
 const monthlyPayrollRefreshKey = ref(0)
 const archiveScopeRefreshKey = ref(0)
+let payrollUnitKey: string | undefined
+const payrollUnitRevision = ref(0)
 const integratedPortalPageRef = ref<{
   resolveBudgetProjectCodesFromPortal: (unit?: BudgetProjectCodeTargetUnit) => Promise<BudgetProjectCodeResult>
   initializeSalaryData: () => Promise<IntegratedSalaryInitializationResult | null>
@@ -277,6 +279,9 @@ async function loadTemporaryStaffOption(): Promise<void> {
   try {
     const settings = await window.salaryApi.getUnitSettings()
     if (sequence !== temporaryStaffLoadSequence || !isLoggedIn.value) return
+    const unitKey = String(settings.unitImportCode || settings.unitFullName || '').trim()
+    if (payrollUnitKey !== undefined && payrollUnitKey !== unitKey) payrollUnitRevision.value++
+    payrollUnitKey = unitKey
     const enabled = Boolean(settings.hasTemporaryStaff)
     if (!enabled && temporaryPayrollActive.value && temporaryPayrollPageRef.value?.hasUnsavedChanges) {
       ElMessage.warning('校聘人员开关已关闭，未保存的编辑仍保留；重新开启后可以继续核对。')
@@ -1303,6 +1308,8 @@ onUnmounted(() => {
           />
           <PerformancePayrollPage
             v-if="payrollSubTab === 'performance'"
+            :active="activeModuleKey === 'payroll'"
+            :key="payrollUnitRevision"
             :import-watcher="importWatcher"
             :year-readiness="archiveYearReadiness"
             @refresh-sources="refreshAllPayrollReadiness"
@@ -1310,6 +1317,8 @@ onUnmounted(() => {
           />
           <section v-if="payrollSubTab === 'salaryBrief'" class="md-salary-brief-page">
             <SalaryBriefPanel
+              :active="activeModuleKey === 'payroll'"
+              :key="payrollUnitRevision"
               :import-watcher="importWatcher"
               :year-readiness="archiveYearReadiness"
               @changed="onWorksheetRefresh"
