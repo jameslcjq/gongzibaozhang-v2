@@ -17,7 +17,7 @@ import {
 } from '../monthly-payroll/monthlyPayrollIdentityAliases'
 import { formatMoney, roundMoney } from '../monthly-payroll/monthlyPayrollUtils'
 import { createHash } from 'node:crypto'
-import { readFileSync } from 'node:fs'
+import { hashPayrollSourceAsync, hashPayrollSourceSync } from '../monthly-payroll/payrollSourceHash'
 import type {
   MonthlyPayrollArrearsAttributionReview,
   MonthlyPayrollArrearsAttributionRow,
@@ -76,7 +76,7 @@ export class PayrollSocialDiffReviewRequired extends Error {
 }
 
 export function payrollTaxSourceFingerprint(path: string): string {
-  return createHash('sha256').update(readFileSync(path)).digest('hex')
+  return hashPayrollSourceSync(path)
 }
 
 export function personallyPaidTaxMessage(confirmation: PersonallyPaidPayrollTax | undefined): string {
@@ -168,11 +168,11 @@ export async function readSavedPayrollTaxScope(period: string): Promise<TaxSumma
   const [{ parseTaxWorkbook }, { validateMonthlyPayrollSourcePeriods }] = await Promise.all([import('../monthly-payroll/monthlyPayrollParsers'), import('../monthly-payroll/monthlyPayrollPeriodChecks')])
   const version = versions[0]
   const path = version.archivePath!
-  const fingerprint = () => payrollTaxSourceFingerprint(path)
-  if (fingerprint() !== version.sha256) throw new Error('本期个税依据副本已变化，请重新预处理')
+  const fingerprint = () => hashPayrollSourceAsync(path)
+  if ((await fingerprint()) !== version.sha256) throw new Error('本期个税依据副本已变化，请重新预处理')
   const tax = await parseTaxWorkbook(path)
   validateMonthlyPayrollSourcePeriods({ year, month }, undefined, tax)
-  if (fingerprint() !== version.sha256) throw new Error('读取期间个税依据已变化，请重新核对')
+  if ((await fingerprint()) !== version.sha256) throw new Error('读取期间个税依据已变化，请重新核对')
   await assertPayrollOutputPersonnelScope(period, undefined, tax, undefined, undefined, { sourceSha256: version.sha256 })
   return tax
 }

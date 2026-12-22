@@ -4,14 +4,14 @@ import {
   PayrollBlankTaxReviewRequired,
   PayrollPersonalTaxReviewRequired,
   PayrollSocialDiffReviewRequired,
-  payrollTaxSourceFingerprint,
   payrollTaxWarnings,
   payrollZeroUnmatchedTaxMessages,
   personallyPaidTaxMessage,
   type ConfirmedBlankTaxZero,
   type ConfirmedSocialActiveDiff
 } from '../temporary-payroll/temporaryStaffOutputScope'
-import { PayrollWriteReviewRequired, payrollReviewSourceHash } from './integratedPayroll'
+import { PayrollWriteReviewRequired, capturePayrollReviewSources } from './integratedPayroll'
+import { hashPayrollSourceAsync } from './payrollSourceHash'
 import { readFinalInsuranceResults, overlayInsuranceBackpay } from '../insuranceFinalResults'
 import { withExclusiveBusinessOperation } from '../businessOperationGate'
 import { mkdirSync } from 'node:fs'
@@ -277,9 +277,7 @@ async function generateMonthlyPayrollReportViewExclusive(
     throw new Error(sourceError)
   }
 
-  const sourceHash = payrollReviewSourceHash(input)
-  const taxSourceSha = input.taxWorkbookPath ? payrollTaxSourceFingerprint(input.taxWorkbookPath) : undefined
-  const socialSourceSha = input.socialSecurityWorkbookPath ? payrollTaxSourceFingerprint(input.socialSecurityWorkbookPath) : undefined
+  const { sourceHash, taxSourceSha, socialSourceSha } = await capturePayrollReviewSources(input)
   const [rawSalary, socialSecurity, tax] = await Promise.all([
     input.salaryWorkbookPath
       ? parseSalaryWorkbook(input.salaryWorkbookPath)
@@ -292,10 +290,10 @@ async function generateMonthlyPayrollReportViewExclusive(
       : Promise.resolve<TaxSummary | undefined>(undefined)
   ])
   validateMonthlyPayrollSourcePeriods(targetDate, socialSecurity, tax)
-  if (input.taxWorkbookPath && payrollTaxSourceFingerprint(input.taxWorkbookPath) !== taxSourceSha) {
+  if (input.taxWorkbookPath && (await hashPayrollSourceAsync(input.taxWorkbookPath)) !== taxSourceSha) {
     throw new Error('个税来源已变化，请重新选择并核对')
   }
-  if (input.socialSecurityWorkbookPath && payrollTaxSourceFingerprint(input.socialSecurityWorkbookPath) !== socialSourceSha) {
+  if (input.socialSecurityWorkbookPath && (await hashPayrollSourceAsync(input.socialSecurityWorkbookPath)) !== socialSourceSha) {
     throw new Error('社保来源已变化，请重新选择并核对')
   }
   let confirmedBlankTaxZero: ConfirmedBlankTaxZero | undefined
@@ -530,7 +528,7 @@ async function generateMonthlyPayrollReportViewExclusive(
   )
   const stamp = timestamp()
   const preTaxSalarySha = shouldWriteTaxSalaryWorkbook && input.salaryWorkbookPath
-    ? payrollTaxSourceFingerprint(input.salaryWorkbookPath)
+    ? await hashPayrollSourceAsync(input.salaryWorkbookPath)
     : undefined
   const existingSalaryOriginalPath = shouldWriteTaxSalaryWorkbook && input.salaryWorkbookPath
     ? await findMonthlyPayrollSourceSalaryOriginalPath(period.year, period.month, input.salaryWorkbookPath)

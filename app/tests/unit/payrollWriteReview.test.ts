@@ -1,3 +1,4 @@
+import {createHash} from 'node:crypto'
 import {DatabaseSync} from 'node:sqlite'
 import {mkdtempSync,writeFileSync,rmSync} from 'node:fs'
 import {tmpdir} from 'node:os'
@@ -15,7 +16,7 @@ vi.mock('../../src/main/services/monthly-payroll/monthlyPayrollIdentityAliases',
 vi.mock('../../src/main/services/monthly-payroll/salaryImportScope',()=>({rememberSalaryImportScope:async()=>{}}))
 vi.mock('../../src/main/services/monthly-payroll/invalidateWorksheetPayrollRuns',()=>({invalidateWorksheetPayrollRuns:async()=>state.db!.exec('UPDATE flags SET outdated=1')}))
 vi.mock('../../src/main/services/payrollWriteSnapshot',()=>({readSocialBaseTargetSnapshot:async()=>({fingerprint:JSON.stringify([state.unit,state.sealed,state.db!.prepare('SELECT * FROM "在职工资" ORDER BY id').all()]),period:{year:2026,month:10},sealed:state.sealed})}))
-import {applyTaxAndRecomputeIntegratedActive,PayrollWriteReviewRequired,payrollReviewSourceHash} from '../../src/main/services/monthly-payroll/integratedPayroll'
+import {applyTaxAndRecomputeIntegratedActive,PayrollWriteReviewRequired,payrollReviewSourceHash,capturePayrollReviewSources} from '../../src/main/services/monthly-payroll/integratedPayroll'
 import {integratedActivePayFields,integratedActiveInsuranceFields,integratedActiveExtraDeductionFields} from '../../src/main/services/monthly-payroll/integratedPayrollRules'
 import type {MonthlyPayrollWorkflowInput,PayrollWriteReview} from '../../src/shared/types'
 let input:MonthlyPayrollWorkflowInput
@@ -137,4 +138,18 @@ it('已确认保险补缴在明确零税额、重复生成和月结纯重算中�
   state.db!.exec('UPDATE "在职工资" SET "补扣工资"=0 WHERE id=1')
   await expect(loadIntegratedActiveAggregates()).rejects.toThrow('不足')
   await expect(applyTaxAndRecomputeIntegratedActive({})).rejects.toThrow('不足')
+})
+
+it('preserves the original review hash and path order while reusing duplicate sources', async () => {
+  const source = input.taxWorkbookPath!
+  const social = join(state.root, 'social.txt')
+  writeFileSync(social, 'synthetic social')
+  const merged = { ...input, salaryWorkbookPath: source, socialSecurityWorkbookPath: social }
+  const taxSha = createHash('sha256').update('synthetic source').digest('hex')
+  const socialSha = createHash('sha256').update('synthetic social').digest('hex')
+  const expected = createHash('sha256').update(JSON.stringify([[source,taxSha],[source,taxSha],[social,socialSha]])).digest('hex')
+  expect(await capturePayrollReviewSources(merged)).toEqual({ sourceHash: expected, taxSourceSha: taxSha, socialSourceSha: socialSha })
+  expect(payrollReviewSourceHash(merged)).toBe(expected)
+  writeFileSync(source, 'changed source')
+  expect((await capturePayrollReviewSources(merged)).sourceHash).not.toBe(expected)
 })

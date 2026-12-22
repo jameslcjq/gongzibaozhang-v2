@@ -1,6 +1,6 @@
 import { readPayrollDeductionClassifications, classifiedInsuranceForPerson, insuranceArrearsTotal, splitClassifiedDeduction } from './payrollDeductionClassification'
 import { createHash, randomUUID } from 'node:crypto'
-import { readFileSync } from 'node:fs'
+import { hashPayrollSourceAsync, hashPayrollSourceSync } from './payrollSourceHash'
 import { readSocialBaseTargetSnapshot } from '../payrollWriteSnapshot'
 import { withExclusiveBusinessOperation } from '../businessOperationGate'
 import { invalidateWorksheetPayrollRuns } from './invalidateWorksheetPayrollRuns'
@@ -181,8 +181,25 @@ export class PayrollWriteReviewRequired extends Error {
 }
 const taxReviewDrafts = new Map<string, { target: string; source: string; request: string; plan: string }>()
 const reviewHash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex')
+function payrollReviewPaths(input: MonthlyPayrollWorkflowInput): string[] {
+  return [input.salaryWorkbookPath, input.taxWorkbookPath, input.socialSecurityWorkbookPath]
+    .filter((path): path is string => Boolean(path))
+}
 export function payrollReviewSourceHash(input: MonthlyPayrollWorkflowInput): string {
-  return reviewHash([input.salaryWorkbookPath,input.taxWorkbookPath,input.socialSecurityWorkbookPath].filter(Boolean).map(path => [path,createHash('sha256').update(readFileSync(path!)).digest('hex')]))
+  return reviewHash(payrollReviewPaths(input).map(path => [path, hashPayrollSourceSync(path)]))
+}
+export async function capturePayrollReviewSources(input: MonthlyPayrollWorkflowInput) {
+  const paths = payrollReviewPaths(input)
+  const digests = new Map<string, string>()
+  // Serial reads keep the memory bound small even if large files are selected together.
+  for (const path of paths) {
+    if (!digests.has(path)) digests.set(path, await hashPayrollSourceAsync(path))
+  }
+  return {
+    sourceHash: reviewHash(paths.map(path => [path, digests.get(path)])),
+    taxSourceSha: input.taxWorkbookPath ? digests.get(input.taxWorkbookPath) : undefined,
+    socialSourceSha: input.socialSecurityWorkbookPath ? digests.get(input.socialSecurityWorkbookPath) : undefined
+  }
 }
 
 export async function applyTaxAndRecomputeIntegratedActive(
@@ -397,7 +414,7 @@ async function applyTaxAndRecomputeIntegratedActiveExclusive(
   const request = reviewHash({taxByIdCard,options,backpayDeductionByIdCard,activeWriteBackPlan:review?.activeWriteBackPlan,input:review?{...review.input,payrollReviewToken:undefined}:undefined})
   const plan = reviewHash(statements.map(({sql,params,id,worksheetName})=>({sql,params:params.slice(0,-2),id,worksheetName})))
   if (review && reviewRequired) {
-    if (payrollReviewSourceHash(review.input)!==review.sourceHash) throw new Error('来源文件已变化，请重新预览')
+    if ((await capturePayrollReviewSources(review.input)).sourceHash!==review.sourceHash) throw new Error('来源文件已变化，请重新预览')
     if (target?.period && (target.period.year !== review.input.year || target.period.month !== review.input.month)) throw new Error('工资期间已变化，请重新预览')
     const draft = review.input.payrollReviewToken ? taxReviewDrafts.get(review.input.payrollReviewToken) : undefined
     if (review.input.payrollReviewToken && (!draft || draft.target!==target?.fingerprint || draft.source!==review.sourceHash || draft.request!==request || draft.plan!==plan)) throw new Error('来源、工资原值、单位、期间或预览已变化，请重新预览')
