@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { compileScript, parse } from '@vue/compiler-sfc'
 import ts from 'typescript'
 import * as Vue from 'vue'
+import * as previewCache from '../../src/renderer/src/archivePreviewCache'
 import type { Component } from 'vue'
 
 type HostNode = {
@@ -83,6 +84,7 @@ function compileArchivePage(): Component {
   const mod = { exports: {} as { default?: Component } }
   const fakeRequire = (id: string) => {
     if (id === 'vue') return Vue
+    if (id === '../archivePreviewCache') return previewCache
     if (id === 'element-plus') {
       return {
         ElMessage: { error: vi.fn(), warning: vi.fn(), success: vi.fn(), info: vi.fn() },
@@ -173,7 +175,8 @@ describe('ArchivePage.vue 挂载防白屏回归', () => {
     }
     app.mount(root)
     try {
-      await vi.waitFor(() => expect(api.viewOriginal).toHaveBeenCalledWith('file-p1'))
+      await vi.waitFor(() => expect(state).toHaveBeenCalledTimes(1))
+      expect(api.viewOriginal).not.toHaveBeenCalled()
       await click('问题汇总')
       const table = findNode(root, (n) => Boolean(n.props.onRowClick))!
       expect(table).toBeDefined()
@@ -195,6 +198,140 @@ describe('ArchivePage.vue 挂载防白屏回归', () => {
     } finally {
       app.unmount()
     }
+  })
+
+  it('中台请求未完成时先显示本地名册，初始读取只一轮且不预拉原图', async () => {
+    let finishHub!: (value: unknown) => void
+    const hub = new Promise(resolve => { finishHub = resolve })
+    const api = {
+      getOverview: vi.fn(async () => ({ unit: { unitId: 'u1' }, stats: {} })),
+      listBatches: vi.fn(async () => [{ batchId: 'batch', archiveYear: 2026, pageCount: 2, recognizedPageCount: 1 }]),
+      getWatcherStatus: vi.fn(async () => ({ processingCount: 0, recentLogs: [] })),
+      getOcrStatus: vi.fn(async () => ({ available: true })),
+      listTeachers: vi.fn(async () => []),
+      getHubStatus: vi.fn(() => hub),
+      getRosterTable: vi.fn(async () => ({ rosterTitle: '本地模拟名册', rowCount: 0, totalMonthlyDelta: 0, totalBackpayAmount: 0, rows: [] })),
+      listPages: vi.fn(async () => [{ pageId: 'p1' }]),
+      getBatchPublishState: vi.fn(async () => ({ batchId: 'batch', status: 'draft', issues: [] })),
+      getPageDetail: vi.fn(), getMaskLayout: vi.fn(), viewOriginal: vi.fn()
+    }
+    vi.stubGlobal('window', {
+      salaryApi: { payrollArchive: api }, localStorage: { getItem: () => null },
+      setInterval: () => 1, clearInterval: vi.fn()
+    })
+    const root = makeNode('root')
+    const app = renderer.createApp(compileArchivePage(), {
+      active: true, permissions: ['archive.view', 'archive.view_original']
+    })
+    app.component('el-dialog', { render: () => null })
+    app.component('el-table-column', { render: () => null })
+    app.component('el-dropdown', { render: () => null })
+    app.config.warnHandler = () => {}
+    app.mount(root)
+    try {
+      await vi.waitFor(() => expect(collectText(root)).toContain('本地模拟名册'))
+      expect(api.getOverview).toHaveBeenCalledTimes(1)
+      expect(api.getRosterTable).toHaveBeenCalledTimes(1)
+      expect(api.getHubStatus).toHaveBeenCalledTimes(1)
+      expect(api.getPageDetail).not.toHaveBeenCalled()
+      expect(api.getMaskLayout).not.toHaveBeenCalled()
+      expect(api.viewOriginal).not.toHaveBeenCalled()
+      expect(api.getRosterTable).toHaveBeenCalledWith({ year: 2026, changeType: 'all', batchId: undefined, keyword: undefined })
+    } finally { finishHub(null); app.unmount() }
+  })
+
+  it('原图读取未完成时撤销权限，迟到图片不能显示或进入缓存', async () => {
+    let finishImage!: (value: unknown) => void
+    const image = new Promise(resolve => { finishImage = resolve })
+    const row = { batchId: 'batch', batchTitle: '模拟批次', pageId: 'p1', pageNo: 1, rowId: 'r1', name: '模拟人员' }
+    const api = {
+      getOverview: vi.fn(async () => ({ unit: { unitId: 'u1' }, stats: {} })),
+      listBatches: vi.fn(async () => []),
+      getWatcherStatus: vi.fn(async () => ({ processingCount: 0, recentLogs: [] })),
+      getOcrStatus: vi.fn(async () => ({ available: true })),
+      listTeachers: vi.fn(async () => []), getHubStatus: vi.fn(async () => null),
+      getRosterTable: vi.fn(async () => ({ rosterTitle: '本地名册', rowCount: 1, totalMonthlyDelta: 0, totalBackpayAmount: 0, rows: [row] })),
+      getPageDetail: vi.fn(async () => ({ page: { pageId: 'p1', fileId: 'private-preview' }, layoutMeta: { turn: 0 }, rows: [] })),
+      getMaskLayout: vi.fn(async () => null), viewOriginal: vi.fn(() => image)
+    }
+    const decode = vi.fn()
+    vi.stubGlobal('Image', class {
+      onload?: () => void
+      set src(_value: string) { decode(); this.onload?.() }
+    })
+    vi.stubGlobal('window', {
+      salaryApi: { payrollArchive: api }, localStorage: { getItem: () => null },
+      setInterval: () => 1, clearInterval: vi.fn()
+    })
+    const permissions = Vue.ref(['archive.view', 'archive.view_original'])
+    const Component = compileArchivePage()
+    const root = makeNode('root')
+    const app = renderer.createApp({ render: () => Vue.h(Component, {active: true, permissions: permissions.value}) })
+    app.component('el-dialog', { setup(_, { attrs, slots }) { return () => attrs.modelValue ? Vue.h('section', [slots.default?.(), slots.footer?.()]) : null } })
+    app.component('el-table-column', { render: () => null })
+    app.component('el-dropdown', { render: () => null })
+    app.config.warnHandler = () => {}
+    app.mount(root)
+    try {
+      await vi.waitFor(() => expect(collectText(root)).toContain('本地名册'))
+      const table = findNode(root, n => Boolean(n.props.onRowClick))
+      expect(table).toBeDefined()
+      const clicking = (table!.props.onRowClick as (row: unknown) => Promise<void>)(row)
+      await vi.waitFor(() => expect(api.viewOriginal).toHaveBeenCalledWith('private-preview'))
+      permissions.value = ['archive.view']
+      await Vue.nextTick()
+      finishImage({ dataUrl: 'private-image' })
+      await clicking
+      await Vue.nextTick()
+      expect(decode).not.toHaveBeenCalled()
+      expect(findNode(root, n => n.type === 'img' && n.props.src === 'private-image')).toBeUndefined()
+    } finally { finishImage(null); app.unmount() }
+  })
+
+  it('快速翻页时迟到的前一页图片不能覆盖当前页', async () => {
+    let finishFirst!: (value: unknown) => void
+    const first = new Promise(resolve => { finishFirst = resolve })
+    const batch = { batchId: 'batch', archiveYear: 2026, pageCount: 2, recognizedPageCount: 1 }
+    const pages = [{ pageId: 'p1', pageNo: 1 }, { pageId: 'p2', pageNo: 2 }]
+    const api = {
+      getOverview: vi.fn(async () => ({ unit: { unitId: 'u1' }, stats: {} })),
+      listBatches: vi.fn(async () => [batch]),
+      getWatcherStatus: vi.fn(async () => ({ processingCount: 0, recentLogs: [] })),
+      getOcrStatus: vi.fn(async () => ({ available: true })),
+      listTeachers: vi.fn(async () => []), getHubStatus: vi.fn(async () => null),
+      getRosterTable: vi.fn(async () => null),
+      listPages: vi.fn(async () => pages),
+      getBatchPublishState: vi.fn(async () => ({ batchId: 'batch', status: 'draft', issues: [] })),
+      getPageDetail: vi.fn(async (id: string) => ({ page: { pageId: id, fileId: 'file-' + id }, layoutMeta: { turn: 0, bands: [], headings: [], xs: [] }, rows: [], runs: [] })),
+      getMaskLayout: vi.fn(async () => null),
+      viewOriginal: vi.fn((id: string) => id === 'file-p1' ? first : Promise.resolve({dataUrl: 'page-two'}))
+    }
+    vi.stubGlobal('window', {
+      salaryApi: { payrollArchive: api }, localStorage: { getItem: () => null },
+      setInterval: () => 1, clearInterval: vi.fn()
+    })
+    const root = makeNode('root')
+    const app = renderer.createApp(compileArchivePage(), { active: true, permissions: ['archive.view', 'archive.view_original'] })
+    app.component('el-dialog', { render: () => null })
+    app.component('el-table-column', { render: () => null })
+    app.component('el-dropdown', { render: () => null })
+    app.config.warnHandler = () => {}
+    app.mount(root)
+    try {
+      await vi.waitFor(() => expect(api.getBatchPublishState).toHaveBeenCalledTimes(1))
+      const group = findNode(root, n => Boolean(n.props['onUpdate:modelValue']) && collectText(n).includes('逐页原图核对'))
+      expect(group).toBeDefined()
+      ;(group!.props['onUpdate:modelValue'] as (val: string) => void)('pages')
+      await vi.waitFor(() => expect(api.viewOriginal).toHaveBeenCalledWith('file-p1'))
+      const pageTwo = findNode(root, n => !!n.props.onClick && collectText(n).includes('第 2 页'))
+      expect(pageTwo).toBeDefined()
+      await (pageTwo!.props.onClick as () => Promise<void>)()
+      await vi.waitFor(() => expect(findNode(root, n => n.type === 'img')?.props.src).toBe('page-two'))
+      finishFirst({dataUrl: 'late-page-one'})
+      await Promise.resolve()
+      await Vue.nextTick()
+      expect(findNode(root, n => n.type === 'img')?.props.src).toBe('page-two')
+    } finally { finishFirst(null); app.unmount() }
   })
 
   it('打开工资档案页时 setup 与初始挂载不抛 TDZ 异常且正常渲染顶栏', async () => {

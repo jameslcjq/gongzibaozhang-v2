@@ -174,6 +174,7 @@ type PayrollSubTab =
   | 'historySalary'
 const payrollSubTab = ref<PayrollSubTab>('monthly')
 const monthlyPayrollRefreshKey = ref(0)
+const archiveScopeRefreshKey = ref(0)
 const integratedPortalPageRef = ref<{
   resolveBudgetProjectCodesFromPortal: (unit?: BudgetProjectCodeTargetUnit) => Promise<BudgetProjectCodeResult>
   initializeSalaryData: () => Promise<IntegratedSalaryInitializationResult | null>
@@ -896,6 +897,7 @@ function buildTownshipNameIssueMessage(result: TownshipIdCardFillResult): string
 }
 
 async function onSettingsChanged() {
+  archiveScopeRefreshKey.value += 1
   await refreshImportWatcher()
   monthlyPayrollRefreshKey.value += 1
   await bootstrapLicense()
@@ -1181,6 +1183,7 @@ onUnmounted(() => {
         v-show="activeModuleKey === 'archive'"
         :active="activeModuleKey === 'archive'"
         :permissions="authSession.permissions"
+        :refresh-key="archiveScopeRefreshKey"
         @disable-entry="setArchiveEntryEnabled(false)"
         @archive-notices="updateArchiveNotices"
       />

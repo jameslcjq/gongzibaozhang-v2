@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { archivePreviewBytes, createArchivePreviewCache } from '../archivePreviewCache'
 import type { PermissionId } from '@shared/permissions'
 import type { ExcelImportLog } from '@shared/types'
 import type {
@@ -34,6 +35,7 @@ import type {
 const props = defineProps<{
   active: boolean
   permissions: PermissionId[]
+  refreshKey?: number
 }>()
 
 const emit = defineEmits<{
@@ -99,10 +101,21 @@ const slicePreview = ref<SlicePreviewState>({
   effectiveYm: '',
   monthlyDelta: null
 })
-const pageSliceCache = new Map<
+const pageSliceCache = createArchivePreviewCache<
   string,
   { fullPageUrl: string; img: HTMLImageElement; layout: ArchivePageWhitelistMaskLayout | null }
 >()
+let archiveScope = 0
+let previewCacheRevision = 0
+let rosterRequest = 0
+let batchRequest = 0
+let pageRequest = 0
+let personPreviewRequest = 0
+let personSearchRequest = 0
+let refreshRequest = 0
+let hubRequest = 0
+let hubProbe: Promise<void> | null = null
+let polling = false
 
 function inferClientBatchChangeType(
   changeType: ArchiveBatchChangeType | '' | undefined,
@@ -148,18 +161,27 @@ const rosterSelectableBatches = computed<ArchiveBatchSummary[]>(() =>
 )
 
 async function loadRosterTable(): Promise<void> {
+  if (!hasPerm('archive.view')) return
+  const scope = archiveScope
+  const request = ++rosterRequest
+  const input = {
+    year: rosterYear.value === 'all' ? null : rosterYear.value,
+    changeType: rosterChangeType.value,
+    batchId: rosterBatchId.value || undefined,
+    keyword: rosterKeyword.value.trim() || undefined
+  }
+  const current = () => request === rosterRequest && scope === archiveScope && hasPerm('archive.view') &&
+    input.year === (rosterYear.value === 'all' ? null : rosterYear.value) &&
+    input.changeType === rosterChangeType.value && input.batchId === (rosterBatchId.value || undefined) &&
+    input.keyword === (rosterKeyword.value.trim() || undefined)
   rosterLoading.value = true
   try {
-    rosterTable.value = await window.salaryApi.payrollArchive.getRosterTable({
-      year: rosterYear.value === 'all' ? null : rosterYear.value,
-      changeType: rosterChangeType.value,
-      batchId: rosterBatchId.value || undefined,
-      keyword: rosterKeyword.value.trim() || undefined
-    })
+    const result = await window.salaryApi.payrollArchive.getRosterTable(input)
+    if (current()) rosterTable.value = result
   } catch (error) {
-    ElMessage.error(error instanceof Error ? error.message : String(error))
+    if (current()) ElMessage.error(error instanceof Error ? error.message : String(error))
   } finally {
-    rosterLoading.value = false
+    if (request === rosterRequest) rosterLoading.value = false
   }
 }
 
@@ -201,6 +223,7 @@ async function jumpToArchiveRow(batchId: string, pageId: string, rowId: string):
   } else {
     await loadPageDetail(pageId)
   }
+  if (selectedBatchId.value !== batchId || selectedPageId.value !== pageId || !hasPerm('archive.view')) return
   activeRowId.value = rowId
   await nextTick()
   await renderWhitelistMaskCanvas()
@@ -300,6 +323,10 @@ async function openRowSlicePreview(row: SliceSource): Promise<void> {
     monthlyDelta: row.monthlyDelta ?? null
   }
   const previewState = slicePreview.value
+  const scope = archiveScope
+  const cacheRevision = previewCacheRevision
+  const current = () => scope === archiveScope && slicePreview.value === previewState &&
+    previewState.visible && canViewOriginal.value
   try {
     let cached = pageSliceCache.get(row.pageId)
     if (row.issue && (!row.rowId || !cached?.layout?.rowBoxes[row.rowId])) cached = undefined
@@ -311,20 +338,20 @@ async function openRowSlicePreview(row: SliceSource): Promise<void> {
       if (!detail.page.fileId) {
         throw new Error('该页缺少原件图片文件')
       }
-      if (slicePreview.value !== previewState || !previewState.visible || !canViewOriginal.value) return
+      if (!current()) return
       const preview = await window.salaryApi.payrollArchive.viewOriginal(detail.page.fileId)
+      if (!current()) return
       const turn = (detail.layoutMeta?.turn ?? detail.orientationReview?.turn ?? 0) as 0 | 1 | 2 | 3
       const fullPageUrl = await buildOrientedImageDataUrl(preview.dataUrl, turn)
+      if (!current()) return
       const img = await loadImage(fullPageUrl)
       cached = { fullPageUrl, img, layout }
-      if (previewState !== slicePreview.value || !previewState.visible || !canViewOriginal.value) return
-      if (pageSliceCache.size >= 16) {
-        const firstKey = pageSliceCache.keys().next().value
-        if (firstKey) pageSliceCache.delete(firstKey)
+      if (!current()) return
+      if (cacheRevision === previewCacheRevision) {
+        pageSliceCache.set(row.pageId, cached, archivePreviewBytes(fullPageUrl, img.naturalWidth || layout?.width || 0, img.naturalHeight || layout?.height || 0, layout))
       }
-      pageSliceCache.set(row.pageId, cached)
     }
-    if (slicePreview.value !== previewState || !previewState.visible) return
+    if (!current()) return
     let sliceUrl = ''
     if (row.rowId) {
       try {
@@ -337,9 +364,9 @@ async function openRowSlicePreview(row: SliceSource): Promise<void> {
     previewState.sliceUrl = sliceUrl || cached.fullPageUrl
     previewState.showFullPage = !sliceUrl
   } catch (error) {
-    previewState.error = error instanceof Error ? error.message : String(error)
+    if (current()) previewState.error = error instanceof Error ? error.message : String(error)
   } finally {
-    previewState.loading = false
+    if (current()) previewState.loading = false
   }
 }
 
@@ -349,10 +376,15 @@ async function searchPersonArchiveAction(): Promise<void> {
     ElMessage.info('请输入姓名、人员编号或身份证后 4 位')
     return
   }
+  const scope = archiveScope
+  const request = ++personSearchRequest
+  personPreviewRequest += 1
+  personPreviewLoading.value = false
   personSearchLoading.value = true
   personSearchExecuted.value = true
   try {
     const res = await window.salaryApi.payrollArchive.searchPersonRecords(q)
+    if (scope !== archiveScope || request !== personSearchRequest || !hasPerm('archive.view')) return
     personRecords.value = res.records
     if (res.records.length > 0) {
       await selectPersonArchiveRecord(res.records[0])
@@ -361,15 +393,19 @@ async function searchPersonArchiveAction(): Promise<void> {
       personPreviewUrl.value = ''
     }
   } catch (error) {
-    ElMessage.error(error instanceof Error ? error.message : String(error))
+    if (scope === archiveScope && request === personSearchRequest) ElMessage.error(error instanceof Error ? error.message : String(error))
   } finally {
-    personSearchLoading.value = false
+    if (request === personSearchRequest) personSearchLoading.value = false
   }
 }
 
 async function selectPersonArchiveRecord(rec: ArchivePersonRecordItem): Promise<void> {
+  const scope = archiveScope
+  const request = ++personPreviewRequest
+  const current = () => scope === archiveScope && request === personPreviewRequest && canViewOriginal.value
   activePersonRecord.value = rec
   personPreviewUrl.value = ''
+  personPreviewLoading.value = false
   if (!canViewOriginal.value || !rec.fileId) return
   personPreviewLoading.value = true
   try {
@@ -377,12 +413,14 @@ async function selectPersonArchiveRecord(rec: ArchivePersonRecordItem): Promise<
       window.salaryApi.payrollArchive.getPageDetail(rec.pageId),
       window.salaryApi.payrollArchive.viewOriginal(rec.fileId)
     ])
+    if (!current()) return
     const turn = (detail.layoutMeta?.turn ?? 0) as 0 | 1 | 2 | 3
-    personPreviewUrl.value = await buildOrientedImageDataUrl(preview.dataUrl, turn)
+    const url = await buildOrientedImageDataUrl(preview.dataUrl, turn)
+    if (current()) personPreviewUrl.value = url
   } catch (error) {
-    ElMessage.warning(error instanceof Error ? error.message : String(error))
+    if (current()) ElMessage.warning(error instanceof Error ? error.message : String(error))
   } finally {
-    personPreviewLoading.value = false
+    if (request === personPreviewRequest) personPreviewLoading.value = false
   }
 }
 
@@ -393,6 +431,8 @@ function openArchiveMainTab(): void {
       rosterYear.value = availableAllYears.value[0]
     }
     void loadRosterTable()
+  } else if (selectedBatchId.value) {
+    void loadBatch(selectedBatchId.value)
   }
 }
 
@@ -403,9 +443,9 @@ function switchArchiveViewMode(mode: 'roster' | 'pages'): void {
       rosterYear.value = availableAllYears.value[0]
     }
     void loadRosterTable()
-  } else if (!selectedBatchId.value && batches.value.length > 0) {
-    const first = pendingBatches.value[0] ?? batches.value[0]
-    if (first) void loadBatch(first.batchId)
+  } else {
+    const batchId = selectedBatchId.value || (pendingBatches.value[0] ?? batches.value[0])?.batchId
+    if (batchId) void loadBatch(batchId)
   }
 }
 
@@ -499,6 +539,8 @@ const currentBatchIsCompleted = computed<boolean>(() =>
 )
 
 function clearSelectedBatch(): void {
+  batchRequest += 1
+  pageRequest += 1
   selectedBatchId.value = ''
   batchPublishState.value = null
   batchDirtySincePublish.value = false
@@ -508,6 +550,7 @@ function clearSelectedBatch(): void {
   maskLayout.value = null
   originalPreview.value = null
   orientedOriginalUrl.value = ''
+  originalLoading.value = false
 }
 
 const archiveStatusNotices = computed<ExcelImportLog[]>(() => {
@@ -963,10 +1006,14 @@ async function renderWhitelistMaskCanvas(): Promise<void> {
   const srcUrl = orientedOriginalUrl.value
   const layout = maskLayout.value
   const row = activeRow.value
-  if (!canvas || !srcUrl || !layout) return
+  if (!canvas || !srcUrl || !layout || !canViewOriginal.value) return
+  const scope = archiveScope
+  const request = pageRequest
 
   try {
     const img = await loadImage(srcUrl)
+    if (scope !== archiveScope || request !== pageRequest || !canViewOriginal.value ||
+        maskCanvasRef.value !== canvas || orientedOriginalUrl.value !== srcUrl || maskLayout.value !== layout || activeRow.value !== row) return
     const imgW = img.naturalWidth || layout.width
     const imgH = img.naturalHeight || layout.height
     if (imgW <= 0 || imgH <= 0) return
@@ -1054,47 +1101,119 @@ async function renderWhitelistMaskCanvas(): Promise<void> {
   }
 }
 
+function refreshHubStatusInBackground(): void {
+  if (hubProbe || !hasPerm('archive.view')) return
+  const scope = archiveScope
+  const request = ++hubRequest
+  const promise = Promise.resolve().then(() => window.salaryApi.payrollArchive.getHubStatus(true))
+    .then(info => {
+      if (info && scope === archiveScope && request === hubRequest && hasPerm('archive.view')) hubStatus.value = info
+    })
+    .catch(() => undefined)
+  hubProbe = promise
+  void promise.finally(() => { if (hubProbe === promise) hubProbe = null })
+}
+
+function clearArchiveSensitiveState(): void {
+  archiveScope += 1
+  rosterRequest += 1
+  personPreviewRequest += 1
+  personSearchRequest += 1
+  hubRequest += 1
+  hubProbe = null
+  previewCacheRevision += 1
+  pageSliceCache.clear()
+  rosterLoading.value = false
+  rosterTable.value = null
+  rosterExportResult.value = null
+  personSearchLoading.value = false
+  personRecords.value = []
+  activePersonRecord.value = null
+  personPreviewUrl.value = ''
+  personPreviewLoading.value = false
+  slicePreview.value = { visible: false, loading: false, showFullPage: false, error: '', sliceUrl: '', fullPageUrl: '',
+    batchId: '', batchTitle: '', pageId: '', pageNo: 0, rowId: '', name: '', personCode: '', effectiveYm: '', monthlyDelta: null }
+  fixDialogVisible.value = false
+  fixTargetRow.value = null
+  fixPageId.value = ''
+  fixCells.value = []
+  fixHeadings.value = []
+  assignDialogVisible.value = false
+  assignTargetRow.value = null
+  historyDialogVisible.value = false
+  historyMatchReport.value = null
+  activeRowId.value = ''
+  maskPreviewError.value = ''
+  originalZoomOpen.value = false
+  hubStatus.value = null
+  overview.value = null
+  batches.value = []
+  teachers.value = []
+  clearSelectedBatch()
+}
+
 async function refreshAll(): Promise<void> {
+  if (!hasPerm('archive.view')) return
+  const request = ++refreshRequest
+  let scope = archiveScope
+  const current = () => request === refreshRequest && scope === archiveScope && hasPerm('archive.view')
   loading.value = true
+  // Network probe is status-only; publishing actions still perform their own fresh check.
+  refreshHubStatusInBackground()
   try {
-    const [ov, batchList, wStatus, engineStatus, teacherList, hubInfo] = await Promise.all([
+    const [ov, batchList] = await Promise.all([
       window.salaryApi.payrollArchive.getOverview(),
-      window.salaryApi.payrollArchive.listBatches(),
-      window.salaryApi.payrollArchive.getWatcherStatus(),
-      window.salaryApi.payrollArchive.getOcrStatus(),
-      window.salaryApi.payrollArchive.listTeachers(),
-      window.salaryApi.payrollArchive.getHubStatus(true).catch(() => null)
+      window.salaryApi.payrollArchive.listBatches()
     ])
+    if (!current()) return
+    if (overview.value?.unit?.unitId && overview.value.unit.unitId !== ov.unit?.unitId) {
+      clearArchiveSensitiveState()
+      scope = archiveScope
+      refreshHubStatusInBackground()
+    }
+    // A full refresh may follow imports or OCR changes; do not retain old layouts.
+    previewCacheRevision += 1
+    pageSliceCache.clear()
     overview.value = ov
     batches.value = batchList
-    watcherStatus.value = wStatus
-    ocrStatus.value = engineStatus
-    teachers.value = teacherList
-    if (hubInfo) hubStatus.value = hubInfo
-
-    if (selectedBatchId.value && batchList.some((b) => b.batchId === selectedBatchId.value)) {
-      await loadBatch(selectedBatchId.value)
-    } else if (pendingBatches.value.length > 0) {
-      selectedBatchId.value = pendingBatches.value[0].batchId
-      await loadBatch(pendingBatches.value[0].batchId)
-    } else {
-      clearSelectedBatch()
-    }
 
     if (rosterYear.value === 'all' && availableAllYears.value.length > 0) {
       rosterYear.value = availableAllYears.value[0]
     }
-    if (activeTab.value === 'workspace' && archiveViewMode.value === 'roster') {
-      void loadRosterTable()
+    const roster = activeTab.value === 'workspace' && archiveViewMode.value === 'roster'
+      ? loadRosterTable() : Promise.resolve()
+    // Queue ancillary IPC after the local roster. Failure of status checks cannot hide the roster.
+    const auxiliary = Promise.allSettled([
+      window.salaryApi.payrollArchive.getWatcherStatus(),
+      window.salaryApi.payrollArchive.getOcrStatus(),
+      window.salaryApi.payrollArchive.listTeachers()
+    ]).then(([watcher, engine, teacherList]) => {
+      if (!current()) return
+      if (watcher.status === 'fulfilled') watcherStatus.value = watcher.value
+      if (engine.status === 'fulfilled') ocrStatus.value = engine.value
+      if (teacherList.status === 'fulfilled') teachers.value = teacherList.value
+    })
+    // Keep selected batch page metadata and publish/issue counts for auto-upload and
+    // the issue list. The expensive original image is only fetched in the page view.
+    if (selectedBatchId.value && batchList.some((b) => b.batchId === selectedBatchId.value)) {
+      await loadBatch(selectedBatchId.value)
+    } else if (pendingBatches.value.length > 0) {
+      await loadBatch(pendingBatches.value[0].batchId)
+    } else {
+      clearSelectedBatch()
     }
+    await Promise.all([roster, auxiliary])
   } catch (error) {
-    ElMessage.error(error instanceof Error ? error.message : String(error))
+    if (current()) ElMessage.error(error instanceof Error ? error.message : String(error))
   } finally {
-    loading.value = false
+    if (request === refreshRequest) loading.value = false
   }
 }
 
 async function refreshWatcherOnly(): Promise<void> {
+  if (polling || loading.value || !hasPerm('archive.view')) return
+  polling = true
+  const scope = archiveScope
   try {
     const prevCount = overview.value?.stats.pages ?? 0
     const prevRows = overview.value?.stats.rows ?? 0
@@ -1105,9 +1224,11 @@ async function refreshWatcherOnly(): Promise<void> {
       window.salaryApi.payrollArchive.getWatcherStatus(),
       window.salaryApi.payrollArchive.getOverview()
     ])
+    if (scope !== archiveScope || !hasPerm('archive.view')) return
     watcherStatus.value = wStatus
     if (ov.stats.pages !== prevCount || ov.stats.rows !== prevRows || (wasProcessing && !wStatus.processingCount)) {
       await refreshAll()
+      if (scope !== archiveScope || !hasPerm('archive.view')) return
       if (autoUploadAfterOcr.value && !publishBusy.value && !autoUploading.value && !ocrRunning.value && !batchOcrRunning.value) {
         if (selectedBatchId.value) {
           const newlyRecognizedIds = pages.value
@@ -1132,40 +1253,67 @@ async function refreshWatcherOnly(): Promise<void> {
     }
   } catch {
     // 后台轮询静默忽略
-  }
+  } finally { polling = false }
 }
 
 async function loadBatch(batchId: string): Promise<void> {
+  if (!batchId || !hasPerm('archive.view')) return
+  const scope = archiveScope
+  const request = ++batchRequest
   if (selectedBatchId.value !== batchId) {
     batchDirtySincePublish.value = false
+    pages.value = []
+    batchPublishState.value = null
+    pageRequest += 1
+    pageDetail.value = null
+    maskLayout.value = null
+    originalPreview.value = null
+    orientedOriginalUrl.value = ''
+    originalLoading.value = false
   }
   selectedBatchId.value = batchId
   const [pageList, pubState] = await Promise.all([
     window.salaryApi.payrollArchive.listPages(batchId),
     window.salaryApi.payrollArchive.getBatchPublishState(batchId)
   ])
+  if (scope !== archiveScope || request !== batchRequest || selectedBatchId.value !== batchId || !hasPerm('archive.view')) return
   pages.value = pageList
   batchPublishState.value = pubState
 
-  if (selectedPageId.value && pageList.some((p) => p.pageId === selectedPageId.value)) {
-    await loadPageDetail(selectedPageId.value)
-  } else if (pageList.length > 0) {
-    await loadPageDetail(pageList[0].pageId)
+  const pageId = pageList.some(p => p.pageId === selectedPageId.value) ? selectedPageId.value : pageList[0]?.pageId ?? ''
+  selectedPageId.value = pageId
+  if (pageId && activeTab.value === 'workspace' && archiveViewMode.value === 'pages') {
+    await loadPageDetail(pageId)
   } else {
-    selectedPageId.value = ''
+    pageRequest += 1
     pageDetail.value = null
     maskLayout.value = null
     originalPreview.value = null
     orientedOriginalUrl.value = ''
+    originalLoading.value = false
   }
 }
 
 async function loadPageDetail(pageId: string): Promise<void> {
+  if (!pageId || !hasPerm('archive.view')) return
+  const request = ++pageRequest
+  const scope = archiveScope
+  const batchId = selectedBatchId.value
+  const current = () => request === pageRequest && scope === archiveScope && selectedPageId.value === pageId &&
+    selectedBatchId.value === batchId && hasPerm('archive.view')
+  if (selectedPageId.value !== pageId || pageDetail.value?.page.pageId !== pageId) {
+    pageDetail.value = null
+    maskLayout.value = null
+    originalPreview.value = null
+    orientedOriginalUrl.value = ''
+    originalLoading.value = false
+  }
   selectedPageId.value = pageId
   const [detail, layout] = await Promise.all([
     window.salaryApi.payrollArchive.getPageDetail(pageId),
     window.salaryApi.payrollArchive.getMaskLayout(pageId)
   ])
+  if (!current() || detail.page.pageId !== pageId) return
   pageDetail.value = detail
   maskLayout.value = layout
 
@@ -1184,33 +1332,43 @@ async function loadPageDetail(pageId: string): Promise<void> {
   previewTurn.value = initialTurn
 
   if (canViewOriginal.value && detail.page.fileId) {
-    await loadOriginalImage(detail.page.fileId, initialTurn)
+    await loadOriginalImage(detail.page.fileId, initialTurn, request, current)
   } else {
     originalPreview.value = null
     orientedOriginalUrl.value = ''
+    originalLoading.value = false
   }
+  if (!current()) return
   await nextTick()
-  await renderWhitelistMaskCanvas()
+  if (current()) await renderWhitelistMaskCanvas()
 }
 
-async function loadOriginalImage(fileId: string, turn: 0 | 1 | 2 | 3): Promise<void> {
+async function loadOriginalImage(fileId: string, turn: 0 | 1 | 2 | 3, request: number, current: () => boolean): Promise<void> {
   originalLoading.value = true
   try {
     const preview = await window.salaryApi.payrollArchive.viewOriginal(fileId)
+    if (!current() || !canViewOriginal.value) return
+    const url = await buildOrientedImageDataUrl(preview.dataUrl, turn)
+    if (!current() || !canViewOriginal.value) return
     originalPreview.value = preview
     previewTurn.value = turn
-    orientedOriginalUrl.value = await buildOrientedImageDataUrl(preview.dataUrl, turn)
+    orientedOriginalUrl.value = url
   } catch (error) {
-    originalPreview.value = null
-    orientedOriginalUrl.value = ''
-    ElMessage.warning(error instanceof Error ? error.message : String(error))
+    if (current() && canViewOriginal.value) {
+      originalPreview.value = null
+      orientedOriginalUrl.value = ''
+      ElMessage.warning(error instanceof Error ? error.message : String(error))
+    }
   } finally {
-    originalLoading.value = false
+    if (request === pageRequest) originalLoading.value = false
   }
 }
 
 async function rotatePreview(delta: 1 | 3): Promise<void> {
   if (!originalPreview.value || rotatingPreview.value) return
+  const scope = archiveScope
+  const request = pageRequest
+  const image = originalPreview.value
   const nextTurn = ((previewTurn.value + delta) % 4) as 0 | 1 | 2 | 3
   rotatingPreview.value = true
   try {
@@ -1218,7 +1376,8 @@ async function rotatePreview(delta: 1 | 3): Promise<void> {
     if (previewMode.value === 'mask') {
       previewMode.value = 'original'
     }
-    orientedOriginalUrl.value = await buildOrientedImageDataUrl(originalPreview.value.dataUrl, nextTurn)
+    const url = await buildOrientedImageDataUrl(image.dataUrl, nextTurn)
+    if (scope === archiveScope && request === pageRequest && canViewOriginal.value && originalPreview.value === image) orientedOriginalUrl.value = url
   } catch (error) {
     ElMessage.warning(error instanceof Error ? error.message : String(error))
   } finally {
@@ -1328,6 +1487,7 @@ async function runPageOcrNow(explicitTurn?: 0 | 1 | 2 | 3): Promise<void> {
       targetPageId,
       forcedTurn !== undefined ? { forcedTurn } : undefined
     )
+    previewCacheRevision += 1
     pageSliceCache.delete(targetPageId)
     markEditedIfPublished()
     ElMessage.success(
@@ -1355,6 +1515,7 @@ async function runBatchOcr(onlyUnprocessed = true): Promise<void> {
       onlyUnprocessed
     })
     lastBatchOcrResult.value = res
+    previewCacheRevision += 1
     for (const item of res.items) {
       if (item.status === 'succeeded') pageSliceCache.delete(item.pageId)
     }
@@ -1696,6 +1857,7 @@ async function openHistoryLookup(row: ArchiveRowDetail): Promise<void> {
 
 async function openHubDialog(): Promise<void> {
   hubDialogVisible.value = true
+  hubRequest += 1
   try {
     const st = await window.salaryApi.payrollArchive.getHubStatus(true)
     hubStatus.value = st
@@ -1707,6 +1869,7 @@ async function openHubDialog(): Promise<void> {
 
 async function connectHubByLicenseAction(): Promise<void> {
   hubConnecting.value = true
+  hubRequest += 1
   try {
     const st = await window.salaryApi.payrollArchive.connectHubByLicense(
       String(hubFinanceCodeInput.value ?? '').trim() || undefined
@@ -1742,6 +1905,7 @@ async function syncCurrentBatchToHub(
   if (!batchId) {
     return { synced: false, created: 0, updated: 0, skipped: 0, failed: 0, unmappedNames: [], errors: [] }
   }
+  hubRequest += 1
   const st = await window.salaryApi.payrollArchive.getHubStatus(true).catch(() => hubStatus.value)
   if (st) hubStatus.value = st
   if (!st || !st.loggedIn) {
@@ -2059,6 +2223,7 @@ async function runOcrForIssuePage(issue: ArchiveBatchIssueItem): Promise<void> {
   issueActionBusy.value = true
   try {
     const res = await window.salaryApi.payrollArchive.runPageOcr(issue.pageId)
+    previewCacheRevision += 1
     pageSliceCache.delete(issue.pageId)
     markEditedIfPublished()
     ElMessage.success(`第 ${issue.pageNo} 页识别完成：${res.rowCount} 行`)
@@ -2224,10 +2389,15 @@ onMounted(() => {
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
     window.addEventListener(ARCHIVE_AUTO_UPLOAD_EVENT, onExternalAutoUploadSettingChanged)
   }
-  if (props.active) void refreshAll()
+})
+
+watch([() => [...props.permissions].sort().join('|'), () => props.refreshKey], () => {
+  clearArchiveSensitiveState()
+  if (props.active && hasPerm('archive.view')) void refreshAll()
 })
 
 onBeforeUnmount(() => {
+  clearArchiveSensitiveState()
   if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
     window.removeEventListener(ARCHIVE_AUTO_UPLOAD_EVENT, onExternalAutoUploadSettingChanged)
   }
