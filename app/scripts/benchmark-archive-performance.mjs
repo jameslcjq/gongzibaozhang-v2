@@ -77,9 +77,13 @@ async function measure(mode, cache, mmap) {
   delay.enable()
   let db
   try {
-    if (mode === 'warm') db = open(cache, mmap)
+    if (mode !== 'reopen') db = open(cache, mmap)
     for (let n = 0; n < samples; n++) {
       if (mode === 'reopen') db = open(cache, mmap)
+      if (mode === 'audit') {
+        db.prepare(`INSERT INTO archive_activity(unit_id,activity_id,action,actor,target_type,target_id,basis_ref,detail_json)
+          VALUES('synthetic-a',?,'view_original','tester','file','1-1','test','{}')`).run('test-' + n)
+      }
       sqlCount = 0
       const start = performance.now()
       const list = listArchiveBatches(db, 'synthetic-a')
@@ -115,6 +119,7 @@ try {
     }
   }
   results.push(await measure('reopen', 8000, 0))
+  results.push(await measure('audit', 8000, 0))
   const versionDb = new Sqlite(':memory:')
   const sqlite = versionDb.prepare('SELECT sqlite_version() AS version').get().version
   versionDb.close()
