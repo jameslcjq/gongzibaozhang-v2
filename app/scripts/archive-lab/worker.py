@@ -1,4 +1,5 @@
-"""Single-use worker. No database, paths or image output in the protocol."""
+"""Offline OCR worker: legacy single-use or bounded serial JSON-lines protocol."""
+import base64
 import cv2 as cv
 import hashlib
 import io
@@ -127,59 +128,111 @@ digest = hashlib.sha256(source).hexdigest()
 if digest != "041cda8e4f2c40179aa47b48038473a0aca2d8a76a82afad7c5092ceb72fe083":
     raise ValueError("M5 version mismatch")
 
-forced_turn = _parse_forced_turn_arg(sys.argv)
-
 sys.path.insert(0, str(Path(__file__).parent))
 import core
-data = sys.stdin.buffer.read(12 * 1024 * 1024 + 1)
-if len(data) > 12 * 1024 * 1024:
-    raise ValueError("too large")
-with Image.open(io.BytesIO(data)) as image:
-    w, h = image.size
-    if (image.format not in ("JPEG", "PNG") or getattr(image, "n_frames", 1) != 1
-            or w*h > 24000000 or min(w, h) < 64 or max(w, h) > 5*min(w, h)):
-        raise ValueError("unsupported")
-    image.verify()
-
 import grid_adapter
+
 changes = grid_adapter.attach(core)
-if forced_turn is not None:
-    im, turn, xs, bands, rows, notes, meta = _parse_at_turn(core, data, forced_turn)
-    if id(xs) in changes and rows:
-        notes = ["竖线重检，请复核列位 " + note for note in notes]
-else:
-    meta = {}
-    im, turn, xs, bands, rows, notes = core.parse(io.BytesIO(data), metadata=meta)
-    if id(xs) in changes and rows:
-        notes = ["竖线重检，请复核列位 " + note for note in notes]
-    best = (im, turn, xs, bands, rows, notes, meta)
-    best_good, best_rank = _evaluate_roster_rows(xs, rows)
-    if not best_good:
-        for delta in (2, 1, 3):
-            cand_turn = (int(turn) + delta) % 4
-            cand = _parse_at_turn(core, data, cand_turn)
-            c_im, c_turn, c_xs, c_bands, c_rows, c_notes, c_meta = cand
-            if id(c_xs) in changes and c_rows:
-                c_notes = ["竖线重检，请复核列位 " + note for note in c_notes]
-                cand = (c_im, c_turn, c_xs, c_bands, c_rows, c_notes, c_meta)
-            c_good, c_rank = _evaluate_roster_rows(c_xs, c_rows)
-            if c_rank > best_rank:
-                best = cand
-                best_rank = c_rank
-            if c_good:
-                break
-        im, turn, xs, bands, rows, notes, meta = best
-if not rows:
-    raise ValueError("no text")
-result = dict(v=1, job=sys.argv[1], sha=hashlib.sha256(data).hexdigest(),
-              engine=digest, turn=int(turn), angle=float(meta.get("deskew", 0)),
-              width=im.shape[1], height=im.shape[0], xs=list(map(int, xs)),
-              bands=[[int(a), int(b)] for a, b in bands],
-              headings=core.headers(len(xs)-1, xs) if xs else ["文本待核"],
-              rows=rows, warnings=[(note + " " + core.validate(row, xs)).strip()
-                                   if xs else note for row, note in zip(rows, notes)])
-sys.stdout.buffer.write(json.dumps(result, ensure_ascii=False, allow_nan=False).encode())
 
 
+def recognize(data, job, forced_turn):
+    if len(data) > 12 * 1024 * 1024:
+        raise ValueError("too large")
+    with Image.open(io.BytesIO(data)) as image:
+        w, h = image.size
+        if (image.format not in ("JPEG", "PNG") or getattr(image, "n_frames", 1) != 1
+                or w*h > 24000000 or min(w, h) < 64 or max(w, h) > 5*min(w, h)):
+            raise ValueError("unsupported")
+        image.verify()
+
+    changes.clear()
+    if forced_turn is not None:
+        im, turn, xs, bands, rows, notes, meta = _parse_at_turn(core, data, forced_turn)
+        if id(xs) in changes and rows:
+            notes = ["竖线重检，请复核列位 " + note for note in notes]
+    else:
+        meta = {}
+        im, turn, xs, bands, rows, notes = core.parse(io.BytesIO(data), metadata=meta)
+        if id(xs) in changes and rows:
+            notes = ["竖线重检，请复核列位 " + note for note in notes]
+        best = (im, turn, xs, bands, rows, notes, meta)
+        best_good, best_rank = _evaluate_roster_rows(xs, rows)
+        if not best_good:
+            for delta in (2, 1, 3):
+                cand_turn = (int(turn) + delta) % 4
+                cand = _parse_at_turn(core, data, cand_turn)
+                c_im, c_turn, c_xs, c_bands, c_rows, c_notes, c_meta = cand
+                if id(c_xs) in changes and c_rows:
+                    c_notes = ["竖线重检，请复核列位 " + note for note in c_notes]
+                    cand = (c_im, c_turn, c_xs, c_bands, c_rows, c_notes, c_meta)
+                c_good, c_rank = _evaluate_roster_rows(c_xs, c_rows)
+                if c_rank > best_rank:
+                    best = cand
+                    best_rank = c_rank
+                if c_good:
+                    break
+            im, turn, xs, bands, rows, notes, meta = best
+    if not rows:
+        raise ValueError("no text")
+    result = dict(v=1, job=job, sha=hashlib.sha256(data).hexdigest(),
+                  engine=digest, turn=int(turn), angle=float(meta.get("deskew", 0)),
+                  width=im.shape[1], height=im.shape[0], xs=list(map(int, xs)),
+                  bands=[[int(a), int(b)] for a, b in bands],
+                  headings=core.headers(len(xs)-1, xs) if xs else ["文本待核"],
+                  rows=rows, warnings=[(note + " " + core.validate(row, xs)).strip()
+                                       if xs else note for row, note in zip(rows, notes)])
+    return result
 
 
+MAX_IMAGE_BYTES = 12 * 1024 * 1024
+MAX_REQUEST_LINE = 16 * 1024 * 1024 + 4096
+MAX_RESULT_BYTES = 2 * 1024 * 1024
+
+
+def write_frame(result):
+    message = json.dumps(result, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    if len(message) > MAX_RESULT_BYTES:
+        raise ValueError("result too large")
+    sys.stdout.buffer.write(message + b"\n")
+    sys.stdout.buffer.flush()
+
+
+def serve():
+    # No paths, database or identity are accepted. The worker is strictly serial;
+    # core's lazy OCR engine is shared but per-image grid/rotation state resets.
+    write_frame({"v": 1, "mode": "persistent", "engine": digest})
+    while True:
+        line = sys.stdin.buffer.readline(MAX_REQUEST_LINE + 1)
+        if not line:
+            return
+        if len(line) > MAX_REQUEST_LINE or not line.endswith(b"\n"):
+            raise ValueError("request too large or incomplete")
+        request = json.loads(line)
+        job = request.get("job")
+        request_id = request.get("requestId")
+        turn = request.get("turn")
+        encoded = request.get("image")
+        if (not isinstance(job, str) or not 0 < len(job) <= 128
+                or not isinstance(request_id, str) or not 0 < len(request_id) <= 128
+                or (turn is not None and (type(turn) is not int or turn not in (0, 1, 2, 3)))
+                or not isinstance(encoded, str) or len(encoded) > 16 * 1024 * 1024):
+            raise ValueError("invalid request")
+        data = base64.b64decode(encoded, validate=True)
+        if not data or len(data) > MAX_IMAGE_BYTES:
+            raise ValueError("invalid image length")
+        result = recognize(data, job, turn)
+        result["requestId"] = request_id
+        write_frame(result)
+        del result
+        # Do not keep the previous original/encoded request in the worker loop.
+        del data, encoded, request, line
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 2 and sys.argv[1] == "--serve":
+        serve()
+    else:
+        forced_turn = _parse_forced_turn_arg(sys.argv)
+        data = sys.stdin.buffer.read(MAX_IMAGE_BYTES + 1)
+        result = recognize(data, sys.argv[1], forced_turn)
+        sys.stdout.buffer.write(json.dumps(result, ensure_ascii=False, allow_nan=False).encode("utf-8"))

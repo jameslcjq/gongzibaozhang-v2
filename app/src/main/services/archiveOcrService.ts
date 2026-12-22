@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync, statSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import type { Database } from 'better-sqlite3'
 import type {
@@ -13,6 +13,7 @@ import type {
 import { ARCHIVE_MAX_ORIGINAL_BYTES, readArchiveOriginal } from './archiveStorage'
 import { cacheOrientedArchivePage, recordArchiveOcrRun } from './archiveService'
 import { detectSuspectedVoidRowIndices } from './archiveStrikethrough'
+import { ArchiveOcrPersistentWorker } from './archiveOcrPersistentWorker'
 
 export const ARCHIVE_OCR_EXPECTED_ENGINE_SHA256 =
   '041cda8e4f2c40179aa47b48038473a0aca2d8a76a82afad7c5092ceb72fe083'
@@ -43,6 +44,8 @@ export type ArchiveOcrRuntimeConfig = {
   workerPath?: string
   runtimeSource: 'env' | 'packaged' | 'dev-venv'
   expectedEngineSha256?: string
+  /** Enabled only for an explicitly verified runtime or a packaged binary with parity-test marker. */
+  persistentProtocol?: boolean
 }
 
 const activeOcrJobs = new Map<string, { controller: AbortController; child?: ChildProcess }>()
@@ -117,13 +120,54 @@ export function validateArchiveOcrPayload(
 }
 
 /** 探测本机可用的离线 OCR 运行时（环境变量 > 随主包内置可执行/Python > 开发环境 venv）。 */
+const verifiedPersistentExecutables = new Map<string, { stamp: string; verified: boolean }>()
+
+function supportsPackagedPersistentProtocol(exe: string): boolean {
+  const marker = join(dirname(exe), 'persistent-v1.json')
+  const adapter = join(dirname(exe), 'grid_adapter.py')
+  try {
+    const e = statSync(exe), m = statSync(marker), a = statSync(adapter)
+    const stamp = `${e.size}:${e.mtimeMs}:${m.size}:${m.mtimeMs}:${a.size}:${a.mtimeMs}`
+    const previous = verifiedPersistentExecutables.get(exe)
+    if (previous?.stamp === stamp) return previous.verified
+    const info = JSON.parse(readFileSync(marker, 'utf8')) as { protocol?: string; engineSha256?: string; executableSha256?: string; gridAdapterSha256?: string }
+    const verified = info.protocol === 'jsonl-v1' && info.engineSha256 === ARCHIVE_OCR_EXPECTED_ENGINE_SHA256 &&
+      info.executableSha256 === createHash('sha256').update(readFileSync(exe)).digest('hex') &&
+      info.gridAdapterSha256 === createHash('sha256').update(readFileSync(adapter)).digest('hex')
+    verifiedPersistentExecutables.set(exe, { stamp, verified })
+    return verified
+  } catch { return false }
+}
+
+const persistentWorkers = new Map<string, ArchiveOcrPersistentWorker<ArchiveOcrWorkerPayload>>()
+
+export function closeArchiveOcrPersistentWorkers(): void {
+  for (const worker of persistentWorkers.values()) worker.close()
+  persistentWorkers.clear()
+}
+
+function getPersistentWorker(command: string, runtime: ArchiveOcrRuntimeConfig): ArchiveOcrPersistentWorker<ArchiveOcrWorkerPayload> {
+  const args = runtime.executablePath ? ['--serve'] : ['-I', '-B', runtime.workerPath ?? '', '--serve']
+  const engine = runtime.expectedEngineSha256 ?? ARCHIVE_OCR_EXPECTED_ENGINE_SHA256
+  const key = JSON.stringify([command, args, engine])
+  let worker = persistentWorkers.get(key)
+  if (!worker) {
+    // Normally there is one configured runtime. An override must not cancel
+    // another unit test or an already-running job using the previous runtime.
+    worker = new ArchiveOcrPersistentWorker(command, args, engine)
+    persistentWorkers.set(key, worker)
+  }
+  return worker
+}
+
 export function resolveArchiveOcrRuntime(override?: Partial<ArchiveOcrRuntimeConfig>): ArchiveOcrRuntimeConfig | null {
   if (override?.executablePath) {
     if (existsSync(override.executablePath)) {
       return {
         executablePath: override.executablePath,
         runtimeSource: override.runtimeSource ?? 'env',
-        expectedEngineSha256: override.expectedEngineSha256
+        expectedEngineSha256: override.expectedEngineSha256,
+        persistentProtocol: override.persistentProtocol ?? supportsPackagedPersistentProtocol(override.executablePath)
       }
     }
     return null
@@ -134,7 +178,8 @@ export function resolveArchiveOcrRuntime(override?: Partial<ArchiveOcrRuntimeCon
         pythonPath: override.pythonPath,
         workerPath: override.workerPath,
         runtimeSource: override.runtimeSource ?? 'env',
-        expectedEngineSha256: override.expectedEngineSha256
+        expectedEngineSha256: override.expectedEngineSha256,
+        persistentProtocol: override.persistentProtocol === true
       }
     }
     return null
@@ -143,7 +188,7 @@ export function resolveArchiveOcrRuntime(override?: Partial<ArchiveOcrRuntimeCon
   // 1) 环境变量指定的独立可执行文件
   const envExe = String(process.env.PAYROLL_ARCHIVE_OCR_EXECUTABLE || '').trim()
   if (envExe && existsSync(envExe)) {
-    return { executablePath: envExe, runtimeSource: 'env' }
+    return { executablePath: envExe, runtimeSource: 'env', persistentProtocol: supportsPackagedPersistentProtocol(envExe) || process.env.PAYROLL_ARCHIVE_OCR_PERSISTENT === '1' }
   }
 
   // 2) 随主包内置的 PyInstaller 独立可执行文件（resources/archive-ocr/archive-ocr-worker.exe）
@@ -153,7 +198,7 @@ export function resolveArchiveOcrRuntime(override?: Partial<ArchiveOcrRuntimeCon
   ].filter(Boolean)
   const packagedExe = packagedExeCandidates.find((p) => existsSync(p))
   if (packagedExe) {
-    return { executablePath: packagedExe, runtimeSource: 'packaged' }
+    return { executablePath: packagedExe, runtimeSource: 'packaged', persistentProtocol: supportsPackagedPersistentProtocol(packagedExe) }
   }
 
   // 3) Python 脚本模式（环境变量 > 随包嵌入式 Python > 开发环境 venv）
@@ -169,19 +214,19 @@ export function resolveArchiveOcrRuntime(override?: Partial<ArchiveOcrRuntimeCon
 
   const envPython = String(process.env.PAYROLL_ARCHIVE_OCR_PYTHON || '').trim()
   if (envPython && existsSync(envPython)) {
-    return { pythonPath: envPython, workerPath, runtimeSource: 'env' }
+    return { pythonPath: envPython, workerPath, runtimeSource: 'env', persistentProtocol: process.env.PAYROLL_ARCHIVE_OCR_PERSISTENT === '1' }
   }
 
   const packagedPython = process.resourcesPath
     ? join(process.resourcesPath, 'archive-ocr', 'python', 'python.exe')
     : ''
   if (packagedPython && existsSync(packagedPython)) {
-    return { pythonPath: packagedPython, workerPath, runtimeSource: 'packaged' }
+    return { pythonPath: packagedPython, workerPath, runtimeSource: 'packaged', persistentProtocol: process.env.PAYROLL_ARCHIVE_OCR_PERSISTENT === '1' }
   }
 
   const devPython = 'E:/工资档案采集/.venv/Scripts/python.exe'
   if (existsSync(devPython)) {
-    return { pythonPath: devPython, workerPath, runtimeSource: 'dev-venv' }
+    return { pythonPath: devPython, workerPath, runtimeSource: 'dev-venv', persistentProtocol: process.env.PAYROLL_ARCHIVE_OCR_PERSISTENT === '1' }
   }
 
   return null
@@ -276,6 +321,20 @@ export function invokeArchiveOcrWorker(
   const timeoutMs = options.timeoutMs ?? DEFAULT_OCR_TIMEOUT_MS
   const spawnCmd = options.runtime.executablePath ?? options.runtime.pythonPath
   if (!spawnCmd) return Promise.reject(new Error('OCR 运行时配置缺少可执行程序路径'))
+
+  if (options.runtime.persistentProtocol) {
+    return getPersistentWorker(spawnCmd, options.runtime).invoke({
+      job: options.jobId, bytes, turn: options.forcedTurn, timeoutMs, signal: options.signal,
+      validate: raw => {
+        const page = validateArchiveOcrPayload(raw, options.jobId, expectedSha,
+          options.runtime.expectedEngineSha256 ?? ARCHIVE_OCR_EXPECTED_ENGINE_SHA256)
+        if (options.forcedTurn !== undefined && page.turn !== options.forcedTurn) {
+          throw new Error('识别引擎返回的方向与指定方向不一致')
+        }
+        return page
+      }
+    })
+  }
 
   return new Promise((resolvePromise, rejectPromise) => {
     let settled = false

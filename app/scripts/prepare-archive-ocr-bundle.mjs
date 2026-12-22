@@ -10,7 +10,8 @@ import {
   readFileSync,
   renameSync,
   rmSync,
-  statSync
+  statSync,
+  writeFileSync
 } from 'node:fs'
 import { join, resolve } from 'node:path'
 
@@ -98,6 +99,52 @@ try {
   if (!Array.isArray(parsed.rows) || parsed.rows.length !== 4 || parsed.headings?.length !== 24) {
     throw new Error(`archive-ocr-worker.exe 识别结果异常：rows=${parsed.rows?.length}, cols=${parsed.headings?.length}`)
   }
+
+  // Verify the very same packaged binary can handle several framed jobs without
+  // changing OCR results. A legacy executable never receives an enable marker.
+  const rotated = spawnSync(pythonExe, [join(LAB_DIR, 'sample.py'), '--rotate'], {
+    windowsHide: true, maxBuffer: 12 * 1024 * 1024
+  })
+  if (rotated.status !== 0 || !rotated.stdout?.length) throw new Error('生成旋转测试图片失败')
+  const rotatedJob = randomUUID()
+  const rotatedRun = spawnSync(builtExe, [rotatedJob, '--turn=2'], {
+    input: rotated.stdout, windowsHide: true, timeout: 90_000, maxBuffer: 2 * 1024 * 1024
+  })
+  if (rotatedRun.status !== 0) throw new Error('旋转单次 OCR 校验失败')
+  const rotatedParsed = JSON.parse(rotatedRun.stdout.toString('utf8'))
+  if (rotatedParsed.v !== 1 || rotatedParsed.job !== rotatedJob || rotatedParsed.turn !== 2 ||
+      rotatedParsed.engine !== EXPECTED_CORE_SHA || rotatedParsed.sha !== createHash('sha256').update(rotated.stdout).digest('hex')) {
+    throw new Error('旋转单次 OCR 协议校验失败')
+  }
+  const requests = [
+    { requestId: randomUUID(), job: randomUUID(), turn: null, image: imgBytes.toString('base64') },
+    { requestId: randomUUID(), job: randomUUID(), turn: 2, image: rotated.stdout.toString('base64') },
+    { requestId: randomUUID(), job: randomUUID(), turn: null, image: imgBytes.toString('base64') }
+  ]
+  const persistent = spawnSync(builtExe, ['--serve'], {
+    input: requests.map(item => JSON.stringify(item)).join('\n') + '\n',
+    windowsHide: true, timeout: 270_000, maxBuffer: 7 * 1024 * 1024
+  })
+  if (persistent.status !== 0) throw new Error('常驻 OCR 运行时执行失败')
+  const frames = persistent.stdout.toString('utf8').trim().split('\n').map(line => JSON.parse(line))
+  if (frames.length !== requests.length + 1 ||
+      frames[0].mode !== 'persistent' || frames[0].engine !== EXPECTED_CORE_SHA || frames[0].v !== 1) {
+    throw new Error('常驻 OCR 协议握手失败')
+  }
+  const normalize = ({ job, requestId, ...value }) => value
+  for (let i = 0; i < requests.length; i++) {
+    const frame = frames[i + 1]
+    if (frame.requestId !== requests[i].requestId || frame.job !== requests[i].job ||
+        JSON.stringify(normalize(frame)) !== JSON.stringify(normalize(i === 1 ? rotatedParsed : parsed))) {
+      throw new Error('常驻 OCR 与单次 OCR 结果不一致，拒绝启用')
+    }
+  }
+  writeFileSync(join(builtDir, 'persistent-v1.json'), JSON.stringify({
+    protocol: 'jsonl-v1', engineSha256: EXPECTED_CORE_SHA,
+    executableSha256: createHash('sha256').update(readFileSync(builtExe)).digest('hex'),
+    gridAdapterSha256: createHash('sha256').update(readFileSync(join(builtDir, 'grid_adapter.py'))).digest('hex')
+  }))
+  console.log('[prepare-archive-ocr] 常驻协议三次合成图片结果与单次模式一致。')
 
   // 同盘符原子移入目标内置目录（保留 README.txt 便于仓库结构稳定）
   mkdirSync(TARGET_DIR, { recursive: true })

@@ -10,6 +10,9 @@ import {
   ARCHIVE_OCR_EXPECTED_ENGINE_SHA256,
   type ArchiveOcrWorkerPayload,
   classifyOcrRows,
+  closeArchiveOcrPersistentWorkers,
+  invokeArchiveOcrWorker,
+  resolveArchiveOcrRuntime,
   recognizeArchiveOrientation,
   runArchiveBatchOcr,
   runArchivePageOcr,
@@ -165,6 +168,70 @@ describe('阶段 3/4：离线 OCR 协议守卫与任务调度', () => {
     expect(() => validateArchiveOcrPayload({ ...valid, engine: 'bad' }, 'job-1', SAMPLE_SHA)).toThrow('校验失败')
     expect(() => validateArchiveOcrPayload({ ...valid, job: 'other' }, 'job-1', SAMPLE_SHA)).toThrow('校验失败')
   })
+
+  it('仅通过已验证的打包标记自动选择常驻协议，旧运行时保持单次', () => {
+    const exe = join(root, 'archive-ocr-worker.exe')
+    const marker = join(root, 'persistent-v1.json')
+    const adapter = Buffer.from('synthetic adapter')
+    writeFileSync(join(root, 'grid_adapter.py'), adapter)
+    const bytes = Buffer.from('synthetic runtime')
+    writeFileSync(exe, bytes)
+    expect(resolveArchiveOcrRuntime({ executablePath: exe })?.persistentProtocol).toBe(false)
+    writeFileSync(marker, JSON.stringify({
+      protocol: 'jsonl-v1', engineSha256: ARCHIVE_OCR_EXPECTED_ENGINE_SHA256,
+      executableSha256: createHash('sha256').update(bytes).digest('hex'),
+      gridAdapterSha256: createHash('sha256').update(adapter).digest('hex')
+    }))
+    expect(resolveArchiveOcrRuntime({ executablePath: exe })?.persistentProtocol).toBe(true)
+    writeFileSync(exe, Buffer.from('different synthetic runtime'))
+    expect(resolveArchiveOcrRuntime({ executablePath: exe })?.persistentProtocol).toBe(false)
+  })
+
+  it('常驻入口仍验证 job/hash/engine/turn，失败后下一任务恢复', async () => {
+    const pythonPath = spawnSync('python', ['-I', '-B', '-c', 'import sys; print(sys.executable)'], {
+      windowsHide: true, encoding: 'utf8'
+    }).stdout?.trim()
+    if (!pythonPath) return
+    const script = join(root, 'persistent_mock.py')
+    writeFileSync(script, `import sys, json, hashlib, base64
+engine = "${ARCHIVE_OCR_EXPECTED_ENGINE_SHA256}"
+print(json.dumps(dict(v=1, mode="persistent", engine=engine)), flush=True)
+for raw in sys.stdin:
+    req=json.loads(raw)
+    job=req["job"]
+    data=base64.b64decode(req["image"])
+    print(json.dumps(dict(v=1,requestId=req["requestId"],job=job,sha="0"*64 if job=="bad-sha" else hashlib.sha256(data).hexdigest(),engine=engine,turn=req["turn"],angle=0.0,width=800,height=600,xs=[10,200,450,780],bands=[[50,100]],headings=["序号","姓名","金额"],rows=[["1","模拟甲","3600"]],warnings=[""])),flush=True)
+`)
+    const runtime = { pythonPath, workerPath: script, runtimeSource: 'env' as const, persistentProtocol: true }
+    try {
+      const first = await invokeArchiveOcrWorker(SAMPLE_JPG, { jobId: 'same', runtime, forcedTurn: 0, timeoutMs: 3000 })
+      const second = await invokeArchiveOcrWorker(SAMPLE_JPG, { jobId: 'same', runtime, forcedTurn: 2, timeoutMs: 3000 })
+      expect(first.sha).toBe(SAMPLE_SHA)
+      expect(second.turn).toBe(2)
+      expect(second.rows).toEqual(first.rows)
+      await expect(invokeArchiveOcrWorker(SAMPLE_JPG, { jobId: 'bad-sha', runtime, forcedTurn: 0, timeoutMs: 3000 })).rejects.toThrow('校验失败')
+      const recovered = await invokeArchiveOcrWorker(SAMPLE_JPG, { jobId: 'after', runtime, forcedTurn: 1, timeoutMs: 3000 })
+      expect(recovered.job).toBe('after')
+      expect(recovered.turn).toBe(1)
+    } finally { closeArchiveOcrPersistentWorkers() }
+  })
+
+  it.skipIf(!process.env.PAYROLL_REAL_OCR_TEST_PYTHON)('真 OCR 引擎的单次与常驻图片结果逐字段一致（仅合成图）', async () => {
+    const pythonPath = process.env.PAYROLL_REAL_OCR_TEST_PYTHON!
+    const workerPath = join(import.meta.dirname, '../../scripts/archive-lab/worker.py')
+    const samplePath = join(import.meta.dirname, '../../scripts/archive-lab/sample.py')
+    const runtime = { pythonPath, workerPath, runtimeSource: 'env' as const }
+    try {
+      for (const turn of [0, 2, 0] as const) {
+        const sample = spawnSync(pythonPath, ['-I', '-B', samplePath, ...(turn === 2 ? ['--rotate'] : [])], { maxBuffer: 12 * 1024 * 1024 })
+        expect(sample.status).toBe(0)
+        const settings = { jobId: 'synthetic-parity', forcedTurn: turn, timeoutMs: 90_000 }
+        const legacy = await invokeArchiveOcrWorker(sample.stdout, { ...settings, runtime })
+        const persistent = await invokeArchiveOcrWorker(sample.stdout, { ...settings, runtime: { ...runtime, persistentProtocol: true } })
+        expect(persistent).toEqual(legacy)
+      }
+    } finally { closeArchiveOcrPersistentWorkers() }
+  }, 120_000)
 
   it('通过受控 Python 子进程完成识别落库、未知版式留待核以及崩溃失败记录 archive_jobs', async () => {
     const pythonPath = spawnSync('python', ['-I', '-B', '-c', 'import sys; print(sys.executable)'], {
