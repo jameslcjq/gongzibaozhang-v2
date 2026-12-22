@@ -29,7 +29,7 @@ import {
   detectArchiveImageFormat
 } from './archiveStorage'
 import { ensureArchiveUnit, importArchiveBatchFiles } from './archiveService'
-import { getArchiveOcrEngineStatus, runArchivePageOcr } from './archiveOcrService'
+import { archiveOcrEpoch, closeArchiveOcrPersistentWorkers, getArchiveOcrEngineStatus, runArchivePageOcr } from './archiveOcrService'
 import { autoMatchArchivePageRows } from './archiveAutoMatchService'
 
 const WATCHER_SETTING_KEY = 'local.archive-watcher-enabled'
@@ -609,6 +609,7 @@ export async function stopArchiveImportWatcher(): Promise<void> {
 export async function suspendArchiveImportWatcherForRestore(): Promise<boolean> {
   const wasRunning = Boolean(watcher)
   watcherSuspended = true
+  closeArchiveOcrPersistentWorkers()
   await stopArchiveImportWatcher()
   pipelineQueue.length = 0
   if (pipelineRunning) {
@@ -731,7 +732,9 @@ export async function importDroppedArchiveImages(
     for (const item of result.items) {
       if (item.status === 'imported' && item.pageId) {
         const targetPageId = item.pageId
+        const epoch = archiveOcrEpoch()
         enqueuePipelineTask(async () => {
+          if (epoch !== archiveOcrEpoch() || !db.open) return
           await runAutoOcrAndMatchForPage(db, originalsRoot, {
             unitId: input.unitId,
             unitKey: input.unitKey,

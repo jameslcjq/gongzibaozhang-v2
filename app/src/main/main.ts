@@ -1,3 +1,5 @@
+import { closeWorkbookWorkers } from './services/writeExternalWorkbook'
+import { closeArchiveOcrPersistentWorkers } from './services/archiveOcrService'
 import './config/developmentNetworkBootstrap'
 import { isIsolatedDevelopment, assertDevelopmentExternalAction, assertDevelopmentFilePath, assertNoPathAliases } from './config/developmentIsolation'
 import { setSyncCaptureSuppressed } from './services/sync/syncCapture'
@@ -695,5 +697,7 @@ app.on('window-all-closed', () => {
 })
 
 app.on('before-quit', () => {
+  closeWorkbookWorkers()
+  closeArchiveOcrPersistentWorkers()
   void stopArchiveImportWatcher()
 })

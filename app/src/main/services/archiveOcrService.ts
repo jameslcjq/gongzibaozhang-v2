@@ -142,9 +142,16 @@ function supportsPackagedPersistentProtocol(exe: string): boolean {
 
 const persistentWorkers = new Map<string, ArchiveOcrPersistentWorker<ArchiveOcrWorkerPayload>>()
 
+let sessionEpoch = 0
+export function archiveOcrEpoch() { return sessionEpoch }
+
 export function closeArchiveOcrPersistentWorkers(): void {
+  sessionEpoch++
+  for (const batch of activeBatchCancels.values()) batch.cancelled = true
+  // Close the queues first, otherwise cancelling the head could launch the next job.
   for (const worker of persistentWorkers.values()) worker.close()
   persistentWorkers.clear()
+  for (const id of activeOcrJobs.keys()) cancelArchiveOcrJob(id)
 }
 
 function getPersistentWorker(command: string, runtime: ArchiveOcrRuntimeConfig): ArchiveOcrPersistentWorker<ArchiveOcrWorkerPayload> {

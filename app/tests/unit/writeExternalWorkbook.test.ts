@@ -25,6 +25,16 @@ describe('Excel 后台导出', () => {
     expect(wb.Sheets.退休工资.B2.v).toBe(0)
     expect(readdirSync(root)).toEqual(['export.xlsx'])
   })
+  it('取消在途和排队任务后其他导出仍成功', async () => {
+    const jobs = Array.from({length: 4}, () => new AbortController())
+    const results = Promise.allSettled(jobs.map((controller, i) => writeExternalWorkbook(
+      join(root, i + '.xlsx'), [{ name: '测试', rows: [[i]] }], controller.signal)))
+    jobs[2].abort()
+    jobs[0].abort()
+    expect((await results).map(item => item.status)).toEqual(['rejected','fulfilled','rejected','fulfilled'])
+    expect(readdirSync(root).sort()).toEqual(['1.xlsx', '3.xlsx'])
+    expect(XLSX.readFile(join(root, '3.xlsx')).Sheets.测试.A1.v).toBe(3)
+  })
   it('并行导出不覆盖已有文件；已有名固定路径报错，不遗留临时文件', async () => {
     const first = join(root, 'same.xlsx')
     writeFileSync(first, 'existing')

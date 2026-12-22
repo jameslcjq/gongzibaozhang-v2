@@ -1,3 +1,5 @@
+import { closeWorkbookWorkers } from '../../services/writeExternalWorkbook'
+import { closeArchiveOcrPersistentWorkers } from '../../services/archiveOcrService'
 import type { IpcMain } from 'electron'
 import type { MonthlyPayrollSettings, UnitSettings } from '../../../shared/types'
 import type { UnifiedRuleLibrary, UnifiedRuleLibraryFileResult } from '../../../shared/ruleLibrary'
@@ -40,7 +42,16 @@ export function registerSettingsRulesIpc(ipcMain: Pick<IpcMain, 'handle'>): void
 
   ipcMain.handle(
     'unit-settings:set',
-    (_event, settings: UnitSettings): Promise<UnitSettings> => writeUnitSettings(settings)
+    async (_event, settings: UnitSettings): Promise<UnitSettings> => {
+      const before = await readUnitSettings()
+      const saved = await writeUnitSettings(settings)
+      const key = (value: UnitSettings) => String(value.unitImportCode || value.unitFullName || '').trim()
+      if (key(before) !== key(saved)) {
+        closeArchiveOcrPersistentWorkers()
+        closeWorkbookWorkers()
+      }
+      return saved
+    }
   )
 
   ipcMain.handle('external-sites:get', (): Promise<ExternalSiteUrls> => readExternalSiteUrls())
