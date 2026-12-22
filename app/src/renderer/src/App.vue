@@ -17,6 +17,7 @@ import { useWorksheetRecords } from './composables/useWorksheetRecords'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { watchSyncDataRefresh } from './syncDataRefresh'
 import { notifySyncDataChanged } from './syncDataRefresh'
+import { createWorksheetReadGate, watchWorksheetQuery } from './worksheetQueryRefresh'
 import zhCn from 'element-plus/es/locale/lang/zh-cn'
 import {
   Bell,
@@ -325,18 +326,36 @@ const importLogs = computed(() => [
   ...(importWatcher.value?.logs ?? [])
 ])
 
-async function refreshArchiveYearReadiness(): Promise<void> {
+let archiveReadinessInFlight: { session: AuthSession; year: number; promise: Promise<void> } | undefined
+let archiveReadinessRequestSeq = 0
+
+function refreshArchiveYearReadiness(passive = false): Promise<void> {
   if (!isLoggedIn.value || !canUsePermission('archive.view')) {
     archiveYearReadiness.value = null
-    return
+    return Promise.resolve()
   }
-  try {
-    archiveYearReadiness.value = await window.salaryApi.payrollArchive.getYearReadiness(
-      new Date().getFullYear()
-    )
-  } catch {
-    // 静默忽略，不影响主界面
+  const session = authSession.value
+  const year = new Date().getFullYear()
+  if (passive && archiveReadinessInFlight?.session === session && archiveReadinessInFlight.year === year) {
+    return archiveReadinessInFlight.promise
   }
+  const requestSeq = ++archiveReadinessRequestSeq
+  const promise = (async () => {
+    try {
+      const readiness = await window.salaryApi.payrollArchive.getYearReadiness(year)
+      if (archiveReadinessRequestSeq === requestSeq && authSession.value === session &&
+          isLoggedIn.value && canUsePermission('archive.view') && year === new Date().getFullYear()) {
+        archiveYearReadiness.value = readiness
+      }
+    } catch {
+      // 静默忽略，不影响主界面
+    }
+  })()
+  const entry = { session, year, promise }
+  archiveReadinessInFlight = entry
+  const clear = () => { if (archiveReadinessInFlight === entry) archiveReadinessInFlight = undefined }
+  void promise.then(clear, clear)
+  return promise
 }
 
 async function refreshAllPayrollReadiness(): Promise<void> {
@@ -440,7 +459,7 @@ function selectPayrollSubTab(tab: PayrollSubTab) {
   if (isSameTab && payrollWorksheetName.value) ensurePayrollSubTabSelection()
 }
 
-watch([payrollSubTab, payrollWorksheet], () => {
+watch([payrollSubTab, () => payrollWorksheet.value?.worksheetId], () => {
   ensurePayrollSubTabSelection()
 })
 
@@ -477,10 +496,10 @@ const defaultViewByWorksheet: Record<string, string> = {
   '在职工资': '全部'
 }
 
-// 使用标志位防止级联触发 loadRecords 多次
-let suppressRecordLoad = false
+// Query changes in the same Vue update must issue only one IPC read.
 let recordsLoadingTimer: ReturnType<typeof setTimeout> | undefined
 let recordsLoadSeq = 0
+const recordsReadGate = createWorksheetReadGate()
 
 function clearRecordsLoadingTimer() {
   if (!recordsLoadingTimer) return
@@ -488,8 +507,15 @@ function clearRecordsLoadingTimer() {
   recordsLoadingTimer = undefined
 }
 
+function invalidateRecords(clear: boolean) {
+  recordsLoadSeq += 1
+  recordsReadGate.invalidate()
+  clearRecordsLoadingTimer()
+  recordsLoading.value = false
+  if (clear) worksheetRecords.value = null
+}
+
 watch(selectedWorksheetId, () => {
-  suppressRecordLoad = true
   search.value = ''
   const name = selectedWorksheet.value?.name ?? ''
   activeView.value = selectedWorksheet.value?.views?.some((view) => view.name === '在职')
@@ -497,36 +523,11 @@ watch(selectedWorksheetId, () => {
     : defaultViewByWorksheet[name] ?? ''
   page.value = 1
   sortState.value = null
-  suppressRecordLoad = false
-  void loadRecords()
 })
 
-watch(page, () => {
-  if (!suppressRecordLoad) void loadRecords()
-})
-
-watch(search, () => {
-  if (suppressRecordLoad) return
-  page.value = 1
-  void loadRecords()
-})
-
-watch(activeView, () => {
-  if (suppressRecordLoad) return
-  page.value = 1
-  void loadRecords()
-})
-
-watch(isLicenseValid, (valid) => {
-  if (!valid) {
-    recordsLoadSeq += 1
-    clearRecordsLoadingTimer()
-    recordsLoading.value = false
-    worksheetRecords.value = null
-    return
-  }
-  void loadRecords()
-})
+watch([search, activeView], () => { page.value = 1 })
+watch(isLicenseValid, (valid) => { if (!valid) invalidateRecords(true) })
+watch(authSession, () => invalidateRecords(true))
 
 async function loadSummary() {
   try {
@@ -544,14 +545,17 @@ async function loadSummary() {
 
 const sortState = ref<{ column: string; order: 'asc' | 'desc' } | null>(null)
 
-async function loadRecords() {
-  if (!isLicenseValid.value || !selectedWorksheetId.value || temporaryPayrollActive.value) {
-    clearRecordsLoadingTimer()
-    recordsLoading.value = false
-    return
+function loadRecords(): Promise<void> {
+  return requestWorksheetRecords(false)
+}
+
+function requestWorksheetRecords(passive: boolean): Promise<void> {
+  if (!isLoggedIn.value || !isLicenseValid.value || !selectedWorksheetId.value || temporaryPayrollActive.value) {
+    invalidateRecords(!isLoggedIn.value || !isLicenseValid.value)
+    return Promise.resolve()
   }
 
-  const requestSeq = ++recordsLoadSeq
+  const session = authSession.value
   const worksheetId = selectedWorksheetId.value
   const options = {
     limit: pageSize.value,
@@ -561,32 +565,48 @@ async function loadRecords() {
     sortColumn: sortState.value?.column,
     sortOrder: sortState.value?.order
   }
+  const key = JSON.stringify([worksheetId, options])
+  return recordsReadGate.start(session, key, async () => {
+    // The gate starts in a microtask: authorization or selection may have changed.
+    if (authSession.value !== session || !isLoggedIn.value || !isLicenseValid.value || temporaryPayrollActive.value) return
+    const current = () => authSession.value === session && isLoggedIn.value && isLicenseValid.value &&
+      !temporaryPayrollActive.value && selectedWorksheetId.value === worksheetId &&
+      pageSize.value === options.limit && (page.value - 1) * pageSize.value === options.offset &&
+      search.value === options.search && activeView.value === options.view &&
+      sortState.value?.column === options.sortColumn && sortState.value?.order === options.sortOrder
+    if (!current()) return
+    const requestSeq = ++recordsLoadSeq
+    clearRecordsLoadingTimer()
+    recordsLoadingTimer = setTimeout(() => {
+      if (recordsLoadSeq === requestSeq && current()) recordsLoading.value = true
+    }, 150)
 
-  clearRecordsLoadingTimer()
-  recordsLoadingTimer = setTimeout(() => {
-    if (recordsLoadSeq === requestSeq) {
-      recordsLoading.value = true
+    try {
+      const nextRecords = await window.salaryApi.listWorksheetRecords(worksheetId, options)
+      if (recordsLoadSeq === requestSeq && current()) worksheetRecords.value = nextRecords
+    } catch (err) {
+      if (recordsLoadSeq === requestSeq && current()) {
+        ElMessage.error(err instanceof Error ? err.message : '读取记录失败')
+        worksheetRecords.value = null
+      }
+    } finally {
+      if (recordsLoadSeq === requestSeq) {
+        clearRecordsLoadingTimer()
+        recordsLoading.value = false
+      }
     }
-  }, 150)
-
-  try {
-    const nextRecords = await window.salaryApi.listWorksheetRecords(worksheetId, options)
-    if (recordsLoadSeq === requestSeq) {
-      worksheetRecords.value = nextRecords
-    }
-  } catch (err) {
-    if (recordsLoadSeq === requestSeq) {
-      ElMessage.error(err instanceof Error ? err.message : '读取记录失败')
-      worksheetRecords.value = null
-    }
-  } finally {
-    if (recordsLoadSeq === requestSeq) {
-      clearRecordsLoadingTimer()
-      recordsLoading.value = false
-    }
-  }
+  }, passive)
 }
 
+const worksheetQueryVisible = computed(() => showWorksheetGroup.value ||
+  (activeModuleKey.value === 'payroll' && Boolean(payrollWorksheetName.value)))
+watchWorksheetQuery(
+  [selectedWorksheetId, search, activeView, page, pageSize, sortState, isLicenseValid, authSession, temporaryPayrollActive, worksheetQueryVisible],
+  () => {
+    if (worksheetQueryVisible.value) return requestWorksheetRecords(true)
+    invalidateRecords(false)
+  }
+)
 watchSyncDataRefresh(
   () => showWorksheetGroup.value && Boolean(selectedWorksheetId.value) && isLicenseValid.value,
   async () => {
@@ -605,13 +625,11 @@ watchSyncDataRefresh(
 function onSortChange(value: { column: string; order: 'asc' | 'desc' } | null) {
   sortState.value = value
   page.value = 1
-  void loadRecords()
 }
 
 function onPageSizeChange(value: number) {
   pageSize.value = value
   page.value = 1
-  void loadRecords()
 }
 
 async function loadWorkflows() {
@@ -782,7 +800,7 @@ function startBackgroundTimers() {
     importWatcherTimer = setInterval(() => {
       if (!isLoggedIn.value || document.visibilityState === 'hidden') return
       if (!importWatcherLoading.value) void refreshImportWatcher()
-      void refreshArchiveYearReadiness()
+      void refreshArchiveYearReadiness(true)
     }, 5000)
   }
 }
@@ -964,7 +982,7 @@ onMounted(() => {
 onUnmounted(() => {
   setSwitchToIntegration(null)
   if (importWatcherTimer) clearInterval(importWatcherTimer)
-  clearRecordsLoadingTimer()
+  invalidateRecords(true)
 })
 
 </script>
