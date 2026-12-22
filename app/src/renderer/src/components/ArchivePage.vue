@@ -65,6 +65,7 @@ const rosterExportResult = ref<ArchiveRosterExportResult | null>(null)
 
 // 点击人员行悬浮显示原图工资信息切片
 type SlicePreviewState = {
+  issue?: ArchiveBatchIssueItem
   visible: boolean
   loading: boolean
   showFullPage: boolean
@@ -272,12 +273,16 @@ function buildPersonRowSliceDataUrl(
   return canvas.toDataURL('image/png')
 }
 
-async function openRowSlicePreview(row: ArchiveRosterRowItem): Promise<void> {
+type SliceSource = Pick<SlicePreviewState, 'batchId' | 'batchTitle' | 'pageId' | 'pageNo' | 'rowId' | 'name'> &
+  Partial<Pick<SlicePreviewState, 'issue' | 'personCode' | 'effectiveYm' | 'monthlyDelta'>>
+
+async function openRowSlicePreview(row: SliceSource): Promise<void> {
   if (!canViewOriginal.value) {
     ElMessage.warning('当前账号无查看原件权限')
     return
   }
   slicePreview.value = {
+    issue: row.issue,
     visible: true,
     loading: true,
     showFullPage: false,
@@ -290,12 +295,14 @@ async function openRowSlicePreview(row: ArchiveRosterRowItem): Promise<void> {
     pageNo: row.pageNo,
     rowId: row.rowId,
     name: row.name,
-    personCode: row.personCode,
-    effectiveYm: row.effectiveYm,
-    monthlyDelta: row.monthlyDelta
+    personCode: row.personCode ?? '',
+    effectiveYm: row.effectiveYm ?? '',
+    monthlyDelta: row.monthlyDelta ?? null
   }
+  const previewState = slicePreview.value
   try {
     let cached = pageSliceCache.get(row.pageId)
+    if (row.issue && (!row.rowId || !cached?.layout?.rowBoxes[row.rowId])) cached = undefined
     if (!cached) {
       const [detail, layout] = await Promise.all([
         window.salaryApi.payrollArchive.getPageDetail(row.pageId),
@@ -304,26 +311,35 @@ async function openRowSlicePreview(row: ArchiveRosterRowItem): Promise<void> {
       if (!detail.page.fileId) {
         throw new Error('该页缺少原件图片文件')
       }
+      if (slicePreview.value !== previewState || !previewState.visible || !canViewOriginal.value) return
       const preview = await window.salaryApi.payrollArchive.viewOriginal(detail.page.fileId)
-      const turn = (detail.layoutMeta?.turn ?? 0) as 0 | 1 | 2 | 3
+      const turn = (detail.layoutMeta?.turn ?? detail.orientationReview?.turn ?? 0) as 0 | 1 | 2 | 3
       const fullPageUrl = await buildOrientedImageDataUrl(preview.dataUrl, turn)
       const img = await loadImage(fullPageUrl)
       cached = { fullPageUrl, img, layout }
-      if (pageSliceCache.size > 16) {
+      if (previewState !== slicePreview.value || !previewState.visible || !canViewOriginal.value) return
+      if (pageSliceCache.size >= 16) {
         const firstKey = pageSliceCache.keys().next().value
         if (firstKey) pageSliceCache.delete(firstKey)
       }
       pageSliceCache.set(row.pageId, cached)
     }
-    if (slicePreview.value.rowId !== row.rowId || slicePreview.value.pageId !== row.pageId) return
-    const sliceUrl = buildPersonRowSliceDataUrl(cached.img, cached.layout, row.rowId)
-    slicePreview.value.fullPageUrl = cached.fullPageUrl
-    slicePreview.value.sliceUrl = sliceUrl || cached.fullPageUrl
-    if (!sliceUrl) slicePreview.value.showFullPage = true
+    if (slicePreview.value !== previewState || !previewState.visible) return
+    let sliceUrl = ''
+    if (row.rowId) {
+      try {
+        sliceUrl = buildPersonRowSliceDataUrl(cached.img, cached.layout, row.rowId)
+      } catch {
+        // 切片坐标或画布不可用时仍可核对整页。
+      }
+    }
+    previewState.fullPageUrl = cached.fullPageUrl
+    previewState.sliceUrl = sliceUrl || cached.fullPageUrl
+    previewState.showFullPage = !sliceUrl
   } catch (error) {
-    slicePreview.value.error = error instanceof Error ? error.message : String(error)
+    previewState.error = error instanceof Error ? error.message : String(error)
   } finally {
-    slicePreview.value.loading = false
+    previewState.loading = false
   }
 }
 
@@ -682,6 +698,9 @@ const hasPendingRotation = computed(() => Boolean(originalPreview.value) && prev
 // 改错字重配弹窗
 const fixDialogVisible = ref(false)
 const fixTargetRow = ref<ArchiveRowDetail | null>(null)
+const fixPageId = ref('')
+const fixHeadings = ref<string[]>([])
+const fixNameIndex = ref(-1)
 const fixCells = ref<string[]>([])
 const fixSaving = ref(false)
 
@@ -1534,9 +1553,16 @@ async function confirmAssignFromDialog(teacher: ArchiveTeacherCandidate): Promis
   }
 }
 
-function openFixDialog(row: ArchiveRowDetail): void {
+function openFixDialog(row: ArchiveRowDetail, detail = pageDetail.value, rename = false): void {
+  if (!detail || !canReview.value) return
+  fixPageId.value = detail.page.pageId
+  fixHeadings.value = detail.layoutMeta?.headings ?? []
   fixTargetRow.value = row
   fixCells.value = [...(row.latestRevision?.reviewedCells ?? row.rawCells)]
+  const name = row.structured?.name?.trim()
+  const found = name ? fixCells.value.slice(0, 4).findIndex((v) => v.trim() === name) : -1
+  const index = found >= 0 ? found : fixHeadings.value.findIndex((h) => h.replace(/\s/g, '').includes('姓名'))
+  fixNameIndex.value = rename && index < fixCells.value.length ? index : -1
   fixDialogVisible.value = true
 }
 
@@ -1549,17 +1575,30 @@ function applyCalibrationSuggestion(colIndex: number, suggestedValue: number): v
 }
 
 async function saveFixAndRematch(): Promise<void> {
-  if (!fixTargetRow.value || !selectedPageId.value) return
+  if (!fixTargetRow.value || !fixPageId.value || !canReview.value || fixSaving.value) return
+  if (fixNameIndex.value >= 0) {
+    const name = fixCells.value[fixNameIndex.value].trim()
+    if (!name) {
+      ElMessage.warning('请填写正确姓名')
+      return
+    }
+    fixCells.value[fixNameIndex.value] = name
+  }
+  const targetPage = fixPageId.value
+  const batchId = selectedBatchId.value
   fixSaving.value = true
   try {
-    pageDetail.value = await window.salaryApi.payrollArchive.fixRowAndRematch({
-      pageId: selectedPageId.value,
+    const updated = await window.salaryApi.payrollArchive.fixRowAndRematch({
+      pageId: targetPage,
       rowId: fixTargetRow.value.rowId,
       runId: fixTargetRow.value.runId,
       reviewedCells: fixCells.value.map((cell) => String(cell ?? ''))
     })
-    batchPublishState.value = await window.salaryApi.payrollArchive.getBatchPublishState(selectedBatchId.value)
+    if (selectedPageId.value === targetPage) pageDetail.value = updated
     fixDialogVisible.value = false
+    const refreshed = await window.salaryApi.payrollArchive.getBatchPublishState(batchId)
+    if (selectedBatchId.value !== batchId) return
+    batchPublishState.value = refreshed
     markEditedIfPublished()
     ElMessage.success('已保存修正内容并重新自动匹配')
     await nextTick()
@@ -1883,13 +1922,37 @@ async function confirmPublishBatch(): Promise<void> {
   }
 }
 
-async function locateIssueInWorkspace(issue: ArchiveBatchIssueItem): Promise<void> {
-  activeTab.value = 'workspace'
-  if (issue.rowId) activeRowId.value = issue.rowId
-  previewMode.value = 'original'
-  await loadPageDetail(issue.pageId)
-  if (issue.rowId) {
-    activeRowId.value = issue.rowId
+function previewIssue(issue: ArchiveBatchIssueItem): void {
+  void openRowSlicePreview({
+    issue, batchId: selectedBatchId.value, batchTitle: batchPublishState.value?.title || selectedBatchId.value,
+    pageId: issue.pageId, pageNo: issue.pageNo, rowId: issue.rowId ?? '', name: issue.name
+  })
+}
+
+function canRenameIssue(issue: ArchiveBatchIssueItem): boolean {
+  return canReview.value && Boolean(issue.rowId && issue.runId) && issue.kind !== 'unknown_layout'
+}
+
+async function renameIssue(issue: ArchiveBatchIssueItem): Promise<void> {
+  if (!canRenameIssue(issue) || issueActionBusy.value) return
+  const batchId = selectedBatchId.value
+  issueActionBusy.value = true
+  try {
+    const detail = await window.salaryApi.payrollArchive.getPageDetail(issue.pageId)
+    if (activeTab.value !== 'issues' || selectedBatchId.value !== batchId) return
+    const row = detail.rows.find((r) => r.rowId === issue.rowId && r.runId === issue.runId)
+    if (!row || row.voided || detail.page.pageId !== issue.pageId || detail.runs.at(-1)?.runId !== issue.runId) {
+      closeSlicePreview()
+      await loadBatch(batchId)
+      ElMessage.warning('识别结果已更新，请重新选择问题条目')
+      return
+    }
+    closeSlicePreview()
+    openFixDialog(row, detail, true)
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : String(error))
+  } finally {
+    issueActionBusy.value = false
   }
 }
 
@@ -1996,6 +2059,7 @@ async function runOcrForIssuePage(issue: ArchiveBatchIssueItem): Promise<void> {
   issueActionBusy.value = true
   try {
     const res = await window.salaryApi.payrollArchive.runPageOcr(issue.pageId)
+    pageSliceCache.delete(issue.pageId)
     markEditedIfPublished()
     ElMessage.success(`第 ${issue.pageNo} 页识别完成：${res.rowCount} 行`)
     await loadBatch(selectedBatchId.value)
@@ -2586,7 +2650,7 @@ onBeforeUnmount(() => {
                   </div>
                 </template>
               </el-table-column>
-              <el-table-column label="操作" width="124" align="right" fixed="right">
+              <el-table-column label="操作" width="158" align="right" fixed="right">
                 <template #default="{ row }">
                   <div class="row-actions" @click.stop>
                     <template v-if="row.matchStatus === 'suspected_void' && canReview">
@@ -2594,7 +2658,7 @@ onBeforeUnmount(() => {
                       <el-button size="small" type="success" link @click="dismissSuspectedVoid(row)">保留</el-button>
                     </template>
                     <template v-else-if="row.matchStatus === 'unmatched' && canReview">
-                      <el-button size="small" type="primary" link @click="openFixDialog(row)">改名</el-button>
+                      <el-button size="small" type="primary" link @click="openFixDialog(row, pageDetail, true)">改名</el-button>
                       <el-button size="small" link @click="openAssignDialog(row)">手选</el-button>
                       <el-button size="small" link @click="toggleLocalOnly(row, true)">跳过</el-button>
                     </template>
@@ -2602,6 +2666,7 @@ onBeforeUnmount(() => {
                       <el-button size="small" type="primary" link @click="toggleLocalOnly(row, false)">恢复</el-button>
                     </template>
                     <template v-else-if="row.matchStatus === 'ready'">
+                      <el-button v-if="canReview && row.kind === 'main'" size="small" link @click="openFixDialog(row, pageDetail, true)">改名</el-button>
                       <el-button
                         v-if="canReview && row.calibration?.status === 'mismatch'"
                         size="small"
@@ -2615,7 +2680,7 @@ onBeforeUnmount(() => {
                       <el-button v-if="canReview" size="small" type="danger" link @click="markVoided(row)">作废</el-button>
                     </template>
                     <template v-else-if="row.matchStatus === 'duplicate_name' && canReview">
-                      <el-button size="small" link @click="openFixDialog(row)">改名</el-button>
+                      <el-button size="small" link @click="openFixDialog(row, pageDetail, true)">改名</el-button>
                       <el-button size="small" type="danger" link @click="markVoided(row)">作废</el-button>
                     </template>
                   </div>
@@ -2919,57 +2984,6 @@ onBeforeUnmount(() => {
         </el-table-column>
       </el-table>
 
-      <!-- 点击人员行悬浮显示原图切片 -->
-      <div v-if="slicePreview.visible" class="slice-float-backdrop" @click.self="closeSlicePreview">
-        <div class="slice-float-card">
-          <div class="slice-float-header">
-            <div class="slice-float-title">
-              <strong>{{ slicePreview.name }}</strong>
-              <span v-if="slicePreview.personCode" class="slice-meta">编号 {{ slicePreview.personCode }}</span>
-              <span class="slice-meta">{{ slicePreview.batchTitle }} · 第 {{ slicePreview.pageNo }} 页</span>
-              <span v-if="slicePreview.effectiveYm" class="slice-meta">起薪 {{ slicePreview.effectiveYm }}</span>
-              <span v-if="slicePreview.monthlyDelta !== null" class="slice-delta">
-                月增资 {{ fmtRosterNum(slicePreview.monthlyDelta) }} 元
-              </span>
-            </div>
-            <div class="slice-float-actions">
-              <el-button
-                v-if="slicePreview.sliceUrl && slicePreview.fullPageUrl && slicePreview.sliceUrl !== slicePreview.fullPageUrl"
-                size="small"
-                plain
-                @click="slicePreview.showFullPage = !slicePreview.showFullPage"
-              >
-                {{ slicePreview.showFullPage ? '只看本人切片' : '查看整页原图' }}
-              </el-button>
-              <el-button
-                size="small"
-                type="primary"
-                plain
-                @click="jumpToArchiveRow(slicePreview.batchId, slicePreview.pageId, slicePreview.rowId)"
-              >
-                去原页核对/校准
-              </el-button>
-              <el-button
-                size="small"
-                plain
-                @click="jumpToPersonHistory(slicePreview.name)"
-              >
-                查历年档案
-              </el-button>
-              <el-button size="small" link @click="closeSlicePreview">关闭</el-button>
-            </div>
-          </div>
-          <div class="slice-float-body" v-loading="slicePreview.loading">
-            <el-alert v-if="slicePreview.error" type="warning" :closable="false" :title="slicePreview.error" />
-            <img
-              v-else-if="slicePreview.showFullPage ? slicePreview.fullPageUrl : slicePreview.sliceUrl"
-              :src="slicePreview.showFullPage ? slicePreview.fullPageUrl : slicePreview.sliceUrl"
-              class="slice-preview-img"
-              alt="工资信息原件切片"
-            />
-          </div>
-        </div>
-      </div>
     </div>
 
     <!-- 视图 1.6：按人查档（跨全部年份/批次查找此人的所有档案图片） -->
@@ -3120,11 +3134,19 @@ onBeforeUnmount(() => {
           <el-radio-button value="unmatched">查无此人 ({{ batchPublishState.unmatchedRowCount }})</el-radio-button>
           <el-radio-button value="other">未识别/未知 ({{ batchOtherIssueCount }})</el-radio-button>
         </el-radio-group>
-        <span class="issues-tip">未确认项发布时自动跳过，修完点「更新发布」即可补发。</span>
+        <span class="issues-tip">点击问题行查看原图。未确认项发布时自动跳过，修完点「更新发布」即可补发。</span>
       </div>
 
       <div class="table-fill">
-        <el-table v-if="filteredBatchIssues.length > 0" :data="filteredBatchIssues" size="small" height="100%">
+        <el-table
+          v-if="filteredBatchIssues.length > 0"
+          :data="filteredBatchIssues"
+          size="small"
+          height="100%"
+          class="is-clickable-rows"
+          highlight-current-row
+          @row-click="previewIssue"
+        >
           <el-table-column label="位置" width="108" align="center">
             <template #default="{ row }">
               第{{ row.pageNo }}页 {{ row.rowIndex !== undefined ? `· 第${row.rowIndex + 1}行` : '' }}
@@ -3151,7 +3173,7 @@ onBeforeUnmount(() => {
                   size="small"
                   type="danger"
                   plain
-                  @click="quickAssignIssueTeacher(row, cand.key)"
+                  @click.stop="quickAssignIssueTeacher(row, cand.key)"
                 >
                   {{ cand.name }}（{{ cand.workStartMonth || cand.category }}{{ cand.identityLast4 ? ' · ' + cand.identityLast4 : '' }}）
                 </el-button>
@@ -3160,8 +3182,8 @@ onBeforeUnmount(() => {
           </el-table-column>
           <el-table-column label="操作" width="186" align="right" fixed="right">
             <template #default="{ row }">
-              <div class="row-actions">
-                <el-button size="small" type="primary" link @click="locateIssueInWorkspace(row)">定位原图</el-button>
+              <div class="row-actions" @click.stop>
+                <el-button v-if="canRenameIssue(row)" size="small" type="primary" link @click="renameIssue(row)">改名</el-button>
                 <template v-if="canReview && row.kind === 'suspected_void'">
                   <el-button size="small" type="danger" link @click="markIssueVoided(row)">作废</el-button>
                   <el-button size="small" type="success" link @click="dismissIssueSuspectedVoid(row)">保留</el-button>
@@ -3278,6 +3300,68 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
+    <!-- 连续花名册和问题汇总共用原图预览 -->
+    <div v-if="slicePreview.visible && canViewOriginal" class="slice-float-backdrop" @click.self="closeSlicePreview">
+      <div class="slice-float-card">
+        <div class="slice-float-header">
+          <div class="slice-float-title">
+            <strong>{{ slicePreview.name }}</strong>
+            <span v-if="slicePreview.issue?.rowIndex !== undefined" class="slice-meta">第 {{ slicePreview.issue.rowIndex + 1 }} 行</span>
+            <span v-if="slicePreview.personCode" class="slice-meta">编号 {{ slicePreview.personCode }}</span>
+            <span class="slice-meta">{{ slicePreview.batchTitle }} · 第 {{ slicePreview.pageNo }} 页</span>
+            <span v-if="slicePreview.effectiveYm" class="slice-meta">起薪 {{ slicePreview.effectiveYm }}</span>
+            <span v-if="slicePreview.monthlyDelta !== null" class="slice-delta">
+              月增资 {{ fmtRosterNum(slicePreview.monthlyDelta) }} 元
+            </span>
+          </div>
+          <div class="slice-float-actions">
+            <el-button
+              v-if="slicePreview.sliceUrl && slicePreview.fullPageUrl && slicePreview.sliceUrl !== slicePreview.fullPageUrl"
+              size="small"
+              plain
+              @click="slicePreview.showFullPage = !slicePreview.showFullPage"
+            >
+              {{ slicePreview.showFullPage ? '只看本人切片' : '查看整页原图' }}
+            </el-button>
+            <el-button
+              v-if="slicePreview.issue && canRenameIssue(slicePreview.issue)"
+              size="small"
+              type="primary"
+              :loading="issueActionBusy"
+              @click="renameIssue(slicePreview.issue)"
+            >改名</el-button>
+            <el-button
+              v-if="!slicePreview.issue"
+              size="small"
+              type="primary"
+              plain
+              @click="jumpToArchiveRow(slicePreview.batchId, slicePreview.pageId, slicePreview.rowId)"
+            >
+              去原页核对/校准
+            </el-button>
+            <el-button
+              v-if="!slicePreview.issue"
+              size="small"
+              plain
+              @click="jumpToPersonHistory(slicePreview.name)"
+            >
+              查历年档案
+            </el-button>
+            <el-button size="small" link @click="closeSlicePreview">关闭</el-button>
+          </div>
+        </div>
+        <div class="slice-float-body" v-loading="slicePreview.loading">
+          <el-alert v-if="slicePreview.error" type="warning" :closable="false" :title="slicePreview.error" />
+          <img
+            v-else-if="slicePreview.showFullPage ? slicePreview.fullPageUrl : slicePreview.sliceUrl"
+            :src="slicePreview.showFullPage ? slicePreview.fullPageUrl : slicePreview.sliceUrl"
+            class="slice-preview-img"
+            alt="工资信息原件切片"
+          />
+        </div>
+      </div>
+    </div>
+
     <!-- 拖入图片全屏提示层 -->
     <div v-if="isDraggingFiles" class="drop-overlay">
       <span>松开鼠标即可导入 JPG / PNG 扫描件</span>
@@ -3364,23 +3448,31 @@ onBeforeUnmount(() => {
     </el-dialog>
 
     <!-- 改 OCR 错字 / 标准表校准并自动重配弹窗 -->
-    <el-dialog v-model="fixDialogVisible" title="修正识别错字 / 工资标准校准" width="680px">
+    <el-dialog
+      v-model="fixDialogVisible"
+      :title="fixNameIndex >= 0 ? '更正识别姓名' : '修正识别错字 / 工资标准校准'"
+      :width="fixNameIndex >= 0 ? '420px' : '680px'"
+    >
+      <div v-if="fixNameIndex >= 0" class="fix-field">
+        <label>姓名</label>
+        <el-input v-model="fixCells[fixNameIndex]" placeholder="请输入正确姓名" />
+      </div>
       <div
-        v-if="fixTargetRow?.calibration?.status === 'mismatch' && fixTargetRow.calibration.issues.length > 0"
+        v-if="fixNameIndex < 0 && fixTargetRow?.calibration?.status === 'mismatch' && fixTargetRow.calibration.issues.length > 0"
         class="fix-cal-alert"
       >
         <div v-for="(issue, i) in fixTargetRow.calibration.issues" :key="i" class="fix-cal-line">
           <span>· {{ issue.message }}</span>
         </div>
       </div>
-      <div class="fix-grid">
+      <div v-if="fixNameIndex < 0" class="fix-grid">
         <div
           v-for="(val, idx) in fixCells"
           :key="idx"
           class="fix-field"
           :class="{ 'is-cal-error': Boolean(fixIssueForCell(idx)) }"
         >
-          <label>{{ pageDetail?.layoutMeta?.headings[idx] || `列 ${idx + 1}` }}</label>
+          <label>{{ fixHeadings[idx] || `列 ${idx + 1}` }}</label>
           <el-input v-model="fixCells[idx]" size="small" />
           <div
             v-if="fixIssueForCell(idx)?.suggestedValues?.length"
@@ -4321,7 +4413,7 @@ onBeforeUnmount(() => {
   border-radius: 4px;
   box-shadow: 0 2px 8px rgba(15, 23, 42, 0.12);
 }
-.roster-table.is-clickable-rows :deep(.el-table__row) {
+.is-clickable-rows :deep(.el-table__row) {
   cursor: pointer;
 }
 .slice-float-backdrop {
