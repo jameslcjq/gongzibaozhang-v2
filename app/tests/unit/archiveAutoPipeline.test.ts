@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -73,6 +74,18 @@ const VALID_PNG_2 = Buffer.from(
   '89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de0000000c49444154789c6360f8cf0000020201007a5f9d0e0000000049454e44ae426082',
   'hex'
 )
+
+it('分块旋转指纹逐字节兼容旧档案，覆盖单行、长图及块边界', () => {
+  for (const [width,height] of [[1,1],[1,129],[513,1],[3,2],[128,128],[257,121],[641,480],[1,65537]]) {
+    const data = Buffer.alloc(width * height * 4)
+    for (let i = 0; i < data.length; i++) data[i] = (i * 127 + (i >>> 8)) % 251
+    const legacy = [0,1,2,3].map(turn => {
+      const image = orientArchiveBitmap(data,width,height,turn,1)
+      return createHash('sha256').update(image.width + ':').update(image.bitmap).digest('hex')
+    }).sort()[0]
+    expect(archivePixelKey(data,width,height)).toBe(legacy)
+  }
+})
 
 describe('阶段 2：工资档案极简自动化流水线（监听入库 / 划掉检测 / 自动匹配 / 重名强提醒 / 遮罩与发布）', () => {
   let root = ''

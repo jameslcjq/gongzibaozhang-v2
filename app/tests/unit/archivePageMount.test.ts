@@ -293,7 +293,7 @@ describe('ArchivePage.vue 挂载防白屏回归', () => {
     } finally { finishImage(null); app.unmount() }
   })
 
-  it('批量跳过的第一条迟到时，翻页不得把剩余行写到新页或显示旧明细', async () => {
+  it.each([false, true])('批量跳过后翻页，回到原页=%s，双击及迟到响应不得继续写入', async returnToFirst => {
     let finish!: () => void
     const first = new Promise<void>(resolve => { finish = resolve })
     const detail = (id: string) => ({
@@ -325,9 +325,11 @@ describe('ArchivePage.vue 挂载防白屏回归', () => {
       ;(group.props['onUpdate:modelValue'] as (v:string)=>void)('pages')
       await vi.waitFor(()=>expect(collectText(root)).toContain('跳过查无此人'))
       const op = click('跳过查无此人')
+      const duplicate = click('跳过查无此人')
       await click('第 2 页')
+      if (returnToFirst) await click('第 1 页')
       finish()
-      await op
+      await Promise.all([op, duplicate])
       await Vue.nextTick()
       expect(api.getPageDetail).toHaveBeenCalledWith('B')
       expect(api.setRowLocalOnly).toHaveBeenCalledTimes(1)

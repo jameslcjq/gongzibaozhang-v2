@@ -779,10 +779,30 @@ export function getArchivePageDetail(db: Database, unitId: string, pageId: strin
 
 /** 旋转后完整像素相同才自动去重；缩略图只能用于提示复核。 */
 export function archivePixelKey(bitmap: Buffer, width: number, height: number): string {
-  const keys: string[] = []
-  for (let turn = 0; turn < 4; turn++) {
-    const image = orientArchiveBitmap(bitmap, width, height, turn, 1)
-    keys.push(createHash('sha256').update(String(image.width) + ':').update(image.bitmap).digest('hex'))
+  const pixels = new Uint32Array(bitmap.buffer, bitmap.byteOffset, width * height)
+  const keys = [createHash('sha256').update(width + ':').update(bitmap).digest('hex')]
+  // Walk each rotated image in output row order. A 64 KiB scratch area
+  // replaces three whole RGBA copies without changing the stored hash.
+  const block = new Uint32Array(Math.min(16384, pixels.length))
+  for (const turn of [1, 2, 3]) {
+    const columns = turn === 2 ? width : height
+    const rows = turn === 2 ? height : width
+    const stride = turn === 1 ? -width : turn === 2 ? -1 : width
+    const hash = createHash('sha256').update(columns + ':')
+    let used = 0
+    for (let row = 0; row < rows; row++) {
+      let index = turn === 1 ? (height - 1) * width + row
+        : turn === 2 ? pixels.length - 1 - row * width : width - 1 - row
+      for (let col = 0; col < columns; col++, index += stride) {
+        block[used++] = pixels[index]
+        if (used === block.length) {
+          hash.update(block)
+          used = 0
+        }
+      }
+    }
+    if (used) hash.update(block.subarray(0, used))
+    keys.push(hash.digest('hex'))
   }
   return keys.sort()[0]
 }
