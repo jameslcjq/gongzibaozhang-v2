@@ -11,6 +11,7 @@ describe('档案中台 JPEG 本地编码缓存', () => {
     const encode = vi.fn(async () => encoded)
     for (let i = 0; i < 2; i++) expect(await cache.encode(input, read, encode, () => true)).toEqual(encoded)
     expect(read).toHaveBeenCalledTimes(2)
+    expect(read).toHaveBeenLastCalledWith(input.sha256)
     expect(encode).toHaveBeenCalledTimes(1)
     await cache.encode({ ...input, turn: 1 }, read, encode, () => true)
     await cache.encode({ ...input, schoolUid: 's2' }, read, encode, () => true)

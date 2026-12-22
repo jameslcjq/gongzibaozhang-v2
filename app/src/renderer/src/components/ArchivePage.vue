@@ -1367,8 +1367,14 @@ async function authorizedImage(pageId: string, fileId: string, turn: 0 | 1 | 2 |
   const fullPageUrl = same && old.turn === turn ? old.fullPageUrl : await buildOrientedImageDataUrl(preview.dataUrl, turn)
   if (!current() || !canViewOriginal.value || revision !== previewCacheRevision) return
   const entry = { preview, turn, fullPageUrl }
-  const bytes = archivePreviewBytes(fullPageUrl, layout?.width ?? 0, layout?.height ?? 0, layout)
-  pageSliceCache.set(pageId, entry, bytes + preview.dataUrl.length * 2 + (preview.byteLength || 0))
+  // OCR geometry can be missing or downscaled. Account for the actual decoded
+  // bitmap even on a page with no OCR or mask.
+  if (preview.sha256 && typeof Image !== 'undefined') {
+    const image = await loadImage(fullPageUrl)
+    if (!current() || !canViewOriginal.value || revision !== previewCacheRevision) return
+    const bytes = archivePreviewBytes(fullPageUrl, image.naturalWidth, image.naturalHeight, layout)
+    pageSliceCache.set(pageId, entry, bytes + preview.dataUrl.length * 2 + (preview.byteLength || 0))
+  }
   return entry
 }
 
@@ -2040,10 +2046,11 @@ async function syncCurrentBatchToHub(
             fileId: p.fileId, sha256: p.sha256,
             turn: detail.layoutMeta.turn, maxBytes: st.maxBytes || 1_048_576
           },
-          () => window.salaryApi.payrollArchive.viewOriginal(p.fileId),
+          known => window.salaryApi.payrollArchive.viewOriginal(p.fileId, known),
           renderOrientedCompressedJpeg,
           current
         )
+        if (!current()) throw new Error('档案单位或权限已变化，停止上传')
         const res = await window.salaryApi.payrollArchive.publishPageToHub({
           batchId,
           pageId: p.pageId,
