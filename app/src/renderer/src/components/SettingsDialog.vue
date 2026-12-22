@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, reactive, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { notifySyncDataChanged } from '../syncDataRefresh'
+import { createSettingsPanelReads, licensedSettingsSections, sectionsForSettingsTab, type SettingsSection } from '../composables/settingsPanelReads'
 import AutoVoucherGenerateRulesPage from './AutoVoucherGenerateRulesPage.vue'
 import { buildRecycleBinRestoreNotice } from '../utils/recycleBinRestoreMessage'
 import {
@@ -85,8 +86,8 @@ const recycleRestoringId = ref<number | null>(null)
 const recycleRevertingId = ref<number | null>(null)
 const retireBatchKind = 'worksheet.retire-active-employee'
 const activeTab = ref('unit')
-// 「备份与恢复」页内的子切换：备份、操作历史、回收站三块共用一个页签，
-// 各自都带一张大表，堆在一起要滚很久。数据在打开设置时已一次性全刷，切换不再请求。
+// 「备份与恢复」页内的子切换：备份与回收站共用一个页签，
+// 每次打开只为当前可见子页读取数据，切换到已读子页复用本次会话的数据。
 const dataMaintenanceView = ref<'backup' | 'recycle'>('backup')
 const appVersion = ref('dev')
 const ARCHIVE_AUTO_UPLOAD_STORAGE_KEY = 'archive.autoUploadAfterOcr'
@@ -170,66 +171,36 @@ const unitLockMessage = computed(() => {
   return `系统已有业务数据（${tableNames}${suffix}，共 ${unitSettingsLock.value.rowCount} 行），单位基础信息已锁定；预算项目编码和五险/个税/公积金缴存账户仍可修改。`
 })
 
-watch(
-  () => props.modelValue,
-  (visible) => {
-    if (visible) {
-      activeTab.value = normalizeSettingsTab(props.initialTab)
-      archiveAutoUploadEnabled.value =
-        typeof window !== 'undefined' ? window.localStorage.getItem(ARCHIVE_AUTO_UPLOAD_STORAGE_KEY) !== '0' : true
-      void refreshBackupLists()
-      void loadUnitSettings()
-      void loadAppVersion()
-      if (props.licenseValid !== false) {
-        void refreshRecycleBin()
-        void loadPayrollSettings()
-        void loadExternalSites()
-        void loadVoucherRules()
-        void loadBudgetPersonnelRules()
-      }
-    }
-  }
-)
+const sectionReads = createSettingsPanelReads()
+const sectionReady = (...keys: SettingsSection[]) => keys.every(key => sectionReads.ready.has(key))
+const sectionBusy = (...keys: SettingsSection[]) => keys.some(key => sectionReads.busy.has(key))
 
-watch(
-  () => props.licenseValid,
-  (valid, prev) => {
-    if (props.modelValue && valid && prev === false) {
-      void refreshRecycleBin()
-      void loadPayrollSettings()
-      void loadExternalSites()
-      void loadVoucherRules()
-      void loadBudgetPersonnelRules()
-    }
-  }
-)
-
-watch(
-  () => props.initialTab,
-  (tab) => {
-    if (props.modelValue && tab) activeTab.value = normalizeSettingsTab(tab)
-  }
-)
-
-async function loadAppVersion() {
+async function loadAppVersion(isCurrent: () => boolean): Promise<boolean> {
   try {
-    appVersion.value = await window.salaryApi.getAppVersion()
+    const version = await window.salaryApi.getAppVersion()
+    if (!isCurrent()) return false
+    appVersion.value = version
+    return true
   } catch {
-    appVersion.value = 'dev'
+    if (isCurrent()) appVersion.value = 'dev'
+    return false
   }
 }
 
-async function loadUnitSettings() {
+async function loadUnitSettings(isCurrent: () => boolean): Promise<boolean> {
   try {
     const [settings, lockState] = await Promise.all([
       window.salaryApi.getUnitSettings(),
       window.salaryApi.getUnitSettingsLockState()
     ])
+    if (!isCurrent()) return false
     unitSettingsLock.value = lockState
     Object.assign(unitForm, settings)
     syncTaxPayeeWithSocial()
+    return true
   } catch (error) {
-    console.warn('读取单位设置失败', error)
+    if (isCurrent()) console.warn('读取单位设置失败', error)
+    return false
   }
 }
 
@@ -250,12 +221,13 @@ const externalSiteCreds = reactive<Record<ExternalSiteKey, ExternalSiteCredForm>
   emptyExternalSiteCreds()
 )
 
-async function loadExternalSites() {
+async function loadExternalSites(isCurrent: () => boolean): Promise<boolean> {
   try {
     const [urls, creds] = await Promise.all([
       window.salaryApi.getExternalSiteUrls(),
       window.salaryApi.getExternalSiteCredentials()
     ])
+    if (!isCurrent()) return false
     Object.assign(externalSiteForm, urls)
     for (const def of externalSiteDefs) {
       externalSiteCreds[def.key].code = creds[def.key]?.code ?? ''
@@ -263,12 +235,15 @@ async function loadExternalSites() {
       externalSiteCreds[def.key].password = ''
       externalSiteCreds[def.key].hasPassword = !!creds[def.key]?.hasPassword
     }
+    return true
   } catch (error) {
-    console.warn('读取外部站点配置失败', error)
+    if (isCurrent()) console.warn('读取外部站点配置失败', error)
+    return false
   }
 }
 
 async function saveExternalSites() {
+  if (!sectionReady('external') || props.licenseValid === false) return
   externalSiteSaving.value = true
   try {
     Object.assign(externalSiteForm, await window.salaryApi.setExternalSiteUrls({ ...externalSiteForm }))
@@ -298,6 +273,7 @@ function resetExternalSites() {
 }
 
 async function saveUnitSettings(successMessage?: string): Promise<boolean> {
+  if (!sectionReady('unit')) return false
   unitSaving.value = true
   try {
     const next = await window.salaryApi.setUnitSettings(buildUnitSettingsPayload())
@@ -321,11 +297,15 @@ async function saveUnitSettings(successMessage?: string): Promise<boolean> {
   }
 }
 
-async function loadPayrollSettings(): Promise<void> {
+async function loadPayrollSettings(isCurrent: () => boolean): Promise<boolean> {
   try {
-    Object.assign(payrollSettings, await window.salaryApi.getMonthlyPayrollSettings())
+    const settings = await window.salaryApi.getMonthlyPayrollSettings()
+    if (!isCurrent()) return false
+    Object.assign(payrollSettings, settings)
+    return true
   } catch {
-    // 读不到就维持默认口径（工资表 + 补扣工资），不打断设置页其余部分。
+    // 读取失败不把默认值当已加载，不允许意外覆盖真实工资配置。
+    return false
   }
 }
 
@@ -335,6 +315,7 @@ async function loadPayrollSettings(): Promise<void> {
  * 后者会 emit('changed')，外面据此刷新工资报账页。
  */
 async function saveSalarySettings(): Promise<void> {
+  if (!sectionReady('unit', 'salary') || props.licenseValid === false) return
   const rawRate = unitForm.largeMedicalMonthlyRate as unknown
   const parsedRate = rawRate === null || rawRate === undefined || String(rawRate).trim() === ''
     ? NaN
@@ -469,27 +450,39 @@ async function autofillBudgetProjectCodes() {
   }
 }
 
-async function refreshBackupLists() {
+async function readBackupLists(isCurrent: () => boolean): Promise<boolean> {
   fullBackupsLoading.value = true
   try {
-    fullBackups.value = await window.salaryApi.listFullBackups()
+    const rows = await window.salaryApi.listFullBackups()
+    if (!isCurrent()) return false
+    fullBackups.value = rows
+    return true
   } catch (error) {
-    console.warn('读取备份列表失败', error)
+    if (isCurrent()) console.warn('读取备份列表失败', error)
+    return false
   } finally {
-    fullBackupsLoading.value = false
+    if (isCurrent()) fullBackupsLoading.value = false
   }
 }
 
-async function refreshRecycleBin() {
+async function readRecycleBin(isCurrent: () => boolean): Promise<boolean> {
   recycleLoading.value = true
   try {
-    recycleBatches.value = await window.salaryApi.listRecycleBinBatches(200)
+    const rows = await window.salaryApi.listRecycleBinBatches(200)
+    if (!isCurrent()) return false
+    recycleBatches.value = rows
+    return true
   } catch (error) {
-    console.warn('读取回收站列表失败', error)
+    if (isCurrent()) console.warn('读取回收站列表失败', error)
+    return false
   } finally {
-    recycleLoading.value = false
+    if (isCurrent()) recycleLoading.value = false
   }
 }
+
+const refreshBackupLists = () => props.modelValue ? sectionReads.load('backup', readBackupLists, true) : Promise.resolve()
+const refreshRecycleBin = () => props.modelValue && props.licenseValid !== false
+  ? sectionReads.load('recycle', readRecycleBin, true) : Promise.resolve()
 
 async function createFullBackup() {
   creatingFullBackup.value = true
@@ -648,7 +641,7 @@ async function wipeAll() {
   try {
     const summary = await window.salaryApi.wipeAllData()
     ElMessage.success(`已清空 ${summary.tables} 张业务表/记录表，共 ${summary.rows} 行，并已解除原双机同步配对`)
-    await Promise.all([loadUnitSettings(), refreshRecycleBin()])
+    if (props.modelValue) await Promise.all([sectionReads.load('unit', loadUnitSettings, true), refreshRecycleBin()])
     notifySyncDataChanged()
     emit('changed')
   } catch (error) {
@@ -735,20 +728,24 @@ function notifyBudgetRulesChanged() {
   }
 }
 
-async function loadBudgetPersonnelRules() {
+async function loadBudgetPersonnelRules(isCurrent: () => boolean): Promise<boolean> {
   budgetRulesLoading.value = true
   try {
     const state = await window.salaryApi.budgetPersonnel.getRules()
+    if (!isCurrent()) return false
     budgetRuleState.value = state
     budgetRulesJsonDraft.value = JSON.stringify(state.rules, null, 2)
+    return true
   } catch (error) {
-    ElMessage.error((error as Error).message || '读取预算更新规则失败')
+    if (isCurrent()) ElMessage.error((error as Error).message || '读取预算更新规则失败')
+    return false
   } finally {
-    budgetRulesLoading.value = false
+    if (isCurrent()) budgetRulesLoading.value = false
   }
 }
 
 async function saveBudgetPersonnelRules() {
+  if (!sectionReady('budget') || props.licenseValid === false) return
   let parsed: unknown
   try {
     parsed = JSON.parse(budgetRulesJsonDraft.value)
@@ -829,6 +826,71 @@ function recycleKindText(kind: string): string {
   return kind
 }
 
+const sectionLoaders = {
+  unit: loadUnitSettings,
+  salary: loadPayrollSettings,
+  external: loadExternalSites,
+  voucher: async (isCurrent: () => boolean) => {
+    // Wait until the lazy tab's editor exists; the parent owns the only library read.
+    await nextTick()
+    if (!isCurrent() || !autoVoucherRulesEditor.value) return false
+    return loadVoucherRules(isCurrent)
+  },
+  budget: loadBudgetPersonnelRules,
+  backup: readBackupLists,
+  recycle: readRecycleBin,
+  about: loadAppVersion
+}
+
+function loadActiveSettings() {
+  if (!props.modelValue) return
+  for (const key of sectionsForSettingsTab(activeTab.value, dataMaintenanceView.value, props.licenseValid !== false)) {
+    void sectionReads.load(key, sectionLoaders[key])
+  }
+}
+
+function resetSettingsReadScope() {
+  sectionReads.invalidate()
+  // Do not retain prior database/authorization list rows or credentials in the next open.
+  fullBackups.value = []
+  recycleBatches.value = []
+  fullBackupsLoading.value = false
+  recycleLoading.value = false
+  voucherRulesLoading.value = false
+  budgetRulesLoading.value = false
+  Object.assign(externalSiteCreds, emptyExternalSiteCreds())
+}
+
+watch(
+  [() => props.modelValue, () => props.databasePath],
+  ([visible], previous) => {
+    resetSettingsReadScope()
+    if (visible) {
+      if (!previous?.[0]) activeTab.value = normalizeSettingsTab(props.initialTab)
+      archiveAutoUploadEnabled.value =
+        typeof window !== 'undefined' ? window.localStorage.getItem(ARCHIVE_AUTO_UPLOAD_STORAGE_KEY) !== '0' : true
+      void nextTick(loadActiveSettings)
+    }
+  },
+  { immediate: true }
+)
+
+watch(() => props.initialTab, tab => {
+  if (props.modelValue && tab) activeTab.value = normalizeSettingsTab(tab)
+})
+
+watch(() => props.licenseValid, () => {
+  sectionReads.invalidate(licensedSettingsSections)
+  recycleBatches.value = []
+  recycleLoading.value = false
+  voucherRulesLoading.value = false
+  budgetRulesLoading.value = false
+  Object.assign(externalSiteCreds, emptyExternalSiteCreds())
+  loadActiveSettings()
+}, { flush: 'post' })
+
+watch([activeTab, dataMaintenanceView], loadActiveSettings, { flush: 'post' })
+
 function close() {
   emit('update:modelValue', false)
 }
@@ -851,6 +913,11 @@ function formatSize(bytes: number): string {
   >
     <el-tabs v-model="activeTab" class="settings-tabs">
       <el-tab-pane label="单位信息" name="unit">
+        <div v-if="!(sectionReady('unit'))" class="settings-section" role="status">
+          <p>{{ sectionBusy('unit') ? '正在读取设置…' : '读取设置失败，请重试' }}</p>
+          <el-button v-if="!sectionBusy('unit')" size="small" @click="loadActiveSettings">重新读取</el-button>
+        </div>
+        <div v-show="sectionReady('unit')">
         <div class="settings-section">
           <h4>单位信息</h4>
           <p v-if="unitSettingsLock.locked" class="unit-lock-tip">{{ unitLockMessage }}</p>
@@ -1018,9 +1085,15 @@ function formatSize(bytes: number): string {
             </div>
           </el-form>
         </div>
+        </div>
       </el-tab-pane>
 
-      <el-tab-pane label="工资设置" name="salary">
+      <el-tab-pane label="工资设置" name="salary" lazy>
+        <div v-if="!(props.licenseValid !== false && sectionReady('unit', 'salary'))" class="settings-section" role="status">
+          <p>{{ props.licenseValid === false ? '授权后可读取本页设置' : (sectionBusy('unit', 'salary') ? '正在读取设置…' : '读取设置失败，请重试') }}</p>
+          <el-button v-if="props.licenseValid !== false && !sectionBusy('unit', 'salary')" size="small" @click="loadActiveSettings">重新读取</el-button>
+        </div>
+        <div v-show="props.licenseValid !== false && sectionReady('unit', 'salary')">
         <div class="settings-section">
           <h4>工资设置</h4>
           <p>按单位口径设定，设一次即可，两台客户端保持一致。</p>
@@ -1100,9 +1173,15 @@ function formatSize(bytes: number): string {
             </div>
           </el-form>
         </div>
+        </div>
       </el-tab-pane>
 
-      <el-tab-pane label="外部站点" name="external-sites">
+      <el-tab-pane label="外部站点" name="external-sites" lazy>
+        <div v-if="!(props.licenseValid !== false && sectionReady('external'))" class="settings-section" role="status">
+          <p>{{ props.licenseValid === false ? '授权后可读取本页设置' : (sectionBusy('external') ? '正在读取设置…' : '读取设置失败，请重试') }}</p>
+          <el-button v-if="props.licenseValid !== false && !sectionBusy('external')" size="small" @click="loadActiveSettings">重新读取</el-button>
+        </div>
+        <div v-show="props.licenseValid !== false && sectionReady('external')">
         <div class="settings-section">
           <h4>外部站点</h4>
           <p>
@@ -1153,9 +1232,15 @@ function formatSize(bytes: number): string {
             </div>
           </el-form>
         </div>
+        </div>
       </el-tab-pane>
 
-      <el-tab-pane label="规则库" name="voucher-rules">
+      <el-tab-pane label="规则库" name="voucher-rules" lazy>
+        <div v-if="!(props.licenseValid !== false && sectionReady('voucher'))" class="settings-section" role="status">
+          <p>{{ props.licenseValid === false ? '授权后可读取本页设置' : (sectionBusy('voucher') ? '正在读取设置…' : '读取设置失败，请重试') }}</p>
+          <el-button v-if="props.licenseValid !== false && !sectionBusy('voucher')" size="small" @click="loadActiveSettings">重新读取</el-button>
+        </div>
+        <div v-show="props.licenseValid !== false && sectionReady('voucher')">
         <div class="settings-section voucher-rule-toolbar">
           <div>
             <div class="voucher-rule-heading">
@@ -1343,10 +1428,16 @@ function formatSize(bytes: number): string {
         </div>
 
         <el-divider />
-        <AutoVoucherGenerateRulesPage ref="autoVoucherRulesEditor" :auto-load="props.licenseValid !== false" />
+        <AutoVoucherGenerateRulesPage ref="autoVoucherRulesEditor" :auto-load="false" />
+        </div>
       </el-tab-pane>
 
-      <el-tab-pane label="预算规则" name="budget-rules">
+      <el-tab-pane label="预算规则" name="budget-rules" lazy>
+        <div v-if="!(props.licenseValid !== false && sectionReady('budget'))" class="settings-section" role="status">
+          <p>{{ props.licenseValid === false ? '授权后可读取本页设置' : (sectionBusy('budget') ? '正在读取设置…' : '读取设置失败，请重试') }}</p>
+          <el-button v-if="props.licenseValid !== false && !sectionBusy('budget')" size="small" @click="loadActiveSettings">重新读取</el-button>
+        </div>
+        <div v-show="props.licenseValid !== false && sectionReady('budget')">
         <div class="settings-section voucher-rule-toolbar" v-loading="budgetRulesLoading">
           <div>
             <div class="voucher-rule-heading">
@@ -1386,9 +1477,10 @@ function formatSize(bytes: number): string {
             class="budget-rules-json-editor"
           />
         </div>
+        </div>
       </el-tab-pane>
 
-      <el-tab-pane label="备份与恢复" name="database">
+      <el-tab-pane label="备份与恢复" name="database" lazy>
         <div class="settings-section">
           <h4>备份与恢复</h4>
           <p>数据库备份、删除前的数据快照，都在这一页。</p>
@@ -1398,7 +1490,7 @@ function formatSize(bytes: number): string {
           </el-radio-group>
         </div>
 
-        <div v-show="dataMaintenanceView === 'backup'">
+        <div v-if="dataMaintenanceView === 'backup'">
         <div class="settings-section">
           <h4>全量备份</h4>
           <p>包含：业务数据库、发票图片/附件、数据导入、工资数据、数据输出。保留：本机授权、备份库、登录缓存。</p>
@@ -1415,7 +1507,7 @@ function formatSize(bytes: number): string {
         </div>
 
         <el-table
-          :data="fullBackups"
+          :data="sectionReady('backup') ? fullBackups : []"
           v-loading="fullBackupsLoading"
           border
           size="small"
@@ -1435,7 +1527,7 @@ function formatSize(bytes: number): string {
         </el-table>
         </div>
 
-        <div v-show="dataMaintenanceView === 'recycle'">
+        <div v-if="dataMaintenanceView === 'recycle' && props.licenseValid !== false">
         <div class="settings-section">
           <h4>回收站</h4>
           <p>删除、清空、替换前的数据快照会永久留痕；恢复时只补回不存在的原记录，不覆盖当前数据。</p>
@@ -1445,7 +1537,7 @@ function formatSize(bytes: number): string {
           </div>
         </div>
 
-        <el-table :data="recycleBatches" v-loading="recycleLoading" border size="small" height="420">
+        <el-table :data="sectionReady('recycle') ? recycleBatches : []" v-loading="recycleLoading" border size="small" height="420">
           <el-table-column prop="id" label="批次" width="78" />
           <el-table-column prop="createdAt" label="时间" min-width="170" />
           <el-table-column label="类型" width="130">
@@ -1482,7 +1574,7 @@ function formatSize(bytes: number): string {
         </div>
       </el-tab-pane>
 
-      <el-tab-pane label="基础对照表" name="lookups">
+      <el-tab-pane label="基础对照表" name="lookups" lazy>
         <div class="settings-section">
           <h4>基础对照表</h4>
           <p>乡镇工作年限、学校对照属于基础数据，一键清空时会自动保留。</p>
@@ -1493,11 +1585,11 @@ function formatSize(bytes: number): string {
         </div>
       </el-tab-pane>
 
-      <el-tab-pane v-if="showInternalTools" label="采集助手" name="automation">
+      <el-tab-pane v-if="showInternalTools" label="采集助手" name="automation" lazy>
         <component :is="AutomationDiagnosticsPage" />
       </el-tab-pane>
 
-      <el-tab-pane label="关于" name="about">
+      <el-tab-pane label="关于" name="about" lazy>
         <div class="about-panel">
           <div class="about-brand">
             <div class="about-mark">资</div>
@@ -1527,7 +1619,7 @@ function formatSize(bytes: number): string {
         </div>
       </el-tab-pane>
 
-      <el-tab-pane label="危险操作" name="danger">
+      <el-tab-pane label="危险操作" name="danger" lazy>
         <div class="settings-section danger-section">
           <h4>危险操作</h4>
           <p>彻底清空本机主要业务数据（含三张工资表、历史工资、校聘人员工资、报账发票与批次、差旅本地编辑记录），解锁单位设置并解除双机同步配对；基础对照、规则库、打印设置、授权信息与云端差旅申请主本会保留。先建一份全量备份再操作。</p>

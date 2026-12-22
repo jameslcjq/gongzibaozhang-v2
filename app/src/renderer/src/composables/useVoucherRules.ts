@@ -180,19 +180,25 @@ export function useVoucherRules(deps: {
     deps.autoVoucherRulesEditor.value?.applyRuleLibrary(normalized.autoVoucherGenerateRules)
   }
 
-  async function loadVoucherRules() {
+  async function loadVoucherRules(isCurrent: () => boolean = () => true): Promise<boolean> {
     deps.voucherRulesLoading.value = true
     try {
-      applyRuleLibrary(await window.salaryApi.getRuleLibrary())
+      const library = await window.salaryApi.getRuleLibrary()
+      if (!isCurrent()) return false
+      applyRuleLibrary(library)
+      return true
     } catch (error) {
+      if (!isCurrent()) return false
       ElMessage.error(error instanceof Error ? error.message : '加载规则库失败')
+      // Retain the fallback for display only; caller must not enable saving until a read succeeds.
       applyRuleLibrary(normalizeUnifiedRuleLibrary({
         libraryVersion: UNIFIED_RULE_LIBRARY_VERSION,
         voucherCheckRules: createDefaultVoucherCheckRuleLibrary(),
         autoVoucherGenerateRules: deps.autoVoucherRulesEditor.value?.getRuleLibrary()
       }))
+      return false
     } finally {
-      deps.voucherRulesLoading.value = false
+      if (isCurrent()) deps.voucherRulesLoading.value = false
     }
   }
 
