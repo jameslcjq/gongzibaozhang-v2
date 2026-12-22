@@ -255,6 +255,7 @@ describe('MonthlyPayrollPage.vue SFC 挂载回归（防止 <script setup> TDZ �
     expect(refreshFromSync).toBeDefined()
     await refreshFromSync!()
     expect(salaryApi.listMonthlyPayrollRuns).toHaveBeenCalledTimes(1)
+    expect(salaryApi.listMonthlyPayrollRuns).toHaveBeenCalledWith({ year: expect.any(Number), month: expect.any(Number) })
     expect(salaryApi.listMonthlyPayrollSourceVersions).toHaveBeenCalledTimes(1)
     expect(salaryApi.getUnitSettings).toHaveBeenCalledTimes(1)
     expect(salaryApi.getMonthlyPayrollSettings).toHaveBeenCalledTimes(1)

@@ -440,7 +440,9 @@ export async function listMonthlyPayrollRuns(): Promise<MonthlyPayrollRun[]> {
 // 历史列表精简版：不取体积巨大的 report_snapshot（整套报表 JSON），只用 json_extract 取出对账摘要。
 // 历史表格的对账状态列只需要这一个小字段；点开某条报表时走 getMonthlyPayrollRunReport 懒加载完整快照。
 // list-runs 有 15+ 个触发点，避免每次把所有月份的完整报表 JSON 反复 parse + 走 IPC。
-export async function listMonthlyPayrollRunListItems(): Promise<MonthlyPayrollRun[]> {
+export async function listMonthlyPayrollRunListItems(period?: { year: number; month: number }): Promise<MonthlyPayrollRun[]> {
+  if (period !== undefined && (!Number.isSafeInteger(period?.year) || !Number.isInteger(period.month) ||
+      period.month < 1 || period.month > 12)) throw new Error('无效的报账月份')
   const database = await getDatabase()
   const startedAt = Date.now()
   const rows = await all<Record<string, unknown>>(
@@ -460,7 +462,8 @@ export async function listMonthlyPayrollRunListItems(): Promise<MonthlyPayrollRu
       CASE WHEN report_snapshot IS NULL THEN 0 ELSE 1 END AS has_report_snapshot,
       quota_match_local_summary,
       created_at
-     FROM monthly_payroll_runs ORDER BY created_at DESC`
+     FROM monthly_payroll_runs ${period ? 'WHERE year = ? AND month = ?' : ''} ORDER BY created_at DESC`,
+    period ? [period.year, period.month] : []
   )
   const items = rows.map((row) => {
     const item = mapRunRow(row)

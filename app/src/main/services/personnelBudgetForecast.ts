@@ -331,8 +331,29 @@ const BUDGET_HEADER_CACHE_LIMIT = 128
 const budgetHeaderCache = new Map<string, { sha256: string; sheets: BudgetSheetHeaderKinds[] }>()
 const budgetHeaderPending = new Map<string, Promise<BudgetSheetHeaderKinds[]>>()
 
-/** Only cache header classifications, never workbook rows or budget amounts. */
+const scansInProgress = new Map<string, Promise<BudgetSheetHeaderKinds[]>>()
+
+function scanIdentity(path: string) {
+  const info = statSync(path, { bigint: true })
+  return [path, info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join('|')
+}
+
+// The metadata key lives only as long as the concurrent read. A later scan
+// must hash again even if path, timestamps and size all appear unchanged.
 async function readBudgetHeaderKinds(path: string): Promise<BudgetSheetHeaderKinds[]> {
+  const key = scanIdentity(path)
+  const pending = scansInProgress.get(key)
+  if (pending) return pending
+  const request = readVerifiedBudgetHeaders(path).then(result => {
+    if (key !== scanIdentity(path)) throw new Error('预算来源文件已变化，暂不采用扫描结果')
+    return result
+  })
+  scansInProgress.set(key, request)
+  try { return await request } finally { scansInProgress.delete(key) }
+}
+
+/** Only cache header classifications, never workbook rows or budget amounts. */
+async function readVerifiedBudgetHeaders(path: string): Promise<BudgetSheetHeaderKinds[]> {
   const sha256 = await hashPayrollSourceAsync(path)
   const cached = budgetHeaderCache.get(path)
   if (cached?.sha256 === sha256) {

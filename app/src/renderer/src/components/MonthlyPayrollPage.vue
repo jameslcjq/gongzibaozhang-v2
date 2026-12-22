@@ -145,6 +145,7 @@ const voucherPrintTotalPages = ref<number | null>(null)
 const voucherPrintTotalPagesLoading = ref(false)
 let voucherPageSummaryRequestId = 0
 let historyReportRequestId = 0
+let historyListRequestId = 0
 let sourceVersionsRequestId = 0
 const currentDate = ref(new Date())
 let currentDateTimer: ReturnType<typeof setInterval> | null = null
@@ -188,6 +189,8 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  historyListRequestId++
+  historyReportRequestId++
   if (currentDateTimer) clearInterval(currentDateTimer)
   if (salaryPreviewTimer) clearTimeout(salaryPreviewTimer)
   clearPushResetTimers()
@@ -372,20 +375,26 @@ async function loadMonthlyPayrollSettings(): Promise<void> {
 }
 
 async function refreshHistory(options: { autoOpenCurrentMonth?: boolean; includeRelated?: boolean } = {}): Promise<MonthlyPayrollRun[]> {
+  const request = ++historyListRequestId
+  const month = selectedMonthLabel.value
+  const current = () => request === historyListRequestId && month === selectedMonthLabel.value
   historyLoading.value = true
   try {
-    const nextHistory = await window.salaryApi.listMonthlyPayrollRuns()
+    const nextHistory = await window.salaryApi.listMonthlyPayrollRuns({ ...selectedPeriod.value })
+    if (!current()) return []
     history.value = nextHistory
     if (options.includeRelated !== false) {
       await refreshSchoolHireHistory()
+      if (!current()) return []
       await refreshSourceVersions()
     }
+    if (!current()) return []
     if (options.autoOpenCurrentMonth) {
       await openLatestSelectedMonthReport(nextHistory)
     }
     return nextHistory
   } finally {
-    historyLoading.value = false
+    if (request === historyListRequestId) historyLoading.value = false
   }
 }
 
@@ -832,6 +841,13 @@ const selectedMonthDisplay = computed(() => `${selectedPeriod.value.year}年${se
 const selectedPeriodText = computed(
   () => `${selectedPeriod.value.year}-${String(selectedPeriod.value.month).padStart(2, '0')}`
 )
+// The history panel groups every version of a month together with its
+// school-hire outputs. One logical page is a complete month, never a row slice.
+watch(selectedMonthLabel, () => {
+  historyReportRequestId++
+  history.value = []
+  void refreshHistory({ includeRelated: false })
+}, { flush: 'sync' })
 watch(selectedMonth, () => {
   ++schoolHirePreviewSequence; ++schoolHireBundleSequence; schoolHireBundle.value = null; schoolHireCompositionError.value = ''; selectedSchoolHireReport.value = null; schoolHireReportHtml.value = ''; schoolHirePrintSheet.value = null; reportGroup.value = 'regular'
   manuallySelectedSourceVersionIds.value = {}
@@ -1557,7 +1573,10 @@ async function runGenerate(writeBack?: MonthlyPayrollWriteBackPreview): Promise<
       if (next.monthlyPayrollReport) {
         showReportSnapshot(next.monthlyPayrollReport)
         selectedReportRunId.value = null
-        void refreshHistory().then((nextHistory) => {
+        const refreshed = refreshHistory()
+        const request = historyListRequestId
+        void refreshed.then((nextHistory) => {
+          if (request !== historyListRequestId) return
           const latest = pickLatestMonthRun(
             nextHistory.filter((row) => row.year === selectedPeriod.value.year && row.month === selectedPeriod.value.month)
           )

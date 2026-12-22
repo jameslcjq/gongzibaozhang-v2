@@ -64,8 +64,8 @@ export function registerPrintAndRunsIpc(ipcMain: Pick<IpcMain, 'handle'>): void 
     }
   )
 
-  ipcMain.handle('monthly-payroll:list-runs', (): Promise<MonthlyPayrollRun[]> =>
-    listMonthlyPayrollRunListItems()
+  ipcMain.handle('monthly-payroll:list-runs', (_event, period?: { year: number; month: number }): Promise<MonthlyPayrollRun[]> =>
+    listMonthlyPayrollRunListItems(period)
   )
 
   // 后台预热工资表打印页数统计：源文件一被选中就先算好落库，用户点“生成”时缓存命中近零耗时。
