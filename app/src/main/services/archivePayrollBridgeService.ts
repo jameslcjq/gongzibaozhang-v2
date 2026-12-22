@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import type { Database } from 'better-sqlite3'
 import type {
   ArchiveBatchCalibrationRowIssue,
@@ -601,6 +601,7 @@ export function extractBriefRecordsFromArchiveBatches(
 }
 
 type ReadinessEntry = {
+  revision: string
   key: string
   batches: ArchiveBatchPayrollSummary[]
   totalEntryCount: number
@@ -633,6 +634,7 @@ export function getArchivePayrollYearReadiness(
       year: targetYear,
       watcherProcessingCount: watcher.processingCount,
       watcherQueueLength: watcher.queueLength,
+      revision: readinessCache.revision,
       batches: readinessCache.batches,
       totalEntryCount: readinessCache.totalEntryCount,
       totalIssueCount: readinessCache.totalIssueCount
@@ -651,13 +653,15 @@ export function getArchivePayrollYearReadiness(
   }
   const totalEntryCount = summaries.reduce((acc, s) => acc + s.entryCount, 0)
   const totalIssueCount = summaries.reduce((acc, s) => acc + s.issueCount, 0)
+  const revision = randomUUID()
   if (!db.inTransaction && sigKey === archiveDataVersion(db)) {
     if (!cache.has(key) && cache.size >= 4) cache.clear()
-    cache.set(key, { key: sigKey, batches: summaries, totalEntryCount, totalIssueCount })
+    cache.set(key, { revision, key: sigKey, batches: summaries, totalEntryCount, totalIssueCount })
     readinessByConnection.set(db, cache)
   }
   return {
     year: targetYear,
+    revision,
     watcherProcessingCount: watcher.processingCount,
     watcherQueueLength: watcher.queueLength,
     batches: summaries,

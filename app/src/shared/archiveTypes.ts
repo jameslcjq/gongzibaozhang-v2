@@ -708,6 +708,7 @@ export type ArchiveBatchPayrollSummary = {
 }
 
 export type ArchivePayrollYearReadiness = {
+  revision?: string
   year: number
   watcherProcessingCount: number
   watcherQueueLength: number

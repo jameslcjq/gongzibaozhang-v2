@@ -331,7 +331,7 @@ let archiveReadinessInFlight: { session: AuthSession; year: number; promise: Pro
 let archiveReadinessRequestSeq = 0
 
 function refreshArchiveYearReadiness(passive = false): Promise<void> {
-  if (!isLoggedIn.value || !canUsePermission('archive.view')) {
+  if (!isLoggedIn.value || !isLicenseValid.value || !canUsePermission('archive.view')) {
     archiveYearReadiness.value = null
     return Promise.resolve()
   }
@@ -343,9 +343,13 @@ function refreshArchiveYearReadiness(passive = false): Promise<void> {
   const requestSeq = ++archiveReadinessRequestSeq
   const promise = (async () => {
     try {
-      const readiness = await window.salaryApi.payrollArchive.getYearReadiness(year)
+      const old = archiveYearReadiness.value
+      const readiness = passive && old?.year === year && old.revision && !old.watcherProcessingCount && !old.watcherQueueLength
+        ? await window.salaryApi.payrollArchive.checkYearReadiness(year, old.revision)
+        : await window.salaryApi.payrollArchive.getYearReadiness(year)
+      if (!readiness) return
       if (archiveReadinessRequestSeq === requestSeq && authSession.value === session &&
-          isLoggedIn.value && canUsePermission('archive.view') && year === new Date().getFullYear()) {
+          isLoggedIn.value && isLicenseValid.value && canUsePermission('archive.view') && year === new Date().getFullYear()) {
         archiveYearReadiness.value = readiness
       }
     } catch {
@@ -529,10 +533,20 @@ watch(selectedWorksheetId, () => {
 watch([search, activeView], () => { page.value = 1 })
 watch(isLicenseValid, (valid) => { if (!valid) invalidateRecords(true) })
 watch(authSession, () => invalidateRecords(true))
+watch([authSession, isLicenseValid], () => {
+  archiveReadinessRequestSeq++
+  archiveReadinessInFlight = undefined
+  archiveYearReadiness.value = null
+}, { flush: 'sync' })
 
+let summaryRequest = 0
 async function loadSummary() {
+  const session = authSession.value
+  const seq = ++summaryRequest
+  const current = () => authSession.value === session && seq === summaryRequest && isLoggedIn.value && isLicenseValid.value
   try {
     const next = await window.salaryApi.getSummary()
+    if (!current()) return
     summary.value = next
 
     if (!selectedWorksheetId.value) {
@@ -540,7 +554,7 @@ async function loadSummary() {
       if (firstTable) selectedWorksheetId.value = firstTable.worksheetId
     }
   } catch (err) {
-    error.value = err instanceof Error ? err.message : '读取本地数据库失败'
+    if (current()) error.value = err instanceof Error ? err.message : '读取本地数据库失败'
   }
 }
 
@@ -619,7 +633,9 @@ watchSyncDataRefresh(
 
 watchSyncDataRefresh(
   () => isLoggedIn.value && isLicenseValid.value,
-  loadTemporaryStaffOption,
+  async () => {
+    await Promise.all([loadTemporaryStaffOption(), refreshArchiveYearReadiness()])
+  },
   (err) => ElMessage.error(err instanceof Error ? err.message : '同步后刷新校聘人员设置失败')
 )
 
@@ -634,7 +650,9 @@ function onPageSizeChange(value: number) {
 }
 
 async function loadWorkflows() {
-  workflows.value = await window.salaryApi.listWorkflows()
+  const session = authSession.value
+  const next = await window.salaryApi.listWorkflows()
+  if (authSession.value === session && isLoggedIn.value && isLicenseValid.value) workflows.value = next
 }
 
 async function saveFields(fields: WorksheetField[]) {
@@ -816,13 +834,23 @@ function stopBackgroundTimers() {
 async function bootstrapSignedInApp() {
   if (!isLoggedIn.value) return
   ensureActiveModuleAllowed()
-  startBackgroundTimers()
   await bootstrapLicense()
-  await loadTemporaryStaffOption()
-  await loadSummary()
-  await loadWorkflows()
-  await refreshAllPayrollReadiness()
 }
+
+watch([isLoggedIn, isLicenseValid], ([loggedIn, valid]) => {
+  if (!loggedIn || !valid) {
+    stopBackgroundTimers()
+    return
+  }
+  const session = authSession.value
+  startBackgroundTimers()
+  // License activation also triggers watchSyncDataRefresh for staff and archive status.
+  void loadWorkflows().catch(() => {
+    if (authSession.value === session) ElMessage.warning('工作流列表暂时不可用')
+  })
+  void refreshImportWatcher()
+  void loadSummary()
+})
 
 async function bootstrapAuth() {
   try {
@@ -897,6 +925,8 @@ function buildTownshipNameIssueMessage(result: TownshipIdCardFillResult): string
 }
 
 async function onSettingsChanged() {
+  archiveReadinessRequestSeq++
+  archiveYearReadiness.value = null
   archiveScopeRefreshKey.value += 1
   await refreshImportWatcher()
   monthlyPayrollRefreshKey.value += 1

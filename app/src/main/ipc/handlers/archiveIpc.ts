@@ -211,7 +211,7 @@ export function registerArchiveIpc(ipcMain: Pick<IpcMain, 'handle'>): void {
 
   ipcMain.handle(
     'payroll-archive:year-readiness',
-    async (_event, year?: number): Promise<ArchivePayrollYearReadiness> => {
+    async (_event, year?: number, knownRevision?: string): Promise<ArchivePayrollYearReadiness | null> => {
       const targetYear =
         Number.isInteger(Number(year)) && Number(year) >= 1990 && Number(year) <= 2099
           ? Number(year)
@@ -230,7 +230,9 @@ export function registerArchiveIpc(ipcMain: Pick<IpcMain, 'handle'>): void {
         }
       }
       const unit = ensureArchiveUnit(database, unitKey)
-      return getArchivePayrollYearReadiness(database, unit.unitId, unit.unitKey, targetYear)
+      const status = getArchivePayrollYearReadiness(database, unit.unitId, unit.unitKey, targetYear)
+      if (knownRevision && status.revision === knownRevision && !status.watcherProcessingCount && !status.watcherQueueLength) return null
+      return status
     }
   )
 

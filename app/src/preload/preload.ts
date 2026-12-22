@@ -678,6 +678,8 @@ const salaryApi = {
       batchId: string
     ): Promise<import('@shared/archiveTypes').ArchiveBatchPayrollSummary> =>
       ipcRenderer.invoke('payroll-archive:extract-payroll-batch', batchId),
+    checkYearReadiness: (year: number, revision: string): Promise<import('@shared/archiveTypes').ArchivePayrollYearReadiness | null> =>
+      ipcRenderer.invoke('payroll-archive:year-readiness', year, revision),
     getYearReadiness: (
       year?: number
     ): Promise<import('@shared/archiveTypes').ArchivePayrollYearReadiness> =>
