@@ -359,8 +359,8 @@ function refreshArchiveYearReadiness(passive = false): Promise<void> {
   return promise
 }
 
-async function refreshAllPayrollReadiness(): Promise<void> {
-  await Promise.all([refreshImportWatcher(), refreshArchiveYearReadiness()])
+async function refreshAllPayrollReadiness(passive = false): Promise<void> {
+  await Promise.all([refreshImportWatcher(), refreshArchiveYearReadiness(passive)])
 }
 
 const archiveWatcherBusyCount = computed(() => {

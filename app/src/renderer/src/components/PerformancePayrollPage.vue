@@ -20,7 +20,7 @@ const props = defineProps<{
 }>()
 
 const emit = defineEmits<{
-  refreshSources: []
+  refreshSources: [passive?: boolean]
   openImportFolder: []
 }>()
 
@@ -60,7 +60,7 @@ const effectiveReadiness = computed<ArchivePayrollYearReadiness | null>(() => {
   if (props.yearReadiness && props.yearReadiness.year === secondYear.value) {
     return props.yearReadiness
   }
-  return localReadiness.value
+  return null
 })
 
 const watcherBusyCount = computed(() => {
@@ -214,23 +214,40 @@ function syncAutoMountedArchiveBatches(readiness: ArchivePayrollYearReadiness | 
   archiveBatches.value = Array.from(map.values())
 }
 
-async function fetchYearReadiness(targetYear = secondYear.value): Promise<void> {
-  try {
-    const res = await window.salaryApi.payrollArchive.getYearReadiness(targetYear)
-    localReadiness.value = res
-    syncAutoMountedArchiveBatches(res)
-    ensureWatcherPollingState()
-  } catch {
-    // 无权限或未配置单位设置时静默忽略
-  }
+let readinessRequestSeq = 0
+let readinessDisposed = false
+let readinessInFlight: { year: number; promise: Promise<void> } | undefined
+
+function fetchYearReadiness(targetYear = secondYear.value, passive = false): Promise<void> {
+  if (readinessDisposed) return Promise.resolve()
+  if (passive && readinessInFlight?.year === targetYear) return readinessInFlight.promise
+  const sequence = ++readinessRequestSeq
+  const promise = (async () => {
+    try {
+      const res = await window.salaryApi.payrollArchive.getYearReadiness(targetYear)
+      if (readinessDisposed || sequence !== readinessRequestSeq || secondYear.value !== targetYear || res.year !== targetYear) return
+      localReadiness.value = res
+      syncAutoMountedArchiveBatches(res)
+      ensureWatcherPollingState()
+    } catch {
+      // 无权限或未配置单位设置时静默忽略
+    }
+  })()
+  const entry = { year: targetYear, promise }
+  readinessInFlight = entry
+  const clear = () => { if (readinessInFlight === entry) readinessInFlight = undefined }
+  void promise.then(clear, clear)
+  return promise
 }
 
 function ensureWatcherPollingState(): void {
   if (watcherBusyCount.value > 0) {
     if (!watcherPollTimer) {
       watcherPollTimer = window.setInterval(() => {
-        void fetchYearReadiness(secondYear.value)
-        emit('refreshSources')
+        const year = secondYear.value
+        // 父页面已读取当前年份时复用其推送；其他年份仍按实际目标年独立查询。
+        if (props.yearReadiness?.year !== year) void fetchYearReadiness(year, true)
+        emit('refreshSources', true)
       }, 2500)
     }
   } else if (watcherPollTimer) {
@@ -263,6 +280,7 @@ watch(secondYear, (nextYear) => {
   // 切换目标年份时，移除旧年份自动挂入的档案批次并自动加载新目标年份的档案批次
   dismissedBatchIds.value = new Set()
   archiveBatches.value = []
+  localReadiness.value = null
   void fetchYearReadiness(nextYear)
 })
 
@@ -273,6 +291,8 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
+  readinessDisposed = true
+  ++readinessRequestSeq
   if (watcherPollTimer) {
     window.clearInterval(watcherPollTimer)
     watcherPollTimer = null
