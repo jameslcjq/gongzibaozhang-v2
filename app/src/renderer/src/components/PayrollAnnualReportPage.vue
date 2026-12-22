@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { Document, Download, FolderOpened, Refresh } from '@element-plus/icons-vue'
 import {
   ANNUAL_REPORT_COLUMNS,
@@ -22,6 +22,9 @@ const loading = ref(false)
 const generating = ref(false)
 const saving = ref(false)
 const exporting = ref(false)
+const initializing = ref(true)
+const writeBusy = computed(() => generating.value || saving.value || exporting.value)
+const actionBusy = computed(() => initializing.value || loading.value || writeBusy.value)
 
 const savedYears = ref<PayrollAnnualReportYearSummary[]>([])
 const basePeriodOptions = ref<PayrollAnnualReportBasePeriodOption[]>([])
@@ -141,36 +144,76 @@ async function refreshMetadata(): Promise<void> {
   basePeriodOptions.value = periods
 }
 
-async function loadYearReport(year: number): Promise<void> {
-  loading.value = true
-  try {
-    selectedYear.value = year
-    const detail = await window.salaryApi.getPayrollAnnualReport(year)
-    reportDetail.value = detail
-    if (detail) {
-      editableRows.value = cloneRows(detail.rows)
-      totalPerformance.value = detail.totalPerformance
-      totalHeadTeacher.value = detail.totalHeadTeacher
-      totalOvertime.value = detail.totalOvertime
-      defaultCompulsoryEdu.value = detail.defaultCompulsoryEdu
-      defaultRaiseTen.value = detail.defaultRaiseTen
-      defaultRuralAllowance.value = detail.defaultRuralAllowance
-      const matchedOpt = basePeriodOptions.value.find(
-        (opt) => opt.period === detail.basePeriod && opt.source === detail.baseSource
-      )
-      if (matchedOpt) selectedPeriodKey.value = makePeriodKey(matchedOpt)
-      else pickDefaultPeriodForYear(year)
-    } else {
-      editableRows.value = []
-      pickDefaultPeriodForYear(year)
-    }
-    hasUnsavedChanges.value = false
-    lastGenerateStats.value = null
-  } catch (error) {
-    ElMessage.error(error instanceof Error ? error.message : '加载工资年报失败')
-  } finally {
+let reportRequestId = 0
+let loadedYear: number | undefined
+let currentYearLoad: { year: number; promise: Promise<void> } | undefined
+let confirmingSwitch = false
+
+async function loadYearReport(year: number, initial = false): Promise<void> {
+  if ((!initial && initializing.value) || writeBusy.value || confirmingSwitch) return
+  if (currentYearLoad?.year === year) return currentYearLoad.promise
+  // The page owns its edited rows. Clicking the same loaded year is not a refresh,
+  // and must not discard unsaved changes or issue another identical IPC.
+  if (loadedYear === year) {
+    ++reportRequestId
+    currentYearLoad = undefined
     loading.value = false
+    return
   }
+  if (hasUnsavedChanges.value) {
+    confirmingSwitch = true
+    try {
+      await ElMessageBox.confirm('当前年度有未保存的微调，切换年度将丢弃这些修改，是否继续？',
+        '切换年度', { type: 'warning', confirmButtonText: '切换', cancelButtonText: '取消' })
+    } catch {
+      return
+    } finally {
+      confirmingSwitch = false
+    }
+    if (writeBusy.value) return
+  }
+  const requestId = ++reportRequestId
+  loading.value = true
+  const promise = (async () => {
+    try {
+      const detail = await window.salaryApi.getPayrollAnnualReport(year)
+      if (requestId !== reportRequestId) return
+      if (detail && detail.year !== year) throw new Error('工资年报年度与查询条件不一致')
+      selectedYear.value = year
+      reportDetail.value = detail
+      if (detail) {
+        editableRows.value = cloneRows(detail.rows)
+        totalPerformance.value = detail.totalPerformance
+        totalHeadTeacher.value = detail.totalHeadTeacher
+        totalOvertime.value = detail.totalOvertime
+        defaultCompulsoryEdu.value = detail.defaultCompulsoryEdu
+        defaultRaiseTen.value = detail.defaultRaiseTen
+        defaultRuralAllowance.value = detail.defaultRuralAllowance
+        const matchedOpt = basePeriodOptions.value.find(
+          (opt) => opt.period === detail.basePeriod && opt.source === detail.baseSource
+        )
+        if (matchedOpt) selectedPeriodKey.value = makePeriodKey(matchedOpt)
+        else pickDefaultPeriodForYear(year)
+      } else {
+        editableRows.value = []
+        pickDefaultPeriodForYear(year)
+      }
+      loadedYear = year
+      hasUnsavedChanges.value = false
+      lastGenerateStats.value = null
+      lastExportResult.value = null
+      warnings.value = []
+    } catch (error) {
+      if (requestId === reportRequestId) ElMessage.error(error instanceof Error ? error.message : '加载工资年报失败')
+    } finally {
+      if (requestId === reportRequestId) {
+        currentYearLoad = undefined
+        loading.value = false
+      }
+    }
+  })()
+  currentYearLoad = { year, promise }
+  return promise
 }
 
 async function initialize(): Promise<void> {
@@ -178,14 +221,15 @@ async function initialize(): Promise<void> {
   try {
     await refreshMetadata()
     if (savedYears.value.length > 0) {
-      await loadYearReport(savedYears.value[0].year)
+      await loadYearReport(savedYears.value[0].year, true)
     } else {
       const preferredYear = basePeriodOptions.value[0]?.year ?? currentYear - 1
-      await loadYearReport(preferredYear)
+      await loadYearReport(preferredYear, true)
     }
   } catch (error) {
     ElMessage.error(error instanceof Error ? error.message : '初始化工资年报失败')
   } finally {
+    initializing.value = false
     loading.value = false
   }
 }
@@ -221,6 +265,8 @@ function clearBriefFile(): void {
 }
 
 async function handleGenerate(): Promise<void> {
+  if (actionBusy.value || confirmingSwitch) return
+  const year = selectedYear.value
   const parsedPeriod = parsePeriodKey(selectedPeriodKey.value)
   if (!parsedPeriod) {
     ElMessage.warning('请先选择基准月份（历史工资表或当前在职工资表）')
@@ -231,7 +277,7 @@ async function handleGenerate(): Promise<void> {
   lastExportResult.value = null
   try {
     const res = await window.salaryApi.generatePayrollAnnualReport({
-      year: selectedYear.value,
+      year,
       basePeriod: parsedPeriod.period,
       baseSource: parsedPeriod.source,
       totalPerformance: Number(totalPerformance.value) || 0,
@@ -243,6 +289,8 @@ async function handleGenerate(): Promise<void> {
       ...(previousReportPath.value ? { previousReportPath: previousReportPath.value } : {}),
       ...(briefPath.value ? { briefPath: briefPath.value } : {})
     })
+    if (res.report.year !== year) throw new Error('生成的工资年报年度不一致')
+    loadedYear = year
     reportDetail.value = res.report
     editableRows.value = cloneRows(res.report.rows)
     hasUnsavedChanges.value = false
@@ -263,6 +311,7 @@ async function handleGenerate(): Promise<void> {
 }
 
 function onCellInput(originalIndex: number, col: AnnualReportColumnName, rawValue: string): void {
+  if (actionBusy.value || confirmingSwitch || reportDetail.value?.year !== selectedYear.value) return
   const row = editableRows.value[originalIndex]
   if (!row) return
   if (ANNUAL_REPORT_NUMERIC_COLUMNS.has(col)) {
@@ -280,14 +329,22 @@ function onCellInput(originalIndex: number, col: AnnualReportColumnName, rawValu
 }
 
 async function handleSaveRows(): Promise<void> {
-  if (!reportDetail.value || !editableRows.value.length) return
+  if (actionBusy.value || confirmingSwitch) return
+  await saveRows()
+}
+
+async function saveRows(): Promise<void> {
+  const year = selectedYear.value
+  if (reportDetail.value?.year !== year || !editableRows.value.length || saving.value) return
   saving.value = true
   try {
     const plainRows = editableRows.value.map((row) => ({ ...row }))
     const saved = await window.salaryApi.savePayrollAnnualReportRows({
-      year: selectedYear.value,
+      year,
       rows: plainRows
     })
+    if (saved.year !== year) throw new Error('保存的工资年报年度不一致')
+    loadedYear = year
     reportDetail.value = saved
     editableRows.value = cloneRows(saved.rows)
     hasUnsavedChanges.value = false
@@ -301,44 +358,44 @@ async function handleSaveRows(): Promise<void> {
 }
 
 async function handleExport(format: 'standard42' | 'official75'): Promise<void> {
-  if (!reportDetail.value || !editableRows.value.length) {
+  if (actionBusy.value || confirmingSwitch) return
+  const year = selectedYear.value
+  if (reportDetail.value?.year !== year || !editableRows.value.length) {
     ElMessage.warning('请先生成当前年度的工资年报')
     return
   }
-  if (hasUnsavedChanges.value) {
-    await handleSaveRows()
-    if (hasUnsavedChanges.value) return
-  }
-
-  let templatePath = ''
-  if (format === 'official75') {
-    if (previousReportPath.value && /\.xlsx$/i.test(previousReportPath.value)) {
-      templatePath = previousReportPath.value
-    } else {
-      const picked = await window.salaryApi.chooseAnnualAdjustmentFiles({
-        title: '选择官方 75 列 8-sheet 事业单位工资年报 .xlsx 模板（或上年官方表）',
-        multi: false
-      })
-      if (!picked?.length) return
-      if (!/\.xlsx$/i.test(picked[0].filePath)) {
-        ElMessage.warning('官方 75 列模板需为 .xlsx 格式')
-        return
-      }
-      templatePath = picked[0].filePath
-    }
-  }
-
+  // Lock the selected year before the optional save and file picker, not just
+  // during the export IPC. The user must never export another year's records.
   exporting.value = true
   try {
+    if (hasUnsavedChanges.value) {
+      await saveRows()
+      if (hasUnsavedChanges.value) return
+    }
+    let templatePath = ''
+    if (format === 'official75') {
+      if (previousReportPath.value && /\.xlsx$/i.test(previousReportPath.value)) {
+        templatePath = previousReportPath.value
+      } else {
+        const picked = await window.salaryApi.chooseAnnualAdjustmentFiles({
+          title: '选择官方 75 列 8-sheet 事业单位工资年报 .xlsx 模板（或上年官方表）',
+          multi: false
+        })
+        if (!picked?.length) return
+        if (!/\.xlsx$/i.test(picked[0].filePath)) {
+          ElMessage.warning('官方 75 列模板需为 .xlsx 格式')
+          return
+        }
+        templatePath = picked[0].filePath
+      }
+    }
     const res = await window.salaryApi.exportPayrollAnnualReport({
-      year: selectedYear.value,
+      year,
       format,
       ...(templatePath ? { templatePath } : {})
     })
     lastExportResult.value = res
-    if (res.warnings.length) {
-      warnings.value = [...warnings.value, ...res.warnings]
-    }
+    if (res.warnings.length) warnings.value = [...warnings.value, ...res.warnings]
     ElMessage.success(`导出成功：${res.fileName}`)
   } catch (error) {
     ElMessage.error(error instanceof Error ? error.message : '导出工资年报失败')
@@ -387,6 +444,7 @@ onMounted(() => {
           type="button"
           class="ar-year-chip"
           :class="{ active: item.year === selectedYear }"
+          :disabled="initializing || writeBusy"
           @click="loadYearReport(item.year)"
         >
           {{ item.year }}年 ({{ item.rowCount }}人)
@@ -398,7 +456,7 @@ onMounted(() => {
       <div class="ar-param-grid">
         <label class="ar-field">
           <span>年报年度</span>
-          <el-select v-model="selectedYear" @change="(val: number) => loadYearReport(val)">
+          <el-select :model-value="selectedYear" :disabled="initializing || writeBusy" @change="(val: number) => loadYearReport(val)">
             <el-option v-for="y in yearOptions" :key="y" :label="`${y}年`" :value="y" />
           </el-select>
         </label>
@@ -485,7 +543,7 @@ onMounted(() => {
       </div>
 
       <div class="ar-actions">
-        <el-button type="primary" :loading="generating" @click="handleGenerate">
+        <el-button type="primary" :loading="generating" :disabled="actionBusy" @click="handleGenerate">
           <el-icon><Refresh /></el-icon>
           <span>{{ reportDetail ? '重新生成工资年报' : '生成工资年报' }}</span>
         </el-button>
@@ -494,7 +552,7 @@ onMounted(() => {
           type="success"
           plain
           :loading="saving"
-          :disabled="!editableRows.length || !hasUnsavedChanges"
+          :disabled="actionBusy || !editableRows.length || !hasUnsavedChanges"
           @click="handleSaveRows"
         >
           保存手动补充 / 微调{{ hasUnsavedChanges ? ' *' : '' }}
@@ -502,7 +560,7 @@ onMounted(() => {
 
         <el-button
           :loading="exporting"
-          :disabled="!editableRows.length"
+          :disabled="actionBusy || !editableRows.length"
           @click="handleExport('standard42')"
         >
           <el-icon><Download /></el-icon>
@@ -511,7 +569,7 @@ onMounted(() => {
 
         <el-button
           :loading="exporting"
-          :disabled="!editableRows.length"
+          :disabled="actionBusy || !editableRows.length"
           @click="handleExport('official75')"
         >
           <el-icon><Download /></el-icon>
@@ -596,6 +654,7 @@ onMounted(() => {
                   <select
                     v-if="col === '学历'"
                     class="ar-cell-input"
+                    :disabled="actionBusy"
                     :value="String(entry.row[col] ?? '')"
                     @change="onCellInput(entry.originalIndex, col, ($event.target as HTMLSelectElement).value)"
                   >
@@ -604,6 +663,7 @@ onMounted(() => {
                   <select
                     v-else-if="YES_NO_COLUMNS.has(col)"
                     class="ar-cell-input"
+                    :disabled="actionBusy"
                     :value="String(entry.row[col] ?? '')"
                     @change="onCellInput(entry.originalIndex, col, ($event.target as HTMLSelectElement).value)"
                   >
@@ -615,6 +675,7 @@ onMounted(() => {
                     v-else
                     class="ar-cell-input"
                     :class="{ 'ar-cell-input-num': ANNUAL_REPORT_NUMERIC_COLUMNS.has(col) }"
+                    :disabled="actionBusy"
                     :value="entry.row[col] ?? ''"
                     @input="onCellInput(entry.originalIndex, col, ($event.target as HTMLInputElement).value)"
                   />

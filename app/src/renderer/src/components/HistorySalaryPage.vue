@@ -49,7 +49,9 @@ async function openArchiveLookup(record: HistorySalaryRecord): Promise<void> {
 
 const defaultVisibleFields = ['岗位工资', '薪级工资', '岗位津贴', '生活补贴', '绩效工资', '应发工资']
 
-const loading = ref(false)
+const recordsLoading = ref(false)
+const periodsLoading = ref(false)
+const loading = computed(() => recordsLoading.value || periodsLoading.value)
 const syncing = ref(false)
 const importingFiles = ref(false)
 const resyncing = ref(false)
@@ -164,54 +166,89 @@ function originalColumnWidth(column: HistorySalaryFieldColumn): number {
   return 120
 }
 
+let periodsRequestId = 0
 async function loadPeriods(): Promise<void> {
-  periods.value = await window.salaryApi.listHistorySalaryPeriods()
+  const requestId = ++periodsRequestId
+  periodsLoading.value = true
+  try {
+    const result = await window.salaryApi.listHistorySalaryPeriods()
+    if (requestId === periodsRequestId) periods.value = result
+  } catch (error) {
+    if (requestId === periodsRequestId) throw error
+  } finally {
+    if (requestId === periodsRequestId) periodsLoading.value = false
+  }
 }
 
 let loadRecordsRequestId = 0
-const loadedFullRawRecordIds = new Set<number>()
+let activeRecordsLoad: { key: string; promise: Promise<void> } | undefined
+// Key raw fields by the actual row object, not the database ID: after a page
+// reload, an old in-flight response must never mark a new row as already loaded.
+const loadedFullRawRecords = new WeakSet<HistorySalaryRecord>()
+const rawRequests = new WeakMap<HistorySalaryRecord, Promise<HistorySalaryRecord['rawValues']>>()
 
-async function loadRecords(): Promise<void> {
-  const requestId = ++loadRecordsRequestId
+async function loadRecords(force = false): Promise<void> {
   const period = selectedPeriod.value
-  const result = await window.salaryApi.queryHistorySalaryRecords({
+  const filters = {
     year: period?.year,
     month: period?.month,
     salaryCategory: selectedCategory.value || undefined,
     keyword: keyword.value.trim() || undefined,
     page: page.value,
     pageSize: pageSize.value
-  })
-  if (requestId !== loadRecordsRequestId) return
-  loadedFullRawRecordIds.clear()
-  records.value = result.records
-  total.value = result.total
-  page.value = result.page
-  pageSize.value = result.pageSize
-  fieldColumns.value = result.fieldColumns
+  }
+  const key = JSON.stringify(filters)
+  if (!force && activeRecordsLoad?.key === key) return activeRecordsLoad.promise
+  const requestId = ++loadRecordsRequestId
+  recordsLoading.value = true
+  const promise = (async () => {
+    try {
+      const result = await window.salaryApi.queryHistorySalaryRecords(filters)
+      if (requestId !== loadRecordsRequestId) return
+      records.value = result.records
+      total.value = result.total
+      page.value = result.page
+      pageSize.value = result.pageSize
+      fieldColumns.value = result.fieldColumns
+      const previous = selectedRecord.value
+      if (detailVisible.value && previous) {
+        const current = records.value.find(record => record.id === previous.id &&
+          record.year === previous.year && record.month === previous.month && record.idCard === previous.idCard)
+        if (current) void showRecord(current)
+        else {
+          ++showRecordRequestId
+          selectedRecord.value = null
+          detailVisible.value = false
+          rawLoading.value = false
+        }
+      }
+    } catch (error) {
+      // An old query should not report an error over a different selected month.
+      if (requestId === loadRecordsRequestId) throw error
+    } finally {
+      if (requestId === loadRecordsRequestId) {
+        recordsLoading.value = false
+        activeRecordsLoad = undefined
+      }
+    }
+  })()
+  activeRecordsLoad = { key, promise }
+  return promise
 }
 
 async function load(): Promise<void> {
-  loading.value = true
   try {
-    await Promise.all([loadPeriods(), loadRecords()])
+    // Initial load and sync/clear operations must read fresh, even when a
+    // pre-write request for the same filters is still running.
+    await Promise.all([loadPeriods(), loadRecords(true)])
   } catch (error) {
     ElMessage.error(error instanceof Error ? error.message : '读取历史工资失败')
-  } finally {
-    loading.value = false
   }
 }
 
 async function queryFromFirstPage(): Promise<void> {
   page.value = 1
-  loading.value = true
-  try {
-    await loadRecords()
-  } catch (error) {
-    ElMessage.error(error instanceof Error ? error.message : '读取工资明细失败')
-  } finally {
-    loading.value = false
-  }
+  await queryFromCurrentPage()
 }
 
 async function changePage(nextPage: number): Promise<void> {
@@ -226,13 +263,10 @@ async function changePageSize(nextPageSize: number): Promise<void> {
 }
 
 async function queryFromCurrentPage(): Promise<void> {
-  loading.value = true
   try {
     await loadRecords()
   } catch (error) {
     ElMessage.error(error instanceof Error ? error.message : '读取工资明细失败')
-  } finally {
-    loading.value = false
   }
 }
 
@@ -275,7 +309,7 @@ async function importHistorySalaryFromFiles(): Promise<void> {
       selectedPeriodKey.value = periodKey(result.syncedPeriods[0])
       page.value = 1
     }
-    await loadRecords()
+    await loadRecords(true)
     ElMessage.success(`已从文件导入 ${result.syncedPeriods.length} 个月、${result.syncedRows} 条历史工资`)
     if (result.warnings.length) ElMessage.warning(result.warnings[0])
   } catch (error) {
@@ -370,7 +404,7 @@ async function showRecord(record: HistorySalaryRecord): Promise<void> {
   const requestId = ++showRecordRequestId
   selectedRecord.value = record
   detailVisible.value = true
-  if (loadedFullRawRecordIds.has(record.id)) {
+  if (loadedFullRawRecords.has(record)) {
     rawLoading.value = false
     return
   }
@@ -378,9 +412,15 @@ async function showRecord(record: HistorySalaryRecord): Promise<void> {
   try {
     // 写回列表里的这条记录：selectedRecord 持的是同一个对象，ref 深层响应会带动详情刷新，
     // 同一条再打开也不必重取。
-    const rawValues = await window.salaryApi.getHistorySalaryRecordRaw(record.id)
-    record.rawValues = rawValues
-    loadedFullRawRecordIds.add(record.id)
+    let pending = rawRequests.get(record)
+    if (!pending) {
+      pending = window.salaryApi.getHistorySalaryRecordRaw(record.id)
+      rawRequests.set(record, pending)
+      // Clear the in-flight entry on both outcomes; a failed read can be retried.
+      void pending.then(() => rawRequests.delete(record), () => rawRequests.delete(record))
+    }
+    record.rawValues = await pending
+    loadedFullRawRecords.add(record)
   } catch (error) {
     if (requestId === showRecordRequestId) {
       ElMessage.error(error instanceof Error ? error.message : '读取原始字段失败')
