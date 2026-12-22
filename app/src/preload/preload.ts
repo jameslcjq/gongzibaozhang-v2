@@ -224,9 +224,10 @@ const salaryApi = {
     ipcRenderer.invoke('integration:open-external', url),
   execInAllPortalFrames: (
     webContentsId: number,
-    code: string
+    code: string,
+    install?: { version: string; index: number }
   ): Promise<PortalFrameExecutionResult> =>
-    ipcRenderer.invoke('integration:exec-in-all-frames', { webContentsId, code }),
+    ipcRenderer.invoke('integration:exec-in-all-frames', { webContentsId, code, install }),
   drainAllPortalFrames: (
     webContentsId: number,
     code: string

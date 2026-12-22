@@ -208,7 +208,7 @@ export function registerIntegrationIpc(ipcMain: Pick<IpcMain, 'handle'>): void {
     'integration:exec-in-all-frames',
     async (
       _event,
-      payload: { webContentsId: number; code: string }
+      payload: { webContentsId: number; code: string; install?: { version: string; index: number } }
     ): Promise<PortalFrameExecutionResult> => {
       try {
         const { webContents } = await import('electron')
@@ -233,7 +233,7 @@ export function registerIntegrationIpc(ipcMain: Pick<IpcMain, 'handle'>): void {
             reason: '当前页面不是允许的一体化门户，已拒绝执行脚本'
           }
         }
-        return executeInAllPortalFrames(wc, payload.code, process.env)
+        return executeInAllPortalFrames(wc, payload.code, process.env, payload.install)
       } catch (error) {
         return {
           ok: false,

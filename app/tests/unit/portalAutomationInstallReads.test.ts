@@ -111,3 +111,13 @@ describe('一体化注入配置版本和页面隔离',()=>{
     expect(wv.executeJavaScript).toHaveBeenCalledWith(expect.stringContaining('merge'))
   })
 })
+
+it('配置异常不记为成功，下次读取可恢复', async () => {
+  const {api,state,handlers}=setup()
+  api.getUnitSettings.mockRejectedValueOnce(new Error('synthetic'))
+  await handlers.buildPortalAutomationScripts('t')
+  expect(state.payload).toBeUndefined()
+  await handlers.buildPortalAutomationScripts('t')
+  expect(api.getUnitSettings).toHaveBeenCalledTimes(2)
+  expect(state.payload).toBeDefined()
+})

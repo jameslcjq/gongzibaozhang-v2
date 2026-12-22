@@ -38,7 +38,11 @@ export type PortalInstallWebview = {
   getWebContentsId: () => number
 }
 
+const degraded = new WeakSet<PortalAutomationScript[]>()
+const installIds = new WeakMap<PortalAutomationScript[], string>()
+
 export async function buildPortalAutomationScriptsUncached(): Promise<PortalAutomationScript[]> {
+  let complete = true
   let localSummary: SalaryQuotaMatchLocalSummary = {
     ok: false,
     activeOtherOneTotal: 0,
@@ -57,11 +61,13 @@ export async function buildPortalAutomationScriptsUncached(): Promise<PortalAuto
   // unchanged; one failure does not block any other rule or check.
   const fallback = <T>(read: () => Promise<T>, defaultValue: T, warning: string): Promise<T> =>
     Promise.resolve().then(read).catch(error => {
+      complete = false
       console.warn(warning, error)
       return defaultValue
     })
   const [summary, unit, voucherCheckRules, autoVoucherGenerateRules, prefill] = await Promise.all([
     Promise.resolve().then(() => window.salaryApi.getSalaryQuotaMatchLocalSummary()).catch(error => {
+      complete = false
       console.warn('本地工资汇总读取失败，使用默认脚本配置', error)
       return { ...localSummary, message: error instanceof Error ? error.message : String(error) }
     }),
@@ -80,7 +86,7 @@ export async function buildPortalAutomationScriptsUncached(): Promise<PortalAuto
   const salarySendReviewScript = buildSalarySendReviewScript({ localSummary, unit: planUnit })
   const salaryPlanInputScript = buildSalaryPlanInputScript({ showPageButton: true, prefill, unit: planUnit })
 
-  return [
+  const scripts = [
     { name: '凭证按钮', code: buildVoucherMergeScript({ autoStart: false, unit: voucherCheckUnit }) },
     {
       name: '凭证检查',
@@ -95,6 +101,9 @@ export async function buildPortalAutomationScriptsUncached(): Promise<PortalAuto
     { name: '自动送审', code: salarySendReviewScript },
     { name: '人员经费录入', code: salaryPlanInputScript }
   ]
+  if (!complete) degraded.add(scripts)
+  installIds.set(scripts, crypto.randomUUID())
+  return scripts
 }
 
 export function usePortalAutomationInstall<TTab>(deps: {
@@ -120,7 +129,7 @@ export function usePortalAutomationInstall<TTab>(deps: {
       // pending: never inject the previous configuration into this webview.
       if (!deps.findTabById(tabId) || deps.portalAutomationInstallState(tabId) !== state ||
           state.payloadToken !== token) return null
-      state.payload = { token, scripts, builtAt: Date.now() }
+      if (!degraded.has(scripts)) state.payload = { token, scripts, builtAt: Date.now() }
       return scripts
     } finally {
       if (state.pendingPayload === pending) state.pendingPayload = undefined
@@ -197,7 +206,7 @@ export function usePortalAutomationInstall<TTab>(deps: {
       const currentTab = deps.findTabById(tabId)
       if (!currentTab || deps.webviewMap.get(tabId) !== wv ||
           deps.portalAutomationInstallState(tabId) !== state || state.payloadToken !== token) return false
-      try { return deps.isBusinessAutomationTab(currentTab, wv.getURL()) } catch { return false }
+      try { return liveUrl === wv.getURL() && deps.isBusinessAutomationTab(currentTab, liveUrl) } catch { return false }
     }
     const scripts = await buildPortalAutomationScripts(tabId)
     if (!scripts || !stillCurrent()) return false
@@ -219,13 +228,14 @@ export function usePortalAutomationInstall<TTab>(deps: {
     }
 
     let retryNeeded = false
-    let allFramesInstalled = true
+    let allFramesInstalled = !degraded.has(scripts)
     for (const script of scripts) {
       if (!stillCurrent()) return false
       let needsTopLevelFallback = false
       let installedThisScript = false
       try {
-        const res = await window.salaryApi.execInAllPortalFrames(webContentsId, scriptWithVisibility(tabId, script.code))
+        const res = await window.salaryApi.execInAllPortalFrames(webContentsId, scriptWithVisibility(tabId, script.code),
+          { version: installIds.get(scripts)!, index: scripts.indexOf(script) })
         if (!stillCurrent()) return false
         const recovery = decidePortalAutomationRecovery(res)
         installedThisScript = !recovery.retry

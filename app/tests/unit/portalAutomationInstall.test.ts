@@ -52,6 +52,30 @@ describe('portal automation frame installation', () => {
     })
   })
 
+it('同一文档复查只补装新 frame，配置变动和同地址重载会重装', async () => {
+  const frame = () => {
+    let doc: Record<string, unknown> = {}
+    let calls = 0
+    return {
+      executeJavaScript: async (code: string) => code === 'install()' ? ++calls : Function('window', 'return ' + code)(doc),
+      reload() { doc = {} }, count: () => calls
+    }
+  }
+  const top = frame(), child = frame()
+  const mainFrame = Object.assign(top, { framesInSubtree: [] as Array<typeof child> })
+  const check = (version = 'a'.repeat(36)) => executeInAllPortalFrames({ mainFrame }, 'install()', {}, { version, index: 1 })
+  await check()
+  mainFrame.framesInSubtree.push(child)
+  await check()
+  await check()
+  expect([top.count(), child.count()]).toEqual([1,1])
+  child.reload()
+  await check()
+  expect([top.count(), child.count()]).toEqual([1,2])
+  await check('b'.repeat(36))
+  expect([top.count(), child.count()]).toEqual([2,3])
+})
+
   it('顶层失败但子 frame 成功时只要求顶层兜底，不再快速重试（成败看兜底结果）', async () => {
     const mainFrame = frame('failure')
     const childFrame = frame('success')

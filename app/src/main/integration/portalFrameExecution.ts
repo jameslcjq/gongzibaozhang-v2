@@ -40,7 +40,8 @@ export function selectInjectablePortalFrames<T extends { url?: string }>(
 export async function executeInAllPortalFrames(
   webContents: PortalWebContentsLike,
   code: string,
-  env?: Record<string, string | undefined>
+  env?: Record<string, string | undefined>,
+  install?: { version: string; index: number }
 ): Promise<PortalFrameExecutionResult> {
   const mainFrame = webContents.mainFrame
   const subtreeFrames = mainFrame.framesInSubtree ?? []
@@ -53,7 +54,25 @@ export async function executeInAllPortalFrames(
   const results = await Promise.all(
     frames.map(async (frame) => {
       try {
-        await frame.executeJavaScript(code, false)
+        // Mark the live document, not the reusable WebFrameMain. A new iframe
+        // or same-URL reload has no marker and must receive the installation.
+        if (install && Number.isInteger(install.index) && install.index >= 0 && install.index < 7 &&
+            typeof install.version === 'string' && /^[a-f0-9-]{36}$/i.test(install.version)) {
+          const mark = 'window.__laojiuInstall' + install.index
+          const version = JSON.stringify(install.version)
+          const url = frame.url
+          const ready = await frame.executeJavaScript(
+            `(() => { if (${mark} === ${version}) return true; ${mark} = "pending-" + ${version}; return false })()`, false)
+          if (frame.url !== url || !isInjectablePortalFrameUrl(frame.url, env) ||
+              !isInjectablePortalFrameUrl(mainFrame.url, env)) return false
+          if (ready !== true) {
+            await frame.executeJavaScript(code, false)
+            if (frame.url !== url) return false
+            const marked = await frame.executeJavaScript(
+              `(() => { if (${mark} !== "pending-" + ${version}) return false; ${mark} = ${version}; return true })()`, false)
+            if (!marked) return false
+          }
+        } else await frame.executeJavaScript(code, false)
         count += 1
         if (frame === mainFrame) mainFrameOk = true
         return true
