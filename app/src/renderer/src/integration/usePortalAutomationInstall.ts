@@ -26,7 +26,8 @@ export type PortalAutomationInstallState = {
   rerun: boolean
   task?: Promise<boolean>
   payloadToken: number
-  payload?: { token: number; scripts: PortalAutomationScript[] }
+  payload?: { token: number; scripts: PortalAutomationScript[]; builtAt: number }
+  pendingPayload?: { token: number; promise: Promise<PortalAutomationScript[]> }
 }
 
 export type PortalInstallWebview = {
@@ -50,53 +51,32 @@ export async function buildPortalAutomationScriptsUncached(): Promise<PortalAuto
     traffic002Total: 0,
     message: '尚未读取本地工资汇总'
   }
-  try {
-    localSummary = await window.salaryApi.getSalaryQuotaMatchLocalSummary()
-  } catch (error) {
-    console.warn('本地工资汇总读取失败，使用默认脚本配置', error)
-    localSummary = {
-      ...localSummary,
-      message: error instanceof Error ? error.message : String(error)
-    }
-  }
-  let planUnit = { name: '', code: '' }
-  let voucherCheckUnit = { unitFullName: '', unitImportCode: '', functionCode: '', retiredFunctionCode: '' }
-  let voucherCheckRules = createDefaultVoucherCheckRuleLibrary()
-  let autoVoucherGenerateRules = createDefaultAutoVoucherGenerateRuleLibrary()
-  try {
-    const unit = await window.salaryApi.getUnitSettings()
-    planUnit = { name: (unit.unitFullName || '').trim(), code: (unit.unitImportCode || '').trim() }
-    voucherCheckUnit = {
-      unitFullName: (unit.unitFullName || '').trim(),
-      unitImportCode: (unit.unitImportCode || '').trim(),
-      functionCode: (unit.functionCode || '').trim(),
-      retiredFunctionCode: (unit.retiredFunctionCode || '').trim()
-    }
-  } catch (error) {
-    console.warn('读取单位设置失败，人员经费录入暂不按单位过滤，凭证检查暂不校验系统功能分类', error)
-  }
-  try {
-    voucherCheckRules = await window.salaryApi.getVoucherCheckRuleLibrary()
-  } catch (error) {
-    console.warn('读取凭证检查规则库失败，使用内置默认规则', error)
-  }
-  try {
-    autoVoucherGenerateRules = await window.salaryApi.getAutoVoucherGenerateRuleLibrary()
-  } catch (error) {
-    console.warn('读取自动生成凭证规则失败，使用内置默认规则', error)
+  // These are independent local reads. Their own fallback semantics remain
+  // unchanged; one failure does not block any other rule or check.
+  const fallback = <T>(read: () => Promise<T>, defaultValue: T, warning: string): Promise<T> =>
+    Promise.resolve().then(read).catch(error => {
+      console.warn(warning, error)
+      return defaultValue
+    })
+  const [summary, unit, voucherCheckRules, autoVoucherGenerateRules, prefill] = await Promise.all([
+    Promise.resolve().then(() => window.salaryApi.getSalaryQuotaMatchLocalSummary()).catch(error => {
+      console.warn('本地工资汇总读取失败，使用默认脚本配置', error)
+      return { ...localSummary, message: error instanceof Error ? error.message : String(error) }
+    }),
+    fallback(() => window.salaryApi.getUnitSettings(), null, '读取单位设置失败，人员经费录入暂不按单位过滤，凭证检查暂不校验系统功能分类'),
+    fallback(() => window.salaryApi.getVoucherCheckRuleLibrary(), createDefaultVoucherCheckRuleLibrary(), '读取凭证检查规则库失败，使用内置默认规则'),
+    fallback(() => window.salaryApi.getAutoVoucherGenerateRuleLibrary(), createDefaultAutoVoucherGenerateRuleLibrary(), '读取自动生成凭证规则失败，使用内置默认规则'),
+    fallback(() => window.salaryApi.getPersonnelExpensePlanPrefill({ archive: false }), undefined, '人员经费核对表读取失败，使用空预填配置')
+  ])
+  localSummary = summary
+  const planUnit = { name: (unit?.unitFullName || '').trim(), code: (unit?.unitImportCode || '').trim() }
+  const voucherCheckUnit = {
+    unitFullName: planUnit.name, unitImportCode: planUnit.code,
+    functionCode: (unit?.functionCode || '').trim(), retiredFunctionCode: (unit?.retiredFunctionCode || '').trim()
   }
   const salaryQuotaMatchScript = buildSalaryQuotaMatchScript({ autoStart: false, localSummary })
-  const salarySendReviewScript = buildSalarySendReviewScript({
-    localSummary,
-    unit: planUnit
-  })
-  let salaryPlanInputScript = buildSalaryPlanInputScript({ showPageButton: true, unit: planUnit })
-  try {
-    const prefill = await window.salaryApi.getPersonnelExpensePlanPrefill({ archive: false })
-    salaryPlanInputScript = buildSalaryPlanInputScript({ showPageButton: true, prefill, unit: planUnit })
-  } catch (error) {
-    console.warn('人员经费核对表读取失败，使用空预填配置', error)
-  }
+  const salarySendReviewScript = buildSalarySendReviewScript({ localSummary, unit: planUnit })
+  const salaryPlanInputScript = buildSalaryPlanInputScript({ showPageButton: true, prefill, unit: planUnit })
 
   return [
     { name: '凭证按钮', code: buildVoucherMergeScript({ autoStart: false, unit: voucherCheckUnit }) },
@@ -121,14 +101,27 @@ export function usePortalAutomationInstall<TTab>(deps: {
   findTabById: (id: string) => TTab | undefined
   isBusinessAutomationTab: (tab: TTab | undefined, liveUrl?: string) => boolean
 }) {
-  async function buildPortalAutomationScripts(tabId: string): Promise<PortalAutomationScript[]> {
+  async function buildPortalAutomationScripts(tabId: string): Promise<PortalAutomationScript[] | null> {
     const state = deps.portalAutomationInstallState(tabId)
-    if (state.payload && state.payload.token === state.payloadToken) return state.payload.scripts
+    if (state.payload?.token === state.payloadToken) return state.payload.scripts
 
     const token = state.payloadToken
-    const scripts = await buildPortalAutomationScriptsUncached()
-    if (state.payloadToken === token) state.payload = { token, scripts }
-    return scripts
+    let pending = state.pendingPayload
+    if (!pending || pending.token !== token) {
+      pending = { token, promise: buildPortalAutomationScriptsUncached() }
+      state.pendingPayload = pending
+    }
+    try {
+      const scripts = await pending.promise
+      // Unit/settings/salary change or tab disposal while the local reads were
+      // pending: never inject the previous configuration into this webview.
+      if (!deps.findTabById(tabId) || deps.portalAutomationInstallState(tabId) !== state ||
+          state.payloadToken !== token) return null
+      state.payload = { token, scripts, builtAt: Date.now() }
+      return scripts
+    } finally {
+      if (state.pendingPayload === pending) state.pendingPayload = undefined
+    }
   }
 
   async function installPortalAutomationScriptsNow(tabId: string): Promise<boolean> {
@@ -141,7 +134,16 @@ export function usePortalAutomationInstall<TTab>(deps: {
     } catch {}
     if (!deps.isBusinessAutomationTab(tab, liveUrl)) return false
 
+    const state = deps.portalAutomationInstallState(tabId)
+    const token = state.payloadToken
+    const stillCurrent = () => {
+      const currentTab = deps.findTabById(tabId)
+      if (!currentTab || deps.webviewMap.get(tabId) !== wv ||
+          deps.portalAutomationInstallState(tabId) !== state || state.payloadToken !== token) return false
+      try { return deps.isBusinessAutomationTab(currentTab, wv.getURL()) } catch { return false }
+    }
     const scripts = await buildPortalAutomationScripts(tabId)
+    if (!scripts || !stillCurrent()) return false
 
     let webContentsId: number
     try {
@@ -150,7 +152,7 @@ export function usePortalAutomationInstall<TTab>(deps: {
       console.warn('获取 webview webContentsId 失败，回退到顶层注入', error)
       for (const script of scripts) {
         try {
-          if (!deps.isBusinessAutomationTab(tab, wv.getURL())) return false
+          if (!stillCurrent()) return false
           await wv.executeJavaScript(script.code)
         } catch (e) {
           console.warn(`${script.name}注入失败`, e)
@@ -161,10 +163,12 @@ export function usePortalAutomationInstall<TTab>(deps: {
 
     let retryNeeded = false
     for (const script of scripts) {
+      if (!stillCurrent()) return false
       let needsTopLevelFallback = false
       let installedThisScript = false
       try {
         const res = await window.salaryApi.execInAllPortalFrames(webContentsId, script.code)
+        if (!stillCurrent()) return false
         const recovery = decidePortalAutomationRecovery(res)
         installedThisScript = !recovery.retry
         needsTopLevelFallback = recovery.fallbackTopLevel
@@ -182,7 +186,7 @@ export function usePortalAutomationInstall<TTab>(deps: {
       }
       if (needsTopLevelFallback) {
         try {
-          if (!deps.isBusinessAutomationTab(tab, wv.getURL())) return false
+          if (!stillCurrent()) return false
           await wv.executeJavaScript(script.code)
           installedThisScript = true
         } catch (error) {
@@ -213,7 +217,8 @@ export function usePortalAutomationInstall<TTab>(deps: {
     } finally {
       installState.running = false
       installState.task = undefined
-      if (installState.rerun && deps.findTabById(tabId)) {
+      if (!deps.findTabById(tabId) || deps.portalAutomationInstallState(tabId) !== installState) return
+      if (installState.rerun) {
         installState.rerun = false
         schedulePortalAutomationInstall(tabId, 500, false)
       } else if (retryNeeded) {
@@ -239,14 +244,21 @@ export function usePortalAutomationInstall<TTab>(deps: {
   function schedulePortalAutomationInstall(
     tabId: string,
     delayMs = 600,
-    resetRetryBudget = true
+    resetRetryBudget = true,
+    reuseRecentPayload = false
   ): void {
     if (!deps.findTabById(tabId)) return
     const state = deps.portalAutomationInstallState(tabId)
     if (resetRetryBudget) {
       state.retryAttempt = 0
       state.safetyPassPending = true
-      state.payloadToken += 1
+      // DOM-ready/finish/frame-finish often describe the same load. Reuse
+      // only a current, recent payload; explicit config invalidation and
+      // new-document start invalidate the version regardless of the age.
+      if (!reuseRecentPayload || (state.payload && Date.now() - state.payload.builtAt > 15_000)) {
+        state.payloadToken += 1
+        state.payload = undefined
+      }
     }
     const now = Date.now()
     if (state.firstQueuedAt === undefined) state.firstQueuedAt = now

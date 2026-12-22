@@ -322,7 +322,7 @@ function findTabByWebContentsId(webContentsId: number): Tab | undefined {
 function activateTab(id: string): void {
   if (!findTabById(id)) return
   activeTabId.value = id
-  schedulePortalAutomationInstall(id, 250)
+  schedulePortalAutomationInstall(id, 250, true, true)
 }
 
 function openNewTab(
@@ -1406,12 +1406,19 @@ function onDomReady(tabId: string): void {
       if (title && !t.fixedKey && !t.keepTitle) t.title = title
     } catch {}
   }
-  schedulePortalAutomationInstall(tabId, 350)
+  schedulePortalAutomationInstall(tabId, 350, true, true)
 }
 
 function onStartLoading(tabId: string): void {
   const t = findTabById(tabId)
   if (t) t.loading = true
+  // A real new document (including reload of the same URL) invalidates the
+  // prior payload. The following DOM/frame finish events only debounce install.
+  const state = portalAutomationInstallStates.get(tabId)
+  if (state) {
+    state.payloadToken += 1
+    state.payload = undefined
+  }
 }
 
 // 推送进行中，把推送脚本的 console 日志（[insurance-push]/[voucher-push]/[salary-system-import]）
@@ -1474,7 +1481,7 @@ function onConsoleMessage(event: { message?: string; level?: number } | undefine
 function onFinishLoad(tabId: string): void {
   const t = findTabById(tabId)
   if (t) t.loading = false
-  schedulePortalAutomationInstall(tabId, 500)
+  schedulePortalAutomationInstall(tabId, 500, true, true)
 }
 
 function onPageTitleUpdated(
@@ -1508,7 +1515,7 @@ function handleNewWindow(tabId: string, event: unknown): void {
 function onFrameFinishLoad(tabId: string): void {
   // 新门户会连续加载多层 iframe；等待这一波 frame 安静后只安装一次，
   // 避免每个 frame 完成都把全部自动化脚本重新铺一遍。
-  schedulePortalAutomationInstall(tabId, 900)
+  schedulePortalAutomationInstall(tabId, 900, true, true)
 }
 
 // ---------------------------------------------------------------------------
