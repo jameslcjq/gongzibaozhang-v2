@@ -61,7 +61,7 @@ import {
   recallArchiveBatch
 } from '../../src/main/services/archivePublishService'
 import { scanArchiveImages, processWatchedArchiveImageFile } from '../../src/main/services/archiveImportWatcher'
-import { queryArchiveRosterTable, queryArchivePersonRecords } from '../../src/main/services/archiveRosterExportService'
+import { queryArchiveRosterPage, sliceRoster, queryArchiveRosterTable, queryArchivePersonRecords } from '../../src/main/services/archiveRosterExportService'
 
 // 最小合法 PNG 字节（1x1 像素）
 const VALID_PNG = Buffer.from(
@@ -236,8 +236,19 @@ describe('阶段 2：工资档案极简自动化流水线（监听入库 / 划�
       const records = queryArchivePersonRecords(db, unit.unitId, unit.unitKey, '张明')
       expect(records.records.map(r => r.personCode)).toEqual(['P1001','P1001'])
       expect(teacherReads()).toBe(1)
+      const page = () => queryArchiveRosterPage(db, unit.unitId, unit.unitKey, '测试单位', { year: 2026, page: 1 }, '测试')
+      expect(page().rows).toEqual(roster.rows)
+      prepare.mockClear()
+      expect(page().rows).toEqual(roster.rows)
+      expect(teacherReads()).toBe(0)
+      const sample = { ...roster, rows: Array.from({length: 121}, (_, i) => ({...roster.rows[0], seq: i+1})), rowCount: 121 }
+      expect([1,2,3].flatMap(index => sliceRoster(sample,index).rows)).toEqual(sample.rows)
+      expect(sliceRoster(sample, 20).rowCount).toBe(121)
+      expect(sliceRoster(sample, 20).page).toBe(3)
       // No persistent cache: a new query must see changes from the local authoritative table.
       db.exec(`UPDATE "在职工资" SET "人员编号"='PNEW' WHERE "姓名"='张明'`)
+      prepare.mockClear()
+      expect(page().rows.map(r => r.personCode)).toEqual(['PNEW','PNEW'])
       prepare.mockClear()
       expect(queryArchivePersonRecords(db, unit.unitId, unit.unitKey, '张明').records.map(r => r.personCode)).toEqual(['PNEW','PNEW'])
       expect(teacherReads()).toBe(1)

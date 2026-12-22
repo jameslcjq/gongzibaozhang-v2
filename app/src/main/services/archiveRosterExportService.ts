@@ -15,7 +15,7 @@ import type {
 } from '../../shared/archiveTypes'
 import { alignRowCellsToHeadings } from '../../shared/officialSalaryStandards'
 import { getUniqueDataOutputPath } from '../config/paths'
-import { listArchiveBatches, listArchiveBatchPages, rowArchiveYear } from './archiveService'
+import { archiveDataVersion, listArchiveBatches, listArchiveBatchPages, rowArchiveYear } from './archiveService'
 import { buildSchoolTeacherReadContext, getEnrichedArchivePageDetail } from './archiveAutoMatchService'
 
 function round2(n: number): number {
@@ -120,6 +120,37 @@ function computeTotals(rows: readonly ArchiveRosterRowItem[]): ArchiveRosterTota
  * 查询客户端「电子花名册」连续明细表（不按每页 10 行拆页，序号 1..N 连续延伸）。
  * 支持按年份、变动类型（晋薪/聘任/转正等）、单个批次、姓名/人员编号关键词筛选。
  */
+const rosterCache = new WeakMap<Database, { key: string; table: ArchiveRosterTableResult }>()
+const payFields = ['PostLevel', 'PostSalary', 'GradeLevel', 'GradeSalary', 'TeachingAllowance', 'PostAllowance', 'LivingAllowance'] as const
+
+export function sliceRoster(table: ArchiveRosterTableResult, page: number): ArchiveRosterTableResult {
+  const current = Math.min(Math.max(1, Math.ceil(table.rowCount / 60)), Math.max(1, page))
+  return { ...table, page: current, rows: table.rows.slice((current - 1) * 60, current * 60) }
+}
+
+// Keep exactly one bounded filtered result per connection. The export operation
+// always queries the entire range independently of the interactive cursor.
+export function queryArchiveRosterPage(db: Database, unitId: string, unitKey: string, unitDisplay: string,
+  query: ArchiveRosterTableQuery, actor: string): ArchiveRosterTableResult {
+  if (query.page === undefined) return queryArchiveRosterTable(db, unitId, unitKey, unitDisplay, query)
+  if (!Number.isSafeInteger(query.page) || query.page < 1) throw new Error('无效的名册页码')
+  const stamp = archiveDataVersion(db)
+  const key = JSON.stringify([unitId, unitKey, unitDisplay, actor, query.batchId, query.year,
+    query.keyword, query.changeType, stamp])
+  const cached = rosterCache.get(db)
+  if (!db.inTransaction && cached?.key === key) return sliceRoster(cached.table, query.page)
+  const table = queryArchiveRosterTable(db, unitId, unitKey, unitDisplay, query)
+  table.changedBeforeKeys = payFields.filter(field => table.rows.some(row => {
+    const before = row[`before${field}`]
+    return before !== row[`after${field}`] || ((before == null || String(before) === '' || String(before) === '--') &&
+      field !== 'PostLevel' && field !== 'TeachingAllowance')
+  })).map(field => 'before' + field)
+  if (!db.inTransaction && table.rowCount <= 5000 && stamp === archiveDataVersion(db)) {
+    rosterCache.set(db, { key, table })
+  }
+  return sliceRoster(table, query.page)
+}
+
 export function queryArchiveRosterTable(
   db: Database,
   unitId: string,

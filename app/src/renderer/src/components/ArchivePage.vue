@@ -181,6 +181,7 @@ const missingPay = (value: unknown) => value == null || value === '' || value ==
 const visiblePayItems = computed(() => payItems.filter(item => {
   const rows = rosterTable.value?.rows ?? []
   if (!changesOnly.value) return true
+  if (rosterTable.value?.changedBeforeKeys) return rosterTable.value.changedBeforeKeys.includes(item.before)
   return rows.some(row => row[item.before] !== row[item.after] ||
     (missingPay(row[item.before]) && !['岗位','教护津贴'].includes(item.label)))
 }))
@@ -198,13 +199,14 @@ async function loadRosterTable(): Promise<void> {
   const scope = archiveScope
   const request = ++rosterRequest
   const input = {
+    page: rosterPage.value,
     year: rosterYear.value === 'all' ? null : rosterYear.value,
     changeType: rosterChangeType.value,
     batchId: rosterBatchId.value || undefined,
     keyword: rosterKeyword.value.trim() || undefined
   }
   const current = () => request === rosterRequest && scope === archiveScope && hasPerm('archive.view') &&
-    input.year === (rosterYear.value === 'all' ? null : rosterYear.value) &&
+    input.page === rosterPage.value && input.year === (rosterYear.value === 'all' ? null : rosterYear.value) &&
     input.changeType === rosterChangeType.value && input.batchId === (rosterBatchId.value || undefined) &&
     input.keyword === (rosterKeyword.value.trim() || undefined)
   rosterLoading.value = true
@@ -212,7 +214,7 @@ async function loadRosterTable(): Promise<void> {
     const result = await window.salaryApi.payrollArchive.getRosterTable(input)
     if (current()) {
       rosterTable.value = result
-      rosterPage.value = Math.min(rosterPage.value, Math.max(1, Math.ceil((result?.rowCount ?? 0) / rosterPageSize)))
+      rosterPage.value = result?.page ?? Math.min(rosterPage.value, Math.max(1, Math.ceil((result?.rowCount ?? 0) / rosterPageSize)))
     }
   } catch (error) {
     if (current()) ElMessage.error(error instanceof Error ? error.message : String(error))
@@ -703,7 +705,7 @@ watch(activeTab, tab => {
     void loadBatch((currentBatchSummary.value ?? pendingBatches.value[0] ?? batches.value[0]).batchId)
   }
 })
-watch([rosterYear,rosterChangeType,rosterBatchId,rosterKeyword],()=>{ rosterPage.value=1 })
+watch([rosterYear,rosterChangeType,rosterBatchId,rosterKeyword],()=>{ rosterPage.value=1 }, { flush: 'sync' })
 watch(selectedYearFilter, (year) => {
   if (year === 'all') return
   const list = filteredCompletedBatches.value
@@ -3185,7 +3187,7 @@ onBeforeUnmount(() => {
 
       <el-table
         v-if="rosterTable"
-        :data="rosterTable.rows.slice((rosterPage-1)*rosterPageSize,rosterPage*rosterPageSize)"
+        :data="rosterTable.rows"
         border
         stripe
         size="small"
@@ -3240,7 +3242,7 @@ onBeforeUnmount(() => {
           </template>
         </el-table-column>
       </el-table>
-      <el-pagination v-if="rosterTable && rosterTable.rowCount > rosterPageSize" v-model:current-page="rosterPage"
+      <el-pagination v-if="rosterTable && rosterTable.rowCount > rosterPageSize" v-model:current-page="rosterPage" @current-change="loadRosterTable"
         :total="rosterTable.rowCount" :page-size="rosterPageSize" layout="prev, pager, next, total" small />
     </div>
 

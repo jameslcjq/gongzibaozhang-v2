@@ -96,7 +96,7 @@ import {
 import {
   exportArchiveRosterExcel,
   queryArchivePersonRecords,
-  queryArchiveRosterTable
+  queryArchiveRosterPage
 } from '../../services/archiveRosterExportService'
 import {
   extractArchiveBatchForPayroll,
@@ -946,7 +946,7 @@ export function registerArchiveIpc(ipcMain: Pick<IpcMain, 'handle'>): void {
     async (_event, query?: ArchiveRosterTableQuery): Promise<ArchiveRosterTableResult> => {
       const [{ database, unit }, unitSettings] = await Promise.all([resolveCurrentArchiveUnit(), readUnitSettings()])
       const unitDisplay = [unitSettings.unitImportCode, unitSettings.unitFullName].filter(Boolean).join(' - ') || unit.unitKey
-      return queryArchiveRosterTable(database, unit.unitId, unit.unitKey, unitDisplay, query ?? {})
+      return queryArchiveRosterPage(database, unit.unitId, unit.unitKey, unitDisplay, query ?? {}, resolveSessionActor())
     }
   )
 

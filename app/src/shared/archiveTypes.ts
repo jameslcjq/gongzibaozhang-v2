@@ -728,6 +728,7 @@ export type ArchiveStageImportFolderResult = {
 export type ArchiveRosterKind = 'title_change' | 'annual_promotion' | 'new_hire_grade'
 
 export type ArchiveRosterTableQuery = {
+  page?: number
   year?: number | null
   changeType?: ArchiveBatchChangeType | '' | 'all'
   batchId?: string
@@ -793,6 +794,8 @@ export type ArchiveRosterTotals = {
 }
 
 export type ArchiveRosterTableResult = {
+  page?: number
+  changedBeforeKeys?: string[]
   unitDisplay: string
   rosterKind: ArchiveRosterKind
   rosterTitle: string

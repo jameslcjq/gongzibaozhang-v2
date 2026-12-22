@@ -241,7 +241,7 @@ describe('ArchivePage.vue 挂载防白屏回归', () => {
       expect(api.getPageDetail).not.toHaveBeenCalled()
       expect(api.getMaskLayout).not.toHaveBeenCalled()
       expect(api.viewOriginal).not.toHaveBeenCalled()
-      expect(api.getRosterTable).toHaveBeenCalledWith({ year: 2026, changeType: 'all', batchId: undefined, keyword: undefined })
+      expect(api.getRosterTable).toHaveBeenCalledWith({ page: 1, year: 2026, changeType: 'all', batchId: undefined, keyword: undefined })
     } finally { finishHub(null); app.unmount() }
   })
 
