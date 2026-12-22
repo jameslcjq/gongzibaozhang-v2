@@ -1,4 +1,6 @@
 import { execFile } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { serialize, deserialize } from 'node:v8'
 import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { extname, join } from 'node:path'
@@ -7,6 +9,10 @@ import ExcelJS from 'exceljs'
 import * as XLSX from 'xlsx'
 import { dataRoot, getUniqueDataOutputPath } from '../config/paths'
 import { all, getDatabase } from '../db/connection'
+import { readUnitSettings } from './unitSettings'
+import { readExternalWorkbook } from './readExternalWorkbook'
+import { hashPayrollSourceAsync } from './monthly-payroll/payrollSourceHash'
+import { assertExternalFileForRead } from '../security/externalFileGuard'
 import { listHistorySalaryPeriods, listHistorySalaryRecords } from './historySalary'
 import {
   DEFAULT_BUDGET_PERSONNEL_RULES,
@@ -190,11 +196,11 @@ export async function getBudgetSalarySourceSummary(): Promise<BudgetPersonnelSal
 
 // ============================ Excel 网格读取 ============================
 
-function readWorkbookAsGridSheets(filePath: string): RawGridSheet[] {
+async function readWorkbookAsGridSheets(filePath: string): Promise<RawGridSheet[]> {
   if (!existsSync(filePath)) {
     throw new Error(`文件不存在：${filePath}`)
   }
-  const wb = XLSX.readFile(filePath, { cellDates: false, raw: true })
+  const wb = await readExternalWorkbook(filePath, { cellDates: false, raw: true })
   return wb.SheetNames.map((name) => {
     const ws = wb.Sheets[name]
     const rows = XLSX.utils.sheet_to_json<unknown[]>(ws, {
@@ -304,7 +310,7 @@ async function loadSalarySourceRecords(
   if (periodDigits.length !== 6) {
     throw new Error('请输入本次工资月份（6 位年月，如 202609）。')
   }
-  const sheets = readWorkbookAsGridSheets(filePath)
+  const sheets = await readWorkbookAsGridSheets(filePath)
   if (!sheets.length) {
     throw new Error('工资条工作簿中没有工作表。')
   }
@@ -316,9 +322,102 @@ async function loadSalarySourceRecords(
   }
 }
 
+type BudgetSourceFingerprints = Array<{ path: string; sha256: string }>
+type BudgetCacheScope = { db: Awaited<ReturnType<typeof getDatabase>>; unit: string }
+type BudgetAnalysisSnapshot = {
+  budgetSheets: RawGridSheet[]
+  personnelSheets: RawGridSheet[]
+  output: BudgetReconcileEngineOutput
+  modelKey: string
+}
+
+const BUDGET_ANALYSIS_CACHE_LIMIT_BYTES = 16 * 1024 * 1024
+const BUDGET_ANALYSIS_CACHE_TTL_MS = 120_000
+let budgetAnalysisCache: { scope: BudgetCacheScope; fileKey: string; payload: Buffer; expiresAt: number } | undefined
+let budgetAnalysisExpiry: ReturnType<typeof setTimeout> | undefined
+
+async function readBudgetCacheScope(): Promise<BudgetCacheScope | undefined> {
+  try {
+    const db = await getDatabase()
+    const unit = await readUnitSettings()
+    const key = JSON.stringify([unit.unitImportCode, unit.unitFullName])
+    if (!unit.unitImportCode && !unit.unitFullName) return undefined
+    return { db, unit: key }
+  } catch {
+    // File-based calculations can still work without a configured unit; do not share a cache in that case.
+    return undefined
+  }
+}
+
+function sameBudgetScope(a: BudgetCacheScope | undefined, b: BudgetCacheScope | undefined): boolean {
+  return !!a && !!b && a.db === b.db && a.unit === b.unit
+}
+
+function clearBudgetAnalysisCache(): void {
+  if (budgetAnalysisExpiry) clearTimeout(budgetAnalysisExpiry)
+  budgetAnalysisExpiry = undefined
+  budgetAnalysisCache = undefined
+}
+
+function readBudgetAnalysisCache(scope: BudgetCacheScope | undefined, fileKey: string): BudgetAnalysisSnapshot | undefined {
+  const cached = budgetAnalysisCache
+  if (!cached || Date.now() >= cached.expiresAt || !sameBudgetScope(scope, cached.scope) || cached.fileKey !== fileKey) {
+    clearBudgetAnalysisCache()
+    return undefined
+  }
+  try { return deserialize(cached.payload) as BudgetAnalysisSnapshot }
+  catch { clearBudgetAnalysisCache(); return undefined }
+}
+
+function writeBudgetAnalysisCache(scope: BudgetCacheScope | undefined, fileKey: string, snapshot: BudgetAnalysisSnapshot): void {
+  clearBudgetAnalysisCache()
+  if (!scope) return
+  try {
+    // Bound retention of actual financial grid data. Serialized bytes also isolate callers
+    // (export may append a workbook-format warning to the summary).
+    const payload = serialize(snapshot)
+    if (payload.length > BUDGET_ANALYSIS_CACHE_LIMIT_BYTES) return
+    const entry = { scope, fileKey, payload, expiresAt: Date.now() + BUDGET_ANALYSIS_CACHE_TTL_MS }
+    budgetAnalysisCache = entry
+    budgetAnalysisExpiry = setTimeout(() => {
+      if (budgetAnalysisCache === entry) clearBudgetAnalysisCache()
+    }, BUDGET_ANALYSIS_CACHE_TTL_MS)
+    budgetAnalysisExpiry.unref?.()
+  } catch { /* no cache when serialization is unavailable; fresh computation remains valid */ }
+}
+
+async function readBudgetSourceFingerprints(paths: readonly string[]): Promise<BudgetSourceFingerprints> {
+  const fingerprints: BudgetSourceFingerprints = []
+  for (const path of new Set(paths)) {
+    if (!existsSync(path)) throw new Error(`文件不存在：${path}`)
+    assertExternalFileForRead(path, 'Excel 文件')
+    fingerprints.push({ path, sha256: await hashPayrollSourceAsync(path) })
+  }
+  return fingerprints
+}
+
+async function assertBudgetSourcesUnchanged(sources: BudgetSourceFingerprints): Promise<void> {
+  for (const source of sources) {
+    if (await hashPayrollSourceAsync(source.path) !== source.sha256) throw new Error('预算核对来源文件已变化，请重新预览')
+  }
+}
+
+function budgetModelKey(source: Awaited<ReturnType<typeof loadSalarySourceRecords>>, fiscal: string, rules: BudgetPersonnelRulesConfig, fingerprints: BudgetSourceFingerprints): string {
+  const hash = createHash('sha256')
+  hash.update(serialize([source.periodDigits, source.sourceLabel, fiscal, rules, fingerprints, source.records.length]))
+  for (const row of source.records) {
+    const bytes = serialize(row)
+    const size = Buffer.allocUnsafe(8); size.writeBigUInt64BE(BigInt(bytes.length))
+    hash.update(size).update(bytes)
+  }
+  return hash.digest('hex')
+}
+
 async function computeReconcile(input: BudgetPersonnelRunInput): Promise<{
   output: BudgetReconcileEngineOutput
   budgetSheets: RawGridSheet[]
+  sourceFingerprints: BudgetSourceFingerprints
+  verifiedScope?: BudgetCacheScope
 }> {
   const budgetFilePath = input.budgetFilePath?.trim()
   const personnelFilePath = input.personnelFilePath?.trim()
@@ -340,14 +439,28 @@ async function computeReconcile(input: BudgetPersonnelRunInput): Promise<{
     rules.options.roundRentSubsidyUpToYuan = input.roundRentSubsidyUpToYuan
   }
 
-  const budgetSheets = readWorkbookAsGridSheets(budgetFilePath)
-  const personnelSheets = readWorkbookAsGridSheets(personnelFilePath)
+  const salaryFilePath = input.salarySourceMode === 'file' ? input.salaryFilePath?.trim() : undefined
+  const sourceFingerprints = await readBudgetSourceFingerprints([
+    budgetFilePath, personnelFilePath, ...(salaryFilePath ? [salaryFilePath] : [])
+  ])
+  const scope = await readBudgetCacheScope()
+  // Positional roles matter even when the same path was selected for both inputs.
+  const fileKey = JSON.stringify([budgetFilePath, personnelFilePath].map(path =>
+    sourceFingerprints.find(source => source.path === path)))
+  const cached = readBudgetAnalysisCache(scope, fileKey)
+  const [budgetSheets, personnelSheets] = cached
+    ? [cached.budgetSheets, cached.personnelSheets]
+    : await Promise.all([readWorkbookAsGridSheets(budgetFilePath), readWorkbookAsGridSheets(personnelFilePath)])
   if (!personnelSheets.length) {
     throw new Error('人员明细导出工作簿中没有工作表。')
   }
 
+  // Always take a fresh snapshot of the actual selected salary source. A file/rule match alone is insufficient.
   const salarySource = await loadSalarySourceRecords(input)
-  const output = runBudgetPersonnelReconcile({
+  let modelKey: string | undefined
+  try { modelKey = budgetModelKey(salarySource, fiscalEffectiveDigits, rules, sourceFingerprints) }
+  catch { /* an unserializable source is computed normally, not cached */ }
+  const output = modelKey && cached?.modelKey === modelKey ? cached.output : runBudgetPersonnelReconcile({
     budgetSheets,
     personnelSheet: personnelSheets[0],
     salaryRecords: salarySource.records,
@@ -356,8 +469,16 @@ async function computeReconcile(input: BudgetPersonnelRunInput): Promise<{
     fiscalEffectiveDigits,
     rules
   })
-
-  return { output, budgetSheets }
+  await assertBudgetSourcesUnchanged(sourceFingerprints)
+  const afterScope = await readBudgetCacheScope()
+  if (scope && !sameBudgetScope(scope, afterScope)) {
+    clearBudgetAnalysisCache()
+    throw new Error('业务库或单位已变化，请重新预览')
+  }
+  if (modelKey && scope && sameBudgetScope(scope, afterScope) && (!cached || cached.modelKey !== modelKey)) {
+    writeBudgetAnalysisCache(scope, fileKey, { budgetSheets, personnelSheets, output, modelKey })
+  }
+  return { output, budgetSheets, sourceFingerprints, verifiedScope: scope }
 }
 
 export async function previewBudgetPersonnelReconcile(
@@ -540,7 +661,7 @@ async function writeDifferenceWorkbook(
 export async function exportBudgetPersonnelReconcile(
   input: BudgetPersonnelRunInput
 ): Promise<BudgetPersonnelExportResult> {
-  const { output, budgetSheets } = await computeReconcile(input)
+  const { output, budgetSheets, sourceFingerprints, verifiedScope } = await computeReconcile(input)
   const ext = extname(input.budgetFilePath).toLowerCase()
 
   let workbook: ExcelJS.Workbook
@@ -564,6 +685,12 @@ export async function exportBudgetPersonnelReconcile(
       }
     }
 
+    // Ensure the original workbook used to preserve formulas/styles is the exact verified source.
+    await assertBudgetSourcesUnchanged(sourceFingerprints)
+    if (verifiedScope && !sameBudgetScope(verifiedScope, await readBudgetCacheScope())) {
+      clearBudgetAnalysisCache()
+      throw new Error('业务库或单位已变化，请重新预览')
+    }
     applyMutationsToExcelJsWorkbook(workbook, output.mutations)
 
     const budgetOutputPath = getUniqueDataOutputPath(`预算人员表_${output.summary.periodDigits}_核对后.xlsx`)
