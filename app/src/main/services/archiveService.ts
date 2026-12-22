@@ -1,6 +1,7 @@
+import { alignRowCellsToHeadings, normalizeYmValue } from '../../shared/officialSalaryStandards'
 import { createHash, randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { basename, dirname, join } from 'node:path'
 import type { Database } from 'better-sqlite3'
 import type {
   ArchiveAuditSummary,
@@ -153,61 +154,68 @@ function batchMetaTargetRef(batchId: string): string {
   return `${BATCH_META_TARGET_PREFIX}${batchId}`
 }
 
-/** 从批次已识别行的靠后列提取最晚起薪年月众数作为默认业务年度；若尚无识别行则回退批次名或当前年。 */
+// 批次保留采集来源，年度按最新识别和校对后的明细计算。0 表示待核。
+type PageDates = { batch: string; months: string[]; headings: string[]; detectedType?: ArchiveBatchChangeType }
+
+function detectArchiveType(headings: string[], cells: string[]): ArchiveBatchChangeType | undefined {
+  if (headings.some(h=>/上年考核|年度考核/.test(h))) return 'grade_promotion'
+  const oldPost = headings.findIndex(h=>/^变动前岗位(等级)?$/.test(h))
+  const newPost = headings.findIndex(h=>/^变动后岗位(等级)?$/.test(h))
+  if (oldPost >= 0 && newPost >= 0) {
+    if (/见习|试用/.test(cells[oldPost])) return 'probation_regular'
+    if (cells[oldPost] && cells[newPost] && cells[oldPost] !== cells[newPost]) return 'post_appointment'
+  }
+  if (headings.some(h=>/工资标准调整|调标/.test(h))) return 'salary_standard'
+  return undefined
+}
+const dateIndexes = new WeakMap<Database, { unit: string; stamp: string; pages: Map<string, PageDates> }>()
+
+function archiveDates(db: Database, unit: string) {
+  const stamp = JSON.stringify(db.prepare(
+    'SELECT (SELECT max(rowid) FROM archive_runs), (SELECT max(rowid) FROM archive_revisions), (SELECT max(rowid) FROM archive_jobs)'
+  ).get())
+  const prev = dateIndexes.get(db)
+  if (!db.inTransaction && prev?.unit === unit && prev.stamp === stamp) return prev.pages
+  const pages = new Map<string, PageDates>()
+  const records = db.prepare(
+    "SELECT p.batch_id,p.page_id,r.run_id,coalesce(v.reviewed_json,a.raw_json) cells " +
+    "FROM archive_pages p JOIN archive_runs r ON r.rowid=(SELECT max(t.rowid) FROM archive_runs t " +
+    "WHERE t.unit_id=p.unit_id AND t.page_id=p.page_id) JOIN archive_rows a USING(unit_id,page_id,run_id) " +
+    "LEFT JOIN archive_revisions v ON v.rowid=(SELECT max(t.rowid) FROM archive_revisions t WHERE " +
+    "t.unit_id=p.unit_id AND t.page_id=p.page_id AND t.row_id=a.row_id AND t.run_id=r.run_id) " +
+    "WHERE p.unit_id=? AND a.kind!='unknown'"
+  ).all(unit) as Array<{batch_id:string;page_id:string;run_id:string;cells:string}>
+  for (const r of records) {
+    let page = pages.get(r.page_id)
+    if (!page) {
+      const layout = loadLatestPageOcrLayoutMeta(db,unit,r.page_id)
+      page = {batch:r.batch_id, months:[], headings:layout?.runId === r.run_id ? layout.headings : []}
+      pages.set(r.page_id,page)
+    }
+    const cells = parseJsonStringArray(r.cells)
+    if (parseVoidedRevision(cells).voided || /合计|小计|总计|姓名/.test(cells.slice(0,3).join(''))) continue
+    const aligned = alignRowCellsToHeadings(cells,page.headings)
+    page.detectedType ??= detectArchiveType(aligned.headings,aligned.cells)
+    let ym = ''
+    for (let i=aligned.headings.length-1; i>=0 && !ym; i--) {
+      if (/起薪年月|起薪时间|执行时间|执行年月/.test(aligned.headings[i])) ym = normalizeYmValue(aligned.cells[i])
+    }
+    page.months.push(ym)
+  }
+  if (!db.inTransaction) dateIndexes.set(db,{unit,stamp,pages})
+  return pages
+}
+
+export function rowArchiveYear(ym: string | undefined, batch: Pick<ArchiveBatchMetadata,'yearInferred'|'archiveYear'|'batchId'>) {
+  if (ym && /^\d{4}[-.]\d{2}$/.test(ym)) return Number(ym.slice(0,4))
+  if (!batch.yearInferred) return batch.archiveYear
+  return batch.batchId.includes('自动采集') ? 0 : Number(batch.batchId.match(/(?:19|20)\d{2}(?=年|[-_]|$)/)?.[0] ?? 0)
+}
+
 export function inferArchiveBatchYear(db: Database, unitId: string, batchId: string): number {
-  const sampleRows = db
-    .prepare<[string, string], { raw_json: string }>(
-      `SELECT ar.raw_json
-       FROM archive_pages p
-       JOIN archive_runs r ON r.unit_id = p.unit_id AND r.page_id = p.page_id
-         AND r.rowid = (
-           SELECT MAX(r2.rowid) FROM archive_runs r2
-           WHERE r2.unit_id = p.unit_id AND r2.page_id = p.page_id
-         )
-       JOIN archive_rows ar ON ar.unit_id = r.unit_id AND ar.page_id = r.page_id AND ar.run_id = r.run_id
-       WHERE p.unit_id = ? AND p.batch_id = ?
-       LIMIT 240`
-    )
-    .all(unitId, batchId)
-
-  const yearVotes = new Map<number, number>()
-  const ymRe = /(?:^|[^\d])(20\d{2})[.\-/](0?[1-9]|1[0-2])(?:[^\d]|$)/
-  for (const row of sampleRows) {
-    const cells = parseJsonStringArray(row.raw_json)
-    let latestYmInRow = 0
-    for (let idx = 4; idx < cells.length; idx += 1) {
-      const m = ymRe.exec(String(cells[idx] ?? '').trim())
-      if (!m) continue
-      const y = Number(m[1])
-      const mo = Number(m[2])
-      if (y < 2000 || y > 2099) continue
-      const ym = y * 100 + mo
-      if (ym > latestYmInRow) latestYmInRow = ym
-    }
-    if (latestYmInRow > 0) {
-      const y = Math.floor(latestYmInRow / 100)
-      yearVotes.set(y, (yearVotes.get(y) ?? 0) + 1)
-    }
-  }
-
-  if (yearVotes.size > 0) {
-    let bestYear = 0
-    let bestCount = -1
-    for (const [y, cnt] of yearVotes.entries()) {
-      if (cnt > bestCount || (cnt === bestCount && y > bestYear)) {
-        bestYear = y
-        bestCount = cnt
-      }
-    }
-    if (bestYear >= 2000 && bestYear <= 2099) return bestYear
-  }
-
-  const fromName = /(?:^|[^\d])((?:19|20)\d{2})(?:[^\d]|$)/.exec(batchId)
-  if (fromName) {
-    const y = Number(fromName[1])
-    if (y >= 1990 && y <= 2099) return y
-  }
-  return new Date().getFullYear()
+  const years = [...archiveDates(db,unitId).values()].filter(p=>p.batch===batchId)
+    .flatMap(p=>p.months.filter(Boolean).map(m=>Number(m.slice(0,4))))
+  return years.length ? Math.max(...years) : Number(batchId.match(/(?:19|20)\d{2}/)?.[0] || new Date().getFullYear())
 }
 
 /** 读取批次元数据（若尚未手工保存，则自动推断所属年度并返回默认标题）。 */
@@ -371,6 +379,7 @@ export function listArchiveBatches(db: Database, unitId: string): ArchiveBatchSu
   )
 
   const results: ArchiveBatchSummary[] = []
+  const dates = archiveDates(db,unitId)
   for (const [batchId, info] of grouped.entries()) {
     const sorted = [...info.pageNos].sort((a, b) => a - b)
     const meta = getArchiveBatchMetadata(db, unitId, batchId)
@@ -386,8 +395,17 @@ export function listArchiveBatches(db: Database, unitId: string): ArchiveBatchSu
         // ignore malformed publish payload
       }
     }
+    const pageYears: Record<string, number[]> = {}
+    const pageTypes: Record<string, ArchiveBatchChangeType> = {}
+    for (const pageId of info.pageIds) {
+      const detected = dates.get(pageId)?.detectedType
+      if (meta.changeType || detected) pageTypes[pageId] = meta.changeType || detected!
+      const months = dates.get(pageId)?.months
+      pageYears[pageId] = [...new Set((months?.length ? months : ['']).map(m => rowArchiveYear(m,meta)))]
+    }
+    const businessYears = [...new Set(Object.values(pageYears).flat())].sort((a,b)=>b-a)
     results.push({
-      batchId,
+      batchId, businessYears, pageYears, pageTypes,
       archiveYear: meta.archiveYear,
       changeType: meta.changeType,
       title: meta.title,
@@ -686,6 +704,28 @@ export function getArchivePageDetail(db: Database, unitId: string, pageId: strin
   return { page, runs, layoutMeta, rows }
 }
 
+/** 旋转后完整像素相同才自动去重；缩略图只能用于提示复核。 */
+export function archivePixelKey(bitmap: Buffer, width: number, height: number): string {
+  const keys: string[] = []
+  for (let turn = 0; turn < 4; turn++) {
+    const image = orientArchiveBitmap(bitmap, width, height, turn, 1)
+    keys.push(createHash('sha256').update(String(image.width) + ':').update(image.bitmap).digest('hex'))
+  }
+  return keys.sort()[0]
+}
+
+function imageKeys(bytes: Buffer) {
+  if (!process.versions.electron || process.env.ELECTRON_RUN_AS_NODE === '1') return
+  const { nativeImage } = require('electron') as typeof import('electron')
+  const img = nativeImage.createFromBuffer(bytes)
+  const { width, height } = img.getSize()
+  if (!width || !height || width * height > 24_000_000) throw new Error('图片尺寸异常')
+  const tiny = img.resize({ width: 48, height: 48, quality: 'good' })
+  const thumb = tiny.toBitmap()
+  for (let i = 0; i < thumb.length; i++) thumb[i] &= 0xf0
+  return { pixel: archivePixelKey(img.toBitmap(), width, height), sample: archivePixelKey(thumb, 48, 48) }
+}
+
 /** 批量采集导入原件到受控原件目录，建立批次页序并检测缺页与页码冲突（同批次页码不静默覆盖）。 */
 export function importArchiveBatchFiles(
   db: Database,
@@ -712,6 +752,12 @@ export function importArchiveBatchFiles(
       'SELECT page_no FROM archive_pages WHERE unit_id = ? AND batch_id = ?'
     )
     .all(input.unitId, batchId)
+  const known = db.prepare(
+    "SELECT p.page_no,p.batch_id,p.page_id,f.file_id,f.sha256,a.detail_json FROM archive_pages p " +
+    "JOIN archive_files f USING(unit_id,file_id) LEFT JOIN archive_activity a ON a.unit_id=p.unit_id " +
+    "AND a.action='import_page' AND a.target_id=p.page_id WHERE p.unit_id=?"
+  ).all(input.unitId) as Array<{page_no:number;batch_id:string;page_id:string;file_id:string;sha256:string;detail_json:string}>
+  const fingerprints = known.map(row => ({ ...row, ...JSON.parse(row.detail_json || '{}').imageKeys }))
   const occupiedPageNos = new Set(existingPages.map((p) => p.page_no))
   let nextAutoPageNo = existingPages.reduce((max, p) => Math.max(max, p.page_no), 0) + 1
 
@@ -739,6 +785,18 @@ export function importArchiveBatchFiles(
     }
 
     try {
+      const hash = createHash('sha256').update(file.bytes).digest('hex')
+      const identical = fingerprints.find(row => row.sha256 === hash)
+      const keys = identical ? undefined : imageKeys(file.bytes)
+      const existing = identical ?? (keys && fingerprints.find(row => row.pixel === keys.pixel))
+      if (existing) {
+        skippedCount++
+        deduplicatedCount++
+        items.push({ fileName: file.fileName, pageNo, status: 'skipped', deduplicated: true,
+          message: '图片已存在于「' + existing.batch_id + '」第 ' + existing.page_no + ' 页，已跳过识别' })
+        continue
+      }
+      const similar = keys && fingerprints.find(row => row.sample === keys.sample)
       const registered = storeAndRegisterArchiveOriginal(
         db,
         originalsRoot,
@@ -761,10 +819,12 @@ export function importArchiveBatchFiles(
           batchId,
           pageNo,
           fileId: registered.fileId,
+          imageKeys: keys,
           deduplicated: registered.deduplicated
         })
       })()
 
+      fingerprints.push({ batch_id: batchId, page_no: pageNo, sha256: hash, ...keys })
       occupiedPageNos.add(pageNo)
       importedCount += 1
       if (registered.deduplicated) deduplicatedCount += 1
@@ -776,7 +836,7 @@ export function importArchiveBatchFiles(
         sha256: registered.sha256,
         deduplicated: registered.deduplicated,
         status: 'imported',
-        message: registered.deduplicated ? '原件哈希命中去重，已挂接本页。' : '原件落盘校验完成并入库。'
+        message: similar ? '疑似重复，请对照「' + similar.batch_id + '」第 ' + similar.page_no + ' 页复核' : '原件落盘校验完成并入库。'
       })
     } catch (error) {
       failedCount += 1
@@ -1275,6 +1335,31 @@ export function orientArchiveBitmap(bitmap: Buffer, width: number, height: numbe
   return { bitmap: Buffer.from(out.buffer), width: rotation % 2 ? height : width, height: rotation % 2 ? width : height }
 }
 
+export function archivePhotoGroup(months: string[], type: ArchiveBatchChangeType | '', title: string, fallbackYear = 0) {
+  const dates = [...new Set(months.filter(m => /^(19|20)\d{2}-(0[1-9]|1[0-2])$/.test(m)))].sort()
+  const years = new Set(dates.map(m => Number(m.slice(0,4))))
+  if (fallbackYear && (!months.length || months.includes(''))) years.add(fallbackYear)
+  const year = years.size > 1 ? '跨年度' : !years.size || (!fallbackYear && months.includes('')) ? '年份待确认' : [...years][0]+'年'
+  const kind = type || (/定级|见习|转正/.test(title) ? 'probation_regular' : /调标|工资标准/.test(title) ? 'salary_standard' :
+    /晋级|晋薪|晋升薪级/.test(title) ? 'grade_promotion' : /职称|聘任|岗位/.test(title) ? 'post_appointment' : 'other')
+  const label = {grade_promotion:'每年一次正常晋级',salary_standard:'工资标准调整',probation_regular:'新进人员定级',
+    post_appointment:'岗位变动',other:'其他工资变动'}[kind]
+  const period = dates.length ? [dates[0],...(dates.length>1 ? [dates[dates.length-1]] : [])].join('至').replace(/-/g,'.') : year
+  return { year, label, period }
+}
+
+function classifiedPhoto(db: Database, root: string, unit: string, page: string, forbidden: readonly string[], failed: boolean) {
+  const row = db.prepare('SELECT batch_id,page_no FROM archive_pages WHERE unit_id=? AND page_id=?').get(unit,page) as
+    {batch_id:string;page_no:number}
+  const meta = getArchiveBatchMetadata(db,unit,row.batch_id)
+  const info = archiveDates(db,unit).get(page)
+  const group = archivePhotoGroup(info?.months ?? [],meta.changeType || info?.detectedType || '',meta.title,rowArchiveYear('',meta))
+  const base = validateArchiveStorageRoot(join(dirname(root),basename(root).replace('工资档案原件','工资档案图片')),forbidden)
+  const dir = validateArchiveStorageRoot(join(base,failed ? '识别失败' : group.year,group.label),forbidden)
+  const name = [failed ? '待核' : group.period,group.label,String(row.page_no).padStart(3,'0'),page].join('_')+'.jpg'
+  return {base,dir,path:join(dir,name)}
+}
+
 function orientedPagePath(root: string, unitId: string, pageId: string, forbiddenRoots: readonly string[]) {
   if (!/^[a-f0-9-]{36}$/i.test(pageId)) throw new Error('无效的档案页标识')
   const dir = validateArchiveStorageRoot(
@@ -1286,12 +1371,25 @@ function orientedPagePath(root: string, unitId: string, pageId: string, forbidde
 /** 仅保存可再生的查看副本，原件、哈希和离线备份不变。 */
 export function cacheOrientedArchivePage(
   root: string, unitId: string, pageId: string, bytes: Buffer,
-  layout: { turn: number }, forbiddenRoots: readonly string[] = [], onlyMissing = false
+  layout: { turn: number }, forbiddenRoots: readonly string[] = [], onlyMissing = false, db?: Database, failed = false
 ): void {
   if (!process.versions.electron || process.env.ELECTRON_RUN_AS_NODE === '1') return
   try {
-    const { dir, path } = orientedPagePath(root, unitId, pageId, forbiddenRoots)
+    const legacy = orientedPagePath(root, unitId, pageId, forbiddenRoots)
+    const group = db && /^工资档案原件2?$/.test(basename(root)) ?
+      classifiedPhoto(db,root,unitId,pageId,forbiddenRoots,failed) : undefined
+    const { dir, path } = group ?? legacy
+    const marker = legacy.path + '.json'
     if (onlyMissing && existsSync(path)) return
+    let previous = ''
+    if (group && existsSync(marker)) {
+      const old = JSON.parse(readFileSync(marker,'utf8'))
+      if (typeof old.path === 'string' && old.path.startsWith(group.base + '\\') && old.path.endsWith('_'+pageId+'.jpg')) {
+        const verified = validateArchiveStorageRoot(old.path,forbiddenRoots)
+        if (existsSync(verified) && createHash('sha256').update(readFileSync(verified)).digest('hex') === old.sha) previous = verified
+      }
+    }
+    if (group && existsSync(path) && previous !== path) throw new Error('已存在手工修改的分类图片，保留现有文件')
     const { nativeImage } = require('electron') as typeof import('electron')
     if (!nativeImage) return
     const source = nativeImage.createFromBuffer(bytes)
@@ -1305,12 +1403,39 @@ export function cacheOrientedArchivePage(
     try {
       writeFileSync(tmp, jpeg, { flag: 'wx' })
       renameSync(tmp, path)
+      if (group) {
+        mkdirSync(legacy.dir, {recursive:true})
+        writeFileSync(marker,JSON.stringify({path,sha:createHash('sha256').update(jpeg).digest('hex')}))
+        if (previous && previous !== path) rmSync(previous)
+        if (existsSync(legacy.path)) rmSync(legacy.path)
+      }
     } finally {
       rmSync(tmp, { force: true })
     }
   } catch (error) {
     console.warn('工资档案正向副本生成失败，原件及识别结果仍保留', error)
   }
+}
+
+export function refreshArchiveCopies(db: Database, root: string, unit: string, forbidden: readonly string[],
+  filter: {pageId?:string;batchId?:string}) {
+  if (!process.versions.electron || process.env.ELECTRON_RUN_AS_NODE === '1') return
+  const pages = db.prepare('SELECT page_id,sha256,byte_length FROM archive_pages JOIN archive_files USING(unit_id,file_id) '+
+    'WHERE unit_id=? AND '+(filter.pageId ? 'page_id=?' : 'batch_id=?')).all(unit,filter.pageId || filter.batchId) as
+    Array<{page_id:string;sha256:string;byte_length:number}>
+  function next() {
+    const page = pages.pop()
+    if (!page || !db.open) return
+    try {
+      const layout = loadLatestPageOcrLayoutMeta(db,unit,page.page_id)
+      if (layout) {
+        const original = readArchiveOriginal(root,unit,page.sha256,page.byte_length,forbidden)
+        cacheOrientedArchivePage(root,unit,page.page_id,original.bytes,layout,forbidden,true,db)
+      }
+    } catch (error) { console.warn('更新分类图片失败',error) }
+    if (pages.length) setTimeout(next,80).unref()
+  }
+  setImmediate(next)
 }
 
 // 本机升级后首次有权查看原件时，为该单位旧页逐张补齐副本。每次只解码一页。
@@ -1331,9 +1456,9 @@ function scheduleMissingArchiveCopies(db: Database, root: string, unitId: string
     if (!page) return
     try {
       const layout = loadLatestPageOcrLayoutMeta(db, unitId, page.page_id)
-      if (!layout || existsSync(orientedPagePath(root, unitId, page.page_id, forbiddenRoots).path)) return
+      if (!layout || existsSync(orientedPagePath(root, unitId, page.page_id, forbiddenRoots).path + '.json')) return
       const original = readArchiveOriginal(root, unitId, page.sha256, page.byte_length, forbiddenRoots)
-      cacheOrientedArchivePage(root, unitId, page.page_id, original.bytes, layout, forbiddenRoots, true)
+      cacheOrientedArchivePage(root, unitId, page.page_id, original.bytes, layout, forbiddenRoots, true, db)
     } catch (error) {
       console.warn('跳过无法生成正向副本的旧档案页', error)
     } finally {
@@ -1367,7 +1492,7 @@ export function readArchiveFilePreview(
   ).all(unitId, fileId)
   for (const { page_id } of pages) {
     const layout = loadLatestPageOcrLayoutMeta(db, unitId, page_id)
-    if (layout) cacheOrientedArchivePage(originalsRoot, unitId, page_id, original.bytes, layout, forbiddenRoots, true)
+    if (layout) cacheOrientedArchivePage(originalsRoot, unitId, page_id, original.bytes, layout, forbiddenRoots, true, db)
   }
   scheduleMissingArchiveCopies(db, originalsRoot, unitId, forbiddenRoots)
   recordActivity(db, unitId, 'view_original', cleanActor, 'file', fileId, fileRow.sha256.slice(0, 12), {})

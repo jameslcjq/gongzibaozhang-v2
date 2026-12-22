@@ -15,8 +15,8 @@ import type {
 } from '../../shared/archiveTypes'
 import { alignRowCellsToHeadings } from '../../shared/officialSalaryStandards'
 import { getUniqueDataOutputPath } from '../config/paths'
-import { listArchiveBatches, listArchiveBatchPages } from './archiveService'
-import { getEnrichedArchivePageDetail } from './archiveAutoMatchService'
+import { listArchiveBatches, listArchiveBatchPages, rowArchiveYear } from './archiveService'
+import { buildSchoolTeacherIndex, getEnrichedArchivePageDetail } from './archiveAutoMatchService'
 
 function round2(n: number): number {
   return Math.round(n * 100) / 100
@@ -128,7 +128,7 @@ export function queryArchiveRosterTable(
   query: ArchiveRosterTableQuery = {}
 ): ArchiveRosterTableResult {
   const cleanBatchId = String(query.batchId ?? '').trim()
-  const filterYear = query.year && Number.isFinite(Number(query.year)) ? Number(query.year) : null
+  const filterYear = query.year != null && Number.isFinite(Number(query.year)) ? Number(query.year) : null
   const filterType = query.changeType && query.changeType !== 'all' ? query.changeType : ''
   const kw = String(query.keyword ?? '').trim().toLowerCase()
 
@@ -137,9 +137,9 @@ export function queryArchiveRosterTable(
   )
   const targetBatches = allBatches
     .filter((b) => {
-      if (cleanBatchId) return b.batchId === cleanBatchId
-      if (filterYear !== null && b.archiveYear !== filterYear) return false
-      if (filterType && inferBatchChangeType(b.changeType, b.title || b.batchId) !== filterType) {
+      if (cleanBatchId && b.batchId !== cleanBatchId) return false
+      if (filterYear !== null && !(b.businessYears ?? [b.archiveYear]).includes(filterYear)) return false
+      if (filterType && !Object.values(b.pageTypes ?? {}).includes(filterType) && inferBatchChangeType(b.changeType, b.title || b.batchId) !== filterType) {
         return false
       }
       return true
@@ -154,14 +154,18 @@ export function queryArchiveRosterTable(
     new_hire_grade: 0
   }
 
+  const teachers = buildSchoolTeacherIndex(db, unitKey)
   for (const batch of targetBatches) {
-    const batchKind = inferRosterKind(batch.changeType, batch.title || batch.batchId)
     const pages = listArchiveBatchPages(db, unitId, batch.batchId)
       .filter((p) => p.runCount > 0)
       .sort((a, b) => a.pageNo - b.pageNo)
 
     for (const page of pages) {
-      const detail = getEnrichedArchivePageDetail(db, unitId, page.pageId, unitKey)
+      const pageType = batch.pageTypes?.[page.pageId] || batch.changeType
+      if (filterType && inferBatchChangeType(pageType,batch.title) !== filterType) continue
+      const batchKind = inferRosterKind(pageType,batch.title)
+      if (filterYear !== null && batch.pageYears && !batch.pageYears[page.pageId]?.includes(filterYear)) continue
+      const detail = getEnrichedArchivePageDetail(db, unitId, page.pageId, unitKey, teachers, batch)
       const latestRunId = detail.runs[detail.runs.length - 1]?.runId ?? ''
       const headings = detail.layoutMeta?.headings ?? []
       const pageRows = (latestRunId ? detail.rows.filter((r) => r.runId === latestRunId) : detail.rows).sort(
@@ -177,6 +181,7 @@ export function queryArchiveRosterTable(
         const alignedHeadings = alignedObj ? alignedObj.headings : headings
         const aligned = alignedObj ? alignedObj.cells : rawCells
         const cal = row.calibration?.salary
+        if (filterYear !== null && rowArchiveYear(cal?.effectiveYm,batch) !== filterYear) continue
         const fields = row.structured?.fields ?? {}
 
         const name = String(row.matchedTeacher?.name || row.structured?.name || '').trim()
@@ -245,8 +250,8 @@ export function queryArchiveRosterTable(
           seq: seq++,
           batchId: batch.batchId,
           batchTitle: batch.title || batch.batchId,
-          archiveYear: batch.archiveYear,
-          changeType: batch.changeType,
+          archiveYear: rowArchiveYear(cal?.effectiveYm,batch),
+          changeType: batch.pageTypes?.[page.pageId] || batch.changeType,
           rosterKind: batchKind,
           pageId: page.pageId,
           pageNo: page.pageNo,
@@ -303,7 +308,7 @@ export function queryArchiveRosterTable(
       : `根据【苏人通〔2006〕322号文】文件规定，同意表中 ${rows.length} 人工资变动，月增资 ${totals.monthlyDelta} 元。`
 
   const archiveYear =
-    filterYear ?? (targetBatches.length === 1 ? targetBatches[0].archiveYear : rows[0]?.archiveYear ?? null)
+    filterYear ?? (new Set(rows.map(r=>r.archiveYear)).size === 1 ? rows[0]?.archiveYear ?? null : null)
 
   return {
     unitDisplay,
@@ -771,10 +776,11 @@ export function queryArchivePersonRecords(
   )
   const records: ArchivePersonRecordItem[] = []
 
+  const teachers = buildSchoolTeacherIndex(db, unitKey)
   for (const batch of allBatches) {
     const pages = listArchiveBatchPages(db, unitId, batch.batchId).filter((p) => p.runCount > 0)
     for (const page of pages) {
-      const detail = getEnrichedArchivePageDetail(db, unitId, page.pageId, unitKey)
+      const detail = getEnrichedArchivePageDetail(db, unitId, page.pageId, unitKey, teachers, batch)
       const latestRunId = detail.runs[detail.runs.length - 1]?.runId ?? ''
       const pageRows = latestRunId ? detail.rows.filter((r) => r.runId === latestRunId) : detail.rows
 
@@ -795,8 +801,8 @@ export function queryArchivePersonRecords(
         records.push({
           batchId: batch.batchId,
           batchTitle: batch.title || batch.batchId,
-          archiveYear: batch.archiveYear,
-          changeType: batch.changeType,
+          archiveYear: rowArchiveYear(cal?.effectiveYm,batch),
+          changeType: batch.pageTypes?.[page.pageId] || batch.changeType,
           pageId: page.pageId,
           pageNo: page.pageNo,
           fileId: page.fileId,

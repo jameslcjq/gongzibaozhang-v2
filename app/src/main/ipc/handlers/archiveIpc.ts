@@ -51,6 +51,7 @@ import {
   listSalaryCandidatePeople,
   markArchiveRowVoided,
   readArchiveFilePreview,
+  refreshArchiveCopies,
   recordArchiveEvent,
   recordArchiveOcrRun,
   revokeArchiveBinding,
@@ -401,7 +402,9 @@ export function registerArchiveIpc(ipcMain: Pick<IpcMain, 'handle'>): void {
     async (_event, input: ArchiveSaveRevisionInput): Promise<ArchiveRowRevisionItem> => {
       const actor = resolveSessionActor()
       const { database, unit } = await resolveCurrentArchiveUnit()
-      return saveArchiveReviewRevision(database, unit.unitId, input, actor)
+      const result = saveArchiveReviewRevision(database, unit.unitId, input, actor)
+      refreshArchiveCopies(database,archiveOriginalsRoot,unit.unitId,getForbiddenRoots(),{pageId:input.pageId})
+      return result
     }
   )
 
@@ -739,6 +742,7 @@ export function registerArchiveIpc(ipcMain: Pick<IpcMain, 'handle'>): void {
         },
         actor
       )
+      refreshArchiveCopies(database,archiveOriginalsRoot,unit.unitId,getForbiddenRoots(),{pageId:detail.page.pageId})
       invalidateArchiveBridgeReadinessCache()
       return detail
     }
@@ -825,7 +829,7 @@ export function registerArchiveIpc(ipcMain: Pick<IpcMain, 'handle'>): void {
     async (_event, input: ArchiveUpdateBatchMetaInput): Promise<ArchiveBatchMetadata> => {
       const actor = resolveSessionActor()
       const { database, unit } = await resolveCurrentArchiveUnit()
-      return saveArchiveBatchMetadata(
+      const meta = saveArchiveBatchMetadata(
         database,
         unit.unitId,
         {
@@ -836,6 +840,9 @@ export function registerArchiveIpc(ipcMain: Pick<IpcMain, 'handle'>): void {
         },
         actor
       )
+      refreshArchiveCopies(database,archiveOriginalsRoot,unit.unitId,getForbiddenRoots(),{batchId:meta.batchId})
+      invalidateArchiveBridgeReadinessCache()
+      return meta
     }
   )
 

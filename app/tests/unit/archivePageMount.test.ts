@@ -128,7 +128,7 @@ describe('ArchivePage.vue 挂载防白屏回归', () => {
       getOcrStatus: async () => ({ available: true }),
       listTeachers: async () => [],
       getHubStatus: async () => null,
-      getRosterTable: async () => null,
+      getRosterTable: vi.fn(async () => null),
       listPages: async () => [{ pageId: 'p1' }, { pageId: 'p2' }],
       getBatchPublishState: state,
       getPageDetail: async (id: string) => page(id),
@@ -173,8 +173,10 @@ describe('ArchivePage.vue 挂载防白屏回归', () => {
     }
     app.mount(root)
     try {
-      await vi.waitFor(() => expect(api.viewOriginal).toHaveBeenCalledWith('file-p1'))
+      await vi.waitFor(() => expect(api.getRosterTable).toHaveBeenCalledTimes(1))
+      expect(api.viewOriginal).not.toHaveBeenCalled()
       await click('问题汇总')
+      await vi.waitFor(() => expect(api.viewOriginal).toHaveBeenCalledWith('file-p1'))
       const table = findNode(root, (n) => Boolean(n.props.onRowClick))!
       expect(table).toBeDefined()
       ;(table.props.onRowClick as (row: unknown) => void)(issue)

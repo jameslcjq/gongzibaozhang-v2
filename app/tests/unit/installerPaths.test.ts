@@ -76,17 +76,18 @@ describe('installer fixed paths', () => {
     // 输出目录改造后新增的两个顶层根，也必须在白名单里。
     // 实例2 曾漏掉这两项——它的程序与数据同级，漏一个就会被 RMDir /r 整个删掉。
     for (const [script, suffix] of [[mainScript, ''], [copy2Script, '2']] as const) {
+      expect(script).toContain(`StrCmp $R1 "工资档案图片${suffix}" remove_next`)
       expect(script).toContain(`StrCmp $R1 "工资数据${suffix}" remove_next`)
       expect(script).toContain(`StrCmp $R1 "数据输出${suffix}" remove_next`)
     }
   })
 
-  it('uses the original reimbursement icon for exe, installer, and runtime resources', () => {
+  it('uses the tracked reimbursement icon for exe, installer, and runtime resources', () => {
     const packageJson = JSON.parse(readProjectFile('package.json'))
     const copy2Config = readProjectFile('installer/electron-builder.copy2.yml')
 
     expect(sha256File('installer/assets/app-icon.ico')).toBe(
-      'EA1C117D3C09363A7DCD1D4733952B3708CCE83D53E7890050D084228FF5910D'
+      sha256File('../icon/gzbz.ico')
     )
     expect(packageJson.build.win.icon).toBe('installer/assets/app-icon.ico')
     expect(packageJson.build.nsis.installerIcon).toBe('installer/assets/app-icon.ico')

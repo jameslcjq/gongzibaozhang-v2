@@ -1,4 +1,4 @@
-"""Frozen-compatible single-use OCR worker entry for packaged Electron resources."""
+"""Frozen-compatible batch-capable OCR worker entry for packaged Electron resources."""
 import cv2 as cv
 import hashlib
 import io
@@ -135,73 +135,101 @@ digest = hashlib.sha256(source).hexdigest()
 if digest != EXPECTED_CORE_SHA256:
     raise ValueError("M5 core.py SHA-256 mismatch")
 
-forced_turn = _parse_forced_turn_arg(sys.argv)
+
 
 sys.path.insert(0, str(base_dir))
 import core
 import grid_adapter
 
-data = sys.stdin.buffer.read(12 * 1024 * 1024 + 1)
-if len(data) > 12 * 1024 * 1024:
-    raise ValueError("too large")
-with Image.open(io.BytesIO(data)) as image:
-    w, h = image.size
-    if (
-        image.format not in ("JPEG", "PNG")
-        or getattr(image, "n_frames", 1) != 1
-        or w * h > 24000000
-        or min(w, h) < 64
-        or max(w, h) > 5 * min(w, h)
-    ):
-        raise ValueError("unsupported")
-    image.verify()
-
 changes = grid_adapter.attach(core)
-if forced_turn is not None:
-    im, turn, xs, bands, rows, notes, meta = _parse_at_turn(core, data, forced_turn)
-    if id(xs) in changes and rows:
-        notes = ["竖线重检，请复核列位 " + note for note in notes]
-else:
-    meta = {}
-    im, turn, xs, bands, rows, notes = core.parse(io.BytesIO(data), metadata=meta)
-    if id(xs) in changes and rows:
-        notes = ["竖线重检，请复核列位 " + note for note in notes]
-    best = (im, turn, xs, bands, rows, notes, meta)
-    best_good, best_rank = _evaluate_roster_rows(xs, rows)
-    if not best_good:
-        for delta in (2, 1, 3):
-            cand_turn = (int(turn) + delta) % 4
-            cand = _parse_at_turn(core, data, cand_turn)
-            c_im, c_turn, c_xs, c_bands, c_rows, c_notes, c_meta = cand
-            if id(c_xs) in changes and c_rows:
-                c_notes = ["竖线重检，请复核列位 " + note for note in c_notes]
-                cand = (c_im, c_turn, c_xs, c_bands, c_rows, c_notes, c_meta)
-            c_good, c_rank = _evaluate_roster_rows(c_xs, c_rows)
-            if c_rank > best_rank:
-                best = cand
-                best_rank = c_rank
-            if c_good:
-                break
-        im, turn, xs, bands, rows, notes, meta = best
-if not rows:
-    raise ValueError("no text")
 
-result = dict(
-    v=1,
-    job=sys.argv[1],
-    sha=hashlib.sha256(data).hexdigest(),
-    engine=digest,
-    turn=int(turn),
-    angle=float(meta.get("deskew", 0)),
-    width=im.shape[1],
-    height=im.shape[0],
-    xs=list(map(int, xs)),
-    bands=[[int(a), int(b)] for a, b in bands],
-    headings=core.headers(len(xs) - 1, xs) if xs else ["文本待核"],
-    rows=rows,
-    warnings=[
-        (note + " " + core.validate(row, xs)).strip() if xs else note
-        for row, note in zip(rows, notes)
-    ],
-)
-sys.stdout.buffer.write(json.dumps(result, ensure_ascii=False, allow_nan=False).encode("utf-8"))
+
+def recognize(data, job, forced_turn):
+    changes.clear()
+    if len(data) > 12 * 1024 * 1024:
+        raise ValueError("too large")
+    with Image.open(io.BytesIO(data)) as image:
+        w, h = image.size
+        if (
+            image.format not in ("JPEG", "PNG")
+            or getattr(image, "n_frames", 1) != 1
+            or w * h > 24000000
+            or min(w, h) < 64
+            or max(w, h) > 5 * min(w, h)
+        ):
+            raise ValueError("unsupported")
+        image.verify()
+
+
+    if forced_turn is not None:
+        im, turn, xs, bands, rows, notes, meta = _parse_at_turn(core, data, forced_turn)
+        if id(xs) in changes and rows:
+            notes = ["竖线重检，请复核列位 " + note for note in notes]
+    else:
+        meta = {}
+        im, turn, xs, bands, rows, notes = core.parse(io.BytesIO(data), metadata=meta)
+        if id(xs) in changes and rows:
+            notes = ["竖线重检，请复核列位 " + note for note in notes]
+        best = (im, turn, xs, bands, rows, notes, meta)
+        best_good, best_rank = _evaluate_roster_rows(xs, rows)
+        if not best_good:
+            for delta in (2, 1, 3):
+                cand_turn = (int(turn) + delta) % 4
+                cand = _parse_at_turn(core, data, cand_turn)
+                c_im, c_turn, c_xs, c_bands, c_rows, c_notes, c_meta = cand
+                if id(c_xs) in changes and c_rows:
+                    c_notes = ["竖线重检，请复核列位 " + note for note in c_notes]
+                    cand = (c_im, c_turn, c_xs, c_bands, c_rows, c_notes, c_meta)
+                c_good, c_rank = _evaluate_roster_rows(c_xs, c_rows)
+                if c_rank > best_rank:
+                    best = cand
+                    best_rank = c_rank
+                if c_good:
+                    break
+            im, turn, xs, bands, rows, notes, meta = best
+    if not rows:
+        raise ValueError("no text")
+
+    result = dict(
+        v=1,
+        job=job,
+        sha=hashlib.sha256(data).hexdigest(),
+        engine=digest,
+        turn=int(turn),
+        angle=float(meta.get("deskew", 0)),
+        width=im.shape[1],
+        height=im.shape[0],
+        xs=list(map(int, xs)),
+        bands=[[int(a), int(b)] for a, b in bands],
+        headings=core.headers(len(xs) - 1, xs) if xs else ["文本待核"],
+        rows=rows,
+        warnings=[
+            (note + " " + core.validate(row, xs)).strip() if xs else note
+            for row, note in zip(rows, notes)
+        ],
+    )
+    return json.dumps(result, ensure_ascii=False, allow_nan=False).encode("utf-8")
+
+
+if sys.argv[1] == "--stream":
+    # One bounded binary request at a time. EOF on parent exit releases the model.
+    while True:
+        header = sys.stdin.buffer.readline(128)
+        if not header:
+            break
+        job, turn, length = header.decode("ascii").split()
+        size = int(length)
+        if not 0 < size <= 12 * 1024 * 1024 or turn not in ("0", "1", "2", "3"):
+            raise ValueError("invalid frame")
+        data = sys.stdin.buffer.read(size)
+        if len(data) != size:
+            break
+        try:
+            reply = recognize(data, job, int(turn))
+        except Exception:
+            reply = b'{"error":"recognition failed"}'
+        sys.stdout.buffer.write(reply + b"\n")
+        sys.stdout.buffer.flush()
+else:
+    data = sys.stdin.buffer.read(12 * 1024 * 1024 + 1)
+    sys.stdout.buffer.write(recognize(data, sys.argv[1], _parse_forced_turn_arg(sys.argv)))

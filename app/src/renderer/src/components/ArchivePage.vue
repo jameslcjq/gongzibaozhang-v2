@@ -128,7 +128,7 @@ const personPreviewLoading = ref(false)
 const availableAllYears = computed<number[]>(() => {
   const set = new Set<number>()
   for (const b of batches.value) {
-    if (b.archiveYear && b.recognizedPageCount > 0) set.add(b.archiveYear)
+    if (b.recognizedPageCount > 0) batchYears(b).forEach(y => set.add(y))
   }
   return Array.from(set).sort((a, b) => b - a)
 })
@@ -136,9 +136,10 @@ const availableAllYears = computed<number[]>(() => {
 const rosterSelectableBatches = computed<ArchiveBatchSummary[]>(() =>
   batches.value.filter((b) => {
     if (b.recognizedPageCount <= 0 || b.publishStatus === 'recalled') return false
-    if (rosterYear.value !== 'all' && b.archiveYear !== rosterYear.value) return false
+    if (rosterYear.value !== 'all' && !batchYears(b).includes(Number(rosterYear.value))) return false
     if (
       rosterChangeType.value !== 'all' &&
+      !Object.values(b.pageTypes ?? {}).includes(rosterChangeType.value) &&
       inferClientBatchChangeType(b.changeType, b.title || b.batchId) !== rosterChangeType.value
     ) {
       return false
@@ -147,19 +148,55 @@ const rosterSelectableBatches = computed<ArchiveBatchSummary[]>(() =>
   })
 )
 
+const changesOnly = ref(true)
+const rosterPage = ref(1)
+const rosterPageSize = 60
+const paySides = [{key:'before',label:'变动前工资'},{key:'after',label:'变动后工资'}] as const
+const payItems = [
+  {label:'岗位',before:'beforePostLevel',after:'afterPostLevel'},
+  {label:'岗位工资',before:'beforePostSalary',after:'afterPostSalary'},
+  {label:'薪级',before:'beforeGradeLevel',after:'afterGradeLevel'},
+  {label:'薪级工资',before:'beforeGradeSalary',after:'afterGradeSalary'},
+  {label:'教护津贴',before:'beforeTeachingAllowance',after:'afterTeachingAllowance'},
+  {label:'义教津贴',before:'beforePostAllowance',after:'afterPostAllowance'},
+  {label:'义教补贴',before:'beforeLivingAllowance',after:'afterLivingAllowance'}
+] as const
+type PayItem = typeof payItems[number]
+const missingPay = (value: unknown) => value == null || value === '' || value === '--'
+const visiblePayItems = computed(() => payItems.filter(item => {
+  const rows = rosterTable.value?.rows ?? []
+  if (!changesOnly.value) return true
+  return rows.some(row => row[item.before] !== row[item.after] ||
+    (missingPay(row[item.before]) && !['岗位','教护津贴'].includes(item.label)))
+}))
+function payDisplay(row: ArchiveRosterRowItem, item: PayItem, side: 'before'|'after') {
+  const value = row[item[side]]
+  if (missingPay(value)) return '待核'
+  if (changesOnly.value && row[item.before] === row[item.after]) return '-'
+  return typeof value === 'number' ? fmtRosterNum(value) : value
+}
+const yearText = (year: number) => year ? year + '年' : '年份待确认'
+const batchYears = (b: ArchiveBatchSummary) => b.businessYears ?? [b.archiveYear]
+const batchLabel = (b: ArchiveBatchSummary) => batchYears(b).map(yearText).join('、')
+let rosterRequest = 0
 async function loadRosterTable(): Promise<void> {
+  const request = ++rosterRequest
   rosterLoading.value = true
   try {
-    rosterTable.value = await window.salaryApi.payrollArchive.getRosterTable({
+    const result = await window.salaryApi.payrollArchive.getRosterTable({
       year: rosterYear.value === 'all' ? null : rosterYear.value,
       changeType: rosterChangeType.value,
       batchId: rosterBatchId.value || undefined,
       keyword: rosterKeyword.value.trim() || undefined
     })
+    if (request === rosterRequest) {
+      rosterTable.value = result
+      rosterPage.value = Math.min(rosterPage.value, Math.max(1,Math.ceil((result?.rowCount ?? 0)/rosterPageSize)))
+    }
   } catch (error) {
     ElMessage.error(error instanceof Error ? error.message : String(error))
   } finally {
-    rosterLoading.value = false
+    if (request === rosterRequest) rosterLoading.value = false
   }
 }
 
@@ -192,6 +229,7 @@ async function openExportedFile(filePath: string): Promise<void> {
 
 async function jumpToArchiveRow(batchId: string, pageId: string, rowId: string): Promise<void> {
   slicePreview.value.visible = false
+  selectedYearFilter.value = 'all'
   activeTab.value = 'workspace'
   archiveViewMode.value = 'pages'
   activeRowId.value = rowId
@@ -389,7 +427,7 @@ async function selectPersonArchiveRecord(rec: ArchivePersonRecordItem): Promise<
 function openArchiveMainTab(): void {
   activeTab.value = 'workspace'
   if (archiveViewMode.value === 'roster') {
-    if (rosterYear.value === 'all' && availableAllYears.value.length > 0) {
+    if (!rosterTable.value && rosterYear.value === 'all' && availableAllYears.value.length > 0) {
       rosterYear.value = availableAllYears.value[0]
     }
     void loadRosterTable()
@@ -399,12 +437,12 @@ function openArchiveMainTab(): void {
 function switchArchiveViewMode(mode: 'roster' | 'pages'): void {
   archiveViewMode.value = mode
   if (mode === 'roster') {
-    if (rosterYear.value === 'all' && availableAllYears.value.length > 0) {
+    if (!rosterTable.value && rosterYear.value === 'all' && availableAllYears.value.length > 0) {
       rosterYear.value = availableAllYears.value[0]
     }
     void loadRosterTable()
-  } else if (!selectedBatchId.value && batches.value.length > 0) {
-    const first = pendingBatches.value[0] ?? batches.value[0]
+  } else if (batches.value.length > 0) {
+    const first = currentBatchSummary.value ?? pendingBatches.value[0] ?? batches.value[0]
     if (first) void loadBatch(first.batchId)
   }
 }
@@ -480,14 +518,14 @@ const completedBatches = computed<ArchiveBatchSummary[]>(() =>
 const availableCompletedYears = computed<number[]>(() => {
   const set = new Set<number>()
   for (const b of completedBatches.value) {
-    if (b.archiveYear) set.add(b.archiveYear)
+    batchYears(b).forEach(y => set.add(y))
   }
   return Array.from(set).sort((a, b) => b - a)
 })
 
 const filteredCompletedBatches = computed<ArchiveBatchSummary[]>(() => {
   if (selectedYearFilter.value === 'all') return completedBatches.value
-  return completedBatches.value.filter((b) => b.archiveYear === selectedYearFilter.value)
+  return completedBatches.value.filter((b) => batchYears(b).includes(Number(selectedYearFilter.value)))
 })
 
 const currentBatchSummary = computed<ArchiveBatchSummary | null>(
@@ -634,15 +672,31 @@ async function saveBatchMetaDialog(): Promise<void> {
   }
 }
 
+watch(activeTab, tab => {
+  if (tab === 'issues' && batches.value.length) {
+    void loadBatch((currentBatchSummary.value ?? pendingBatches.value[0] ?? batches.value[0]).batchId)
+  }
+})
+watch([rosterYear,rosterChangeType,rosterBatchId,rosterKeyword],()=>{ rosterPage.value=1 })
 watch(selectedYearFilter, (year) => {
   if (year === 'all') return
   const list = filteredCompletedBatches.value
   if (selectedBatchId.value && currentBatchIsCompleted.value && list.length > 0 && !list.some((b) => b.batchId === selectedBatchId.value)) {
     void loadBatch(list[0].batchId)
+  } else if (currentBatchIsCompleted.value && !visibleArchivePages.value.some(p=>p.pageId === selectedPageId.value)) {
+    const page = visibleArchivePages.value[0]
+    if (page) void loadPageDetail(page.pageId)
+    else clearSelectedBatch()
   }
 })
 const batchPublishState = ref<ArchiveBatchPublishState | null>(null)
 const pages = ref<ArchivePageSummary[]>([])
+const visibleArchivePages = computed(() => {
+  const selected = selectedYearFilter.value
+  const byPage = currentBatchSummary.value?.pageYears
+  if (selected === 'all' || !byPage || !currentBatchIsCompleted.value) return pages.value
+  return pages.value.filter(p => byPage[p.pageId]?.includes(selected))
+})
 const selectedPageId = ref('')
 const pageDetail = ref<ArchivePageDetail | null>(null)
 const maskLayout = ref<ArchivePageWhitelistMaskLayout | null>(null)
@@ -1057,21 +1111,24 @@ async function renderWhitelistMaskCanvas(): Promise<void> {
 async function refreshAll(): Promise<void> {
   loading.value = true
   try {
-    const [ov, batchList, wStatus, engineStatus, teacherList, hubInfo] = await Promise.all([
+    void window.salaryApi.payrollArchive.getHubStatus(true).then(status => { hubStatus.value = status }).catch(() => {})
+    const [ov, batchList, wStatus, engineStatus, teacherList] = await Promise.all([
       window.salaryApi.payrollArchive.getOverview(),
       window.salaryApi.payrollArchive.listBatches(),
       window.salaryApi.payrollArchive.getWatcherStatus(),
       window.salaryApi.payrollArchive.getOcrStatus(),
-      window.salaryApi.payrollArchive.listTeachers(),
-      window.salaryApi.payrollArchive.getHubStatus(true).catch(() => null)
+      window.salaryApi.payrollArchive.listTeachers()
     ])
     overview.value = ov
     batches.value = batchList
     watcherStatus.value = wStatus
     ocrStatus.value = engineStatus
     teachers.value = teacherList
-    if (hubInfo) hubStatus.value = hubInfo
-
+    if (activeTab.value === 'workspace' && archiveViewMode.value === 'roster') {
+      if (!rosterTable.value && rosterYear.value === 'all' && availableAllYears.value.length) rosterYear.value = availableAllYears.value[0]
+      void loadRosterTable()
+      return
+    }
     if (selectedBatchId.value && batchList.some((b) => b.batchId === selectedBatchId.value)) {
       await loadBatch(selectedBatchId.value)
     } else if (pendingBatches.value.length > 0) {
@@ -1081,12 +1138,7 @@ async function refreshAll(): Promise<void> {
       clearSelectedBatch()
     }
 
-    if (rosterYear.value === 'all' && availableAllYears.value.length > 0) {
-      rosterYear.value = availableAllYears.value[0]
-    }
-    if (activeTab.value === 'workspace' && archiveViewMode.value === 'roster') {
-      void loadRosterTable()
-    }
+
   } catch (error) {
     ElMessage.error(error instanceof Error ? error.message : String(error))
   } finally {
@@ -1107,9 +1159,16 @@ async function refreshWatcherOnly(): Promise<void> {
     ])
     watcherStatus.value = wStatus
     if (ov.stats.pages !== prevCount || ov.stats.rows !== prevRows || (wasProcessing && !wStatus.processingCount)) {
-      await refreshAll()
+      if (archiveViewMode.value === 'roster' && activeTab.value === 'workspace') {
+        overview.value = ov
+        batches.value = await window.salaryApi.payrollArchive.listBatches()
+        // 队列工作时仅更新计数，收尾时一次刷新花名册，避免反复渲染全部明细。
+        if (!wStatus.processingCount && !wStatus.queueLength) void loadRosterTable()
+      } else {
+        await refreshAll()
+      }
       if (autoUploadAfterOcr.value && !publishBusy.value && !autoUploading.value && !ocrRunning.value && !batchOcrRunning.value) {
-        if (selectedBatchId.value) {
+        if (archiveViewMode.value === 'pages' && selectedBatchId.value) {
           const newlyRecognizedIds = pages.value
             .filter((p) => p.runCount > 0 && !prevRecognizedIds.has(p.pageId))
             .map((p) => p.pageId)
@@ -1145,12 +1204,13 @@ async function loadBatch(batchId: string): Promise<void> {
     window.salaryApi.payrollArchive.getBatchPublishState(batchId)
   ])
   pages.value = pageList
+  const shown = visibleArchivePages.value
   batchPublishState.value = pubState
 
-  if (selectedPageId.value && pageList.some((p) => p.pageId === selectedPageId.value)) {
+  if (selectedPageId.value && shown.some((p) => p.pageId === selectedPageId.value)) {
     await loadPageDetail(selectedPageId.value)
-  } else if (pageList.length > 0) {
-    await loadPageDetail(pageList[0].pageId)
+  } else if (shown.length > 0) {
+    await loadPageDetail(shown[0].pageId)
   } else {
     selectedPageId.value = ''
     pageDetail.value = null
@@ -2224,7 +2284,7 @@ onMounted(() => {
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
     window.addEventListener(ARCHIVE_AUTO_UPLOAD_EVENT, onExternalAutoUploadSettingChanged)
   }
-  if (props.active) void refreshAll()
+  // 激活监听器已在首次挂载时执行。
 })
 
 onBeforeUnmount(() => {
@@ -2315,7 +2375,7 @@ onBeforeUnmount(() => {
       <section v-if="selectedBatchId && batchPublishState" class="publish-bar">
         <div class="publish-summary">
           <el-tag size="small" effect="plain" type="primary" :title="batchPublishState.yearInferred ? '系统按表内起薪年月自动推断，点右侧「编辑」可修改' : '已确认所属年度'">
-            {{ batchPublishState.archiveYear }}年
+            {{ currentBatchSummary ? batchLabel(currentBatchSummary) : yearText(batchPublishState.archiveYear) }}
           </el-tag>
           <strong class="batch-title">{{ batchPublishState.title || selectedBatchId }}</strong>
           <el-tag v-if="batchPublishState.changeType" size="small" effect="plain">
@@ -2440,7 +2500,7 @@ onBeforeUnmount(() => {
                   @click="loadBatch(b.batchId)"
                 >
                   <div class="item-main">
-                    <span class="batch-year-badge">{{ b.archiveYear }}</span>
+                    <span class="batch-year-badge">{{ batchLabel(b) }}</span>
                     <span class="batch-name-ellipsis">{{ b.title || b.batchId }}</span>
                   </div>
                   <div class="item-sub">
@@ -2456,7 +2516,7 @@ onBeforeUnmount(() => {
               </div>
               <div class="page-list">
                 <div
-                  v-for="p in pages"
+                  v-for="p in visibleArchivePages"
                   :key="p.pageId"
                   class="list-item page-item"
                   :class="{ active: p.pageId === selectedPageId }"
@@ -2491,7 +2551,7 @@ onBeforeUnmount(() => {
                 class="completed-year-select"
               >
                 <el-option label="全部年份" value="all" />
-                <el-option v-for="y in availableCompletedYears" :key="y" :label="`${y}年`" :value="y" />
+                <el-option v-for="y in availableCompletedYears" :key="y" :label="yearText(y)" :value="y" />
               </el-select>
               <div class="completed-list">
                 <div
@@ -2502,7 +2562,7 @@ onBeforeUnmount(() => {
                   @click="loadBatch(b.batchId)"
                 >
                   <div class="item-main">
-                    <span class="batch-year-badge">{{ b.archiveYear }}</span>
+                    <span class="batch-year-badge">{{ batchLabel(b) }}</span>
                     <span class="batch-name-ellipsis">{{ b.title || b.batchId }}</span>
                   </div>
                   <div class="item-sub">
@@ -2517,7 +2577,7 @@ onBeforeUnmount(() => {
         <section v-if="!selectedBatchId" class="empty-stage-pane">
           <div class="empty-stage-card">
             <strong>拖入工资档案扫描件，或点击「导入图片」</strong>
-            <p>导入后将自动离线识别并匹配本校教师。</p>
+            <p>也可将整批照片连同文件夹复制到「数据导入」，系统会自动查重、识别并按起薪年度整理。</p>
             <el-button v-if="canCollect" type="primary" @click="pickAndImportFiles">
               导入图片
             </el-button>
@@ -2814,7 +2874,7 @@ onBeforeUnmount(() => {
             @change="rosterBatchId = ''; loadRosterTable()"
           >
             <el-option label="全部年份" value="all" />
-            <el-option v-for="yr in availableAllYears" :key="yr" :label="`${yr}年`" :value="yr" />
+            <el-option v-for="yr in availableAllYears" :key="yr" :label="yearText(yr)" :value="yr" />
           </el-select>
           <el-select
             v-model="rosterChangeType"
@@ -2841,7 +2901,7 @@ onBeforeUnmount(() => {
             <el-option
               v-for="b in rosterSelectableBatches"
               :key="b.batchId"
-              :label="`${b.archiveYear}年 · ${b.title || b.batchId}`"
+              :label="`${batchLabel(b)} · ${b.title || b.batchId}`"
               :value="b.batchId"
             />
           </el-select>
@@ -2857,6 +2917,7 @@ onBeforeUnmount(() => {
           <el-button size="small" type="primary" plain @click="loadRosterTable">查询</el-button>
         </div>
         <div class="roster-actions">
+          <el-switch v-model="changesOnly" active-text="仅显示变动项" inactive-text="全部项目" size="small" />
           <el-button
             v-if="canExport"
             size="small"
@@ -2888,11 +2949,11 @@ onBeforeUnmount(() => {
 
       <el-table
         v-if="rosterTable"
-        :data="rosterTable.rows"
+        :data="rosterTable.rows.slice((rosterPage-1)*rosterPageSize,rosterPage*rosterPageSize)"
         border
         stripe
         size="small"
-        height="calc(100vh - 255px)"
+        :height="rosterTable.rowCount > rosterPageSize ? 'calc(100vh - 290px)' : 'calc(100vh - 255px)'"
         class="roster-table is-clickable-rows"
         @row-click="(row: ArchiveRosterRowItem) => openRowSlicePreview(row)"
       >
@@ -2905,49 +2966,9 @@ onBeforeUnmount(() => {
         <el-table-column prop="schoolingYears" label="应计学龄" width="72" align="center" />
         <el-table-column prop="education" label="最高学历" width="82" align="center" />
 
-        <el-table-column label="变动前工资" align="center">
-          <el-table-column label="小计" width="68" align="right">
-            <template #default="{ row }">{{ fmtRosterNum(row.beforeSubtotal) }}</template>
-          </el-table-column>
-          <el-table-column v-if="rosterTable.rosterKind !== 'annual_promotion'" prop="beforePostLevel" label="岗位" width="82" align="center" />
-          <el-table-column label="岗位工资" width="74" align="right">
-            <template #default="{ row }">{{ fmtRosterNum(row.beforePostSalary) }}</template>
-          </el-table-column>
-          <el-table-column prop="beforeGradeLevel" label="薪级" width="58" align="center" />
-          <el-table-column label="薪级工资" width="74" align="right">
-            <template #default="{ row }">{{ fmtRosterNum(row.beforeGradeSalary) }}</template>
-          </el-table-column>
-          <el-table-column v-if="rosterTable.rosterKind === 'annual_promotion'" label="教护津贴" width="70" align="right">
-            <template #default="{ row }">{{ fmtRosterNum(row.beforeTeachingAllowance) }}</template>
-          </el-table-column>
-          <el-table-column label="义教津贴" width="74" align="right">
-            <template #default="{ row }">{{ fmtRosterNum(row.beforePostAllowance) }}</template>
-          </el-table-column>
-          <el-table-column label="义教补贴" width="74" align="right">
-            <template #default="{ row }">{{ fmtRosterNum(row.beforeLivingAllowance) }}</template>
-          </el-table-column>
-        </el-table-column>
-
-        <el-table-column label="变动后工资" align="center">
-          <el-table-column label="小计" width="68" align="right">
-            <template #default="{ row }">{{ fmtRosterNum(row.afterSubtotal) }}</template>
-          </el-table-column>
-          <el-table-column v-if="rosterTable.rosterKind !== 'annual_promotion'" prop="afterPostLevel" label="岗位" width="82" align="center" />
-          <el-table-column label="岗位工资" width="74" align="right">
-            <template #default="{ row }">{{ fmtRosterNum(row.afterPostSalary) }}</template>
-          </el-table-column>
-          <el-table-column prop="afterGradeLevel" label="薪级" width="58" align="center" />
-          <el-table-column label="薪级工资" width="74" align="right">
-            <template #default="{ row }">{{ fmtRosterNum(row.afterGradeSalary) }}</template>
-          </el-table-column>
-          <el-table-column v-if="rosterTable.rosterKind === 'annual_promotion'" label="教护津贴" width="70" align="right">
-            <template #default="{ row }">{{ fmtRosterNum(row.afterTeachingAllowance) }}</template>
-          </el-table-column>
-          <el-table-column label="义教津贴" width="74" align="right">
-            <template #default="{ row }">{{ fmtRosterNum(row.afterPostAllowance) }}</template>
-          </el-table-column>
-          <el-table-column label="义教补贴" width="74" align="right">
-            <template #default="{ row }">{{ fmtRosterNum(row.afterLivingAllowance) }}</template>
+        <el-table-column v-for="side in (visiblePayItems.length ? paySides : [])" :key="side.key" :label="side.label" align="center">
+          <el-table-column v-for="item in visiblePayItems" :key="item.before" :label="item.label" width="78" align="right">
+            <template #default="{ row }">{{ payDisplay(row, item, side.key) }}</template>
           </el-table-column>
         </el-table-column>
 
@@ -2983,7 +3004,8 @@ onBeforeUnmount(() => {
           </template>
         </el-table-column>
       </el-table>
-
+      <el-pagination v-if="rosterTable && rosterTable.rowCount > rosterPageSize" v-model:current-page="rosterPage"
+        :total="rosterTable.rowCount" :page-size="rosterPageSize" layout="prev, pager, next, total" small />
     </div>
 
     <!-- 视图 1.6：按人查档（跨全部年份/批次查找此人的所有档案图片） -->
@@ -3025,7 +3047,7 @@ onBeforeUnmount(() => {
             @click="selectPersonArchiveRecord(rec)"
           >
             <div class="person-record-head">
-              <span class="person-record-year">{{ rec.archiveYear }}年</span>
+              <span class="person-record-year">{{ yearText(rec.archiveYear) }}</span>
               <span class="person-record-title">{{ rec.batchTitle }}</span>
               <span class="person-record-page">第 {{ rec.pageNo }} 页</span>
             </div>
@@ -3050,7 +3072,7 @@ onBeforeUnmount(() => {
         <div class="person-preview-pane" v-loading="personPreviewLoading">
           <div v-if="activePersonRecord" class="person-preview-header">
             <span>
-              <strong>{{ activePersonRecord.name }}</strong> · {{ activePersonRecord.archiveYear }}年 ·
+              <strong>{{ activePersonRecord.name }}</strong> · {{ yearText(activePersonRecord.archiveYear) }} ·
               {{ activePersonRecord.batchTitle }}（第 {{ activePersonRecord.pageNo }} 页）
             </span>
             <el-button
@@ -3085,12 +3107,12 @@ onBeforeUnmount(() => {
             <el-option
               v-for="b in batches"
               :key="b.batchId"
-              :label="`[${b.archiveYear}年] ${b.title || b.batchId} (${b.pageCount}页)`"
+              :label="`[${batchLabel(b)}] ${b.title || b.batchId} (${b.pageCount}页)`"
               :value="b.batchId"
             />
           </el-select>
           <strong v-else-if="selectedBatchId">
-            [{{ batchPublishState?.archiveYear ?? currentBatchSummary?.archiveYear }}年]
+            [{{ currentBatchSummary ? batchLabel(currentBatchSummary) : '待确认' }}]
             {{ batchPublishState?.title || selectedBatchId }}
           </strong>
           <span v-else class="issues-tip">暂无档案批次</span>
@@ -3245,7 +3267,7 @@ onBeforeUnmount(() => {
         <div class="backup-settings-title">采集监听与服务中台设置</div>
         <div class="backup-settings-grid">
           <div class="backup-setting-row">
-            <span>自动监听「数据导入」目录中的照片</span>
+            <span>自动监听「数据导入」及子文件夹中的照片</span>
             <div class="backup-setting-ctrl">
               <el-switch
                 v-if="canCollect && watcherStatus"

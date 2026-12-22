@@ -81,7 +81,9 @@ describe('阶段 3 工资档案服务完整业务闭环', () => {
         actor: '经办人甲',
         files: [{ fileName: 'page_04.jpg', bytes: JPG_1, pageNo: 4 }]
       })
-      expect(dedup.importedCount).toBe(1)
+      expect(dedup.importedCount).toBe(0)
+      expect(dedup.skippedCount).toBe(1)
+      expect(dedup.items[0].pageId).toBeUndefined()
       expect(dedup.deduplicatedCount).toBe(1)
 
       const batches = listArchiveBatches(db, unit.unitId)

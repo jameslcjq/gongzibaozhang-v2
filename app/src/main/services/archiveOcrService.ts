@@ -1,3 +1,4 @@
+import { cleanArchiveName } from '../../shared/archiveName'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
@@ -249,6 +250,69 @@ export function classifyOcrRows(payload: ArchiveOcrWorkerPayload): {
   return { template, rows }
 }
 
+// 同一进程一次只接收一张图，空闲一分钟释放模型；出错或取消时丢弃该进程。
+function startStream(exe: string) {
+  const child = spawn(exe, ['--stream'], { windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] })
+  const stream = { exe, child, timer: undefined as NodeJS.Timeout | undefined, fail: undefined as (() => void) | undefined }
+  const stop = () => {
+    if (idleStream === stream) idleStream = undefined
+    clearTimeout(stream.timer)
+    stream.fail?.()
+  }
+  child.on('error', stop)
+  child.on('close', stop)
+  child.stdin.on('error', stop)
+  child.stdout.on('error', stop)
+  return stream
+}
+
+let idleStream: ReturnType<typeof startStream> | undefined
+
+function recognizeStream(exe: string, bytes: Buffer, job: string, turn: number, timeout: number, signal?: AbortSignal) {
+  const stream = idleStream?.exe === exe ? idleStream : startStream(exe)
+  if (idleStream === stream) idleStream = undefined
+  clearTimeout(stream.timer)
+  const child = stream.child
+  return new Promise<unknown>((resolve, reject) => {
+    let data = Buffer.alloc(0)
+    const cancel = () => finish('离线 OCR 识别已取消')
+    const timer = setTimeout(() => finish('离线 OCR 识别超时'), timeout)
+    function finish(error?: string) {
+      if (!stream.fail) return
+      stream.fail = undefined
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', cancel)
+      child.stdout.off('data', receive)
+      if (!error) {
+        try {
+          const parsed = JSON.parse(data.toString('utf8'))
+          if (idleStream) idleStream.child.kill()
+          idleStream = stream
+          stream.timer = setTimeout(() => {
+            if (idleStream === stream) idleStream = undefined
+            child.kill()
+          }, 60000)
+          resolve(parsed)
+          return
+        } catch { error = '离线 OCR 输出无效' }
+      }
+      child.kill()
+      reject(new Error(error))
+    }
+    function receive(chunk: Buffer) {
+      data = Buffer.concat([data, chunk])
+      if (data.length > MAX_STDOUT_BYTES) finish('离线 OCR 输出超限')
+      else if (data.includes(10)) finish()
+    }
+    stream.fail = () => finish('离线 OCR 进程中断')
+    if (signal?.aborted) return cancel()
+    signal?.addEventListener('abort', cancel, { once: true })
+    child.stdout.on('data', receive)
+    child.stdin.write(job + ' ' + turn + ' ' + bytes.length + '\n')
+    child.stdin.write(bytes)
+  })
+}
+
 /** 一次性子进程调用离线 OCR（stdin 传原件字节、stdout 严格校验 JSON v1，支持超时与取消）。 */
 export function invokeArchiveOcrWorker(
   bytes: Buffer,
@@ -274,6 +338,11 @@ export function invokeArchiveOcrWorker(
   }
   const expectedSha = createHash('sha256').update(bytes).digest('hex')
   const timeoutMs = options.timeoutMs ?? DEFAULT_OCR_TIMEOUT_MS
+  if (options.runtime.runtimeSource === 'packaged' && options.runtime.executablePath &&
+      options.forcedTurn !== undefined && /^[a-f0-9-]{36}$/i.test(options.jobId)) {
+    return recognizeStream(options.runtime.executablePath, bytes, options.jobId, options.forcedTurn, timeoutMs, options.signal)
+      .then(payload => validateArchiveOcrPayload(payload, options.jobId, expectedSha, options.runtime.expectedEngineSha256))
+  }
   const spawnCmd = options.runtime.executablePath ?? options.runtime.pythonPath
   if (!spawnCmd) return Promise.reject(new Error('OCR 运行时配置缺少可执行程序路径'))
 
@@ -379,8 +448,8 @@ function orientationEvidence(page: ArchiveOcrWorkerPayload): { accepted: boolean
     main++
     // 部分旧版 22/23 列表没有命名表头。允许人员编号列缺失产生的一列偏移。
     const indices = generic ? [1, 2] : [nameIndex, nameIndex - 1]
-    const index = indices.find((j) => j >= 0 && /^[\u3400-\u9fff·]{2,8}$/.test(cells[j]) &&
-      !/^(姓名|性别|学历|工作时间|本科|大专|硕士|高中|中专|岗位工资|薪级工资)$/.test(cells[j]))
+    const index = indices.find((j) => j >= 0 && j < cells.length && /^[\p{Script=Han}·]{2,12}$/u.test(cleanArchiveName(cells[j])) &&
+      !/^(姓名|性别|学历|工作时间|本科|大专|硕士|高中|中专|岗位工资|薪级工资)$/.test(cleanArchiveName(cells[j])))
     if (index === undefined) continue
     names++
     const amounts = cells.slice(index + 1).filter((v) => /^\d{3,6}(?:\.\d{1,2})?$/.test(v)).length
@@ -682,7 +751,7 @@ export async function runArchivePageOcr(
 
       return recorded
     })()
-    cacheOrientedArchivePage(originalsRoot, input.unitId, input.pageId, original.bytes, payload, input.forbiddenRoots)
+    cacheOrientedArchivePage(originalsRoot, input.unitId, input.pageId, original.bytes, payload, input.forbiddenRoots, false, db)
     return {
       jobId,
       runId: run.runId,
@@ -705,6 +774,9 @@ export async function runArchivePageOcr(
            payload_json = json_patch(payload_json, ?)
        WHERE unit_id = ? AND job_id = ?`
     ).run(cancelled ? 'cancelled' : 'failed', message, attempts, JSON.stringify({ orientationReview: review }), input.unitId, jobId)
+    if (!cancelled && !db.prepare('SELECT 1 FROM archive_runs WHERE unit_id=? AND page_id=?').get(input.unitId,input.pageId)) {
+      cacheOrientedArchivePage(originalsRoot,input.unitId,input.pageId,original.bytes,{turn:review?.turn ?? 0},input.forbiddenRoots,false,db,true)
+    }
     throw error
   } finally {
     activeOcrJobs.delete(jobId)
