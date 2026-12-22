@@ -6,7 +6,11 @@ const { tmpdir } = require('node:os')
 const { join } = require('node:path')
 const { spawnSync } = require('node:child_process')
 const { performance } = require('node:perf_hooks')
-const rows = 240000
+const small = process.env.PAYROLL_BENCH_SIZE === 'small'
+const rows = small ? 24000 : 240000
+const periods = rows / 2000
+const sync = process.env.PAYROLL_BENCH_SYNC === 'FULL' ? 'FULL' : 'NORMAL'
+const p95 = a => [...a].sort((a,b)=>a-b)[Math.ceil(a.length * .95)-1]
 const median = a => [...a].sort((a,b)=>a-b)[Math.floor(a.length/2)]
 const ms = (f) => { const start=performance.now(); const value=f(); return { ms:performance.now()-start,value } }
 if (process.argv[2] === '--child') {
@@ -15,7 +19,7 @@ if (process.argv[2] === '--child') {
   const db = new Database(path)
   try {
     db.pragma('journal_mode = WAL')
-    db.pragma('synchronous = NORMAL')
+    db.pragma('synchronous = '+sync)
     db.pragma('busy_timeout = 5000')
     db.pragma('temp_store = MEMORY')
     db.pragma('cache_size = -'+cache*1024)
@@ -26,7 +30,7 @@ if (process.argv[2] === '--child') {
     const workload=()=>{
       let check = 0
       for(let i=0;i<120;i++){
-        const period = i%120+1
+        const period = i%periods+1
         check += q.get(period,period+2).total
         check += one.get(period,'S'+String((i*137)%2000).padStart(5,'0')).amount
         check += pages.all(period,(i*13)%1940).length
@@ -39,7 +43,7 @@ if (process.argv[2] === '--child') {
     const rssMiB = process.memoryUsage().rss/1024/1024
     const update=db.prepare('UPDATE history_salary_records SET amount=amount+1 WHERE period_id=? AND id_card=?')
     const writes=db.transaction(()=>{
-      for(let i=0;i<5000;i++) update.run(i%120+1,'S'+String((i*137)%2000).padStart(5,'0'))
+      for(let i=0;i<5000;i++) update.run(i%periods+1,'S'+String((i*137)%2000).padStart(5,'0'))
     })
     const checkedBefore=Number(db.prepare('SELECT sum(amount) total FROM history_salary_records').get().total)
     const writeTimes=[]
@@ -53,7 +57,7 @@ if (process.argv[2] === '--child') {
     try{
       if(Number(reopened.prepare('SELECT sum(amount) total FROM history_salary_records').get().total)!==checkedAfter || reopened.pragma('integrity_check',{simple:true})!=='ok')throw Error('reopen/integrity mismatch')
     }finally{reopened.close()}
-    console.log(JSON.stringify({cacheMiB:cache,mmapRequestedMiB:mmap,mmapActualMiB:db.pragma('mmap_size',{simple:true})/1024/1024,coldConnectionMs:cold.ms,warmMedianMs:median(warm),warmSamplesMs:warm,checksum:cold.value,rssMiB,writeMedianMs:median(writeTimes),writeSamplesMs:writeTimes,writeChecksum:checkedAfter,integrity:'ok',rollback:'ok'}))
+    console.log(JSON.stringify({sync,cacheMiB:cache,mmapRequestedMiB:mmap,mmapActualMiB:db.pragma('mmap_size',{simple:true})/1024/1024,coldConnectionMs:cold.ms,warmMedianMs:median(warm),warmP95Ms:p95(warm),warmSamplesMs:warm,checksum:cold.value,rssMiB,writeMedianMs:median(writeTimes),writeP95Ms:p95(writeTimes),writeSamplesMs:writeTimes,writeChecksum:checkedAfter,integrity:'ok',rollback:'ok'}))
   } finally {db.close()}
 } else {
   const dir=mkdtempSync(join(tmpdir(),'payroll-cache-synthetic-'))
@@ -75,6 +79,7 @@ if (process.argv[2] === '--child') {
       const r=JSON.parse(child.stdout.trim())
       if(result.length && r.checksum!==result[0].checksum)throw Error('checksum mismatch between configs')
       result.push(r);console.log(JSON.stringify(r))
+      rmSync(variant)
     }
   } finally {
     // Remove the uniquely created synthetic test directory only.
