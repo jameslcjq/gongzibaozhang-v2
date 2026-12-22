@@ -50,6 +50,7 @@ describe('工资报账读取同一临时月度版本', () => {
     await state.refreshSchoolHireHistory()
     expect(state.selectedSchoolHireReport.value.id).toBe(88)
     expect(state.schoolHireBundle.value.accounting.rows).toEqual([['2']])
+    expect(salaryApi.getTemporaryPayrollOutputBundle).toHaveBeenCalledTimes(1)
     expect(state.schoolHireHistoryError.value).toBe('')
     expect(state.schoolHireCompositionError.value).toBe('')
     expect(salaryApi.getTemporaryPayrollReportHtml).toHaveBeenCalled()
@@ -126,6 +127,20 @@ describe('工资报账读取同一临时月度版本', () => {
     expect(state.temporaryImported.value).toBeNull()
     expect(state.temporarySalaryImported.value).toBeNull()
     expect(salaryApi.getTemporaryPayrollLedger).not.toHaveBeenCalled()
+  })
+
+  it('同月发放时两个台账视图只读同一快照；上月模式仍读各自所属期', async () => {
+    const { salaryApi, state } = screen()
+    salaryApi.getUnitSettings.mockResolvedValue({ hasTemporaryStaff: true, schoolHireSalaryPeriodMode: 'current-month' })
+    await state.loadTemporaryStaffOption()
+    expect(salaryApi.getTemporaryPayrollLedger).toHaveBeenCalledExactlyOnceWith({ period: '2026-10' })
+    expect(state.temporaryImported.value).toEqual(state.temporarySalaryImported.value)
+    salaryApi.getTemporaryPayrollLedger.mockClear()
+    salaryApi.getUnitSettings.mockResolvedValue({ hasTemporaryStaff: true, schoolHireSalaryPeriodMode: 'previous-month' })
+    await state.loadTemporaryStaffOption()
+    expect(salaryApi.getTemporaryPayrollLedger.mock.calls).toEqual([[{ period: '2026-10' }],[{ period: '2026-09' }]])
+    expect(state.temporaryImported.value.period).toBe('2026-10')
+    expect(state.temporarySalaryImported.value.period).toBe('2026-09')
   })
 
   it('月份切换后旧月份读取返回不得填入当前月份状态', async () => {

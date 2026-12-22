@@ -199,8 +199,7 @@ onUnmounted(() => {
 watch(
   () => props.refreshKey,
   () => {
-    void refreshHistory()
-    void refreshSchoolHireHistory()
+    void refreshHistoryAndRelated()
     // 单位设置保存后会 bump refreshKey。开关必须跟着重读：这个页面是 v-show 切换的，
     // 切走再回来不会重新挂载，只在 onMounted 里读一次的话，开了不出现、关了不消失，
     // 得重启才生效。
@@ -218,11 +217,10 @@ watchSyncDataRefresh(
   async () => {
     if (running.value || generating.value) return
     await Promise.all([
-      refreshHistory(),
-      refreshSourceVersions(),
+      refreshHistoryAndRelated(),
+      // The unit-setting refresh already reads the enabled staff ledger after applying its mode.
       loadTemporaryStaffOption(),
-      loadMonthlyPayrollSettings(),
-      refreshTemporaryPayrollState()
+      loadMonthlyPayrollSettings()
     ])
   },
   (error) => {
@@ -233,7 +231,7 @@ watchSyncDataRefresh(
 // 推送在"一体化"页执行并把状态写入数据库；推送结束（pushInProgress 由真转假）后
 // 自动刷新历史，确保报表里的"凭证/保险/工资 推送状态"及时反映出来。
 watch(pushInProgress, (current, previous) => {
-  if (previous && !current) void refreshHistory()
+  if (previous && !current) void refreshHistoryAndRelated()
 })
 
 function applyPrintOptions(nextPrinters: PrinterSummary[], settings: MonthlyPayrollPrintSettings) {
@@ -373,13 +371,15 @@ async function loadMonthlyPayrollSettings(): Promise<void> {
   }
 }
 
-async function refreshHistory(options: { autoOpenCurrentMonth?: boolean } = {}): Promise<MonthlyPayrollRun[]> {
+async function refreshHistory(options: { autoOpenCurrentMonth?: boolean; includeRelated?: boolean } = {}): Promise<MonthlyPayrollRun[]> {
   historyLoading.value = true
   try {
     const nextHistory = await window.salaryApi.listMonthlyPayrollRuns()
     history.value = nextHistory
-    await refreshSchoolHireHistory()
-    await refreshSourceVersions()
+    if (options.includeRelated !== false) {
+      await refreshSchoolHireHistory()
+      await refreshSourceVersions()
+    }
     if (options.autoOpenCurrentMonth) {
       await openLatestSelectedMonthReport(nextHistory)
     }
@@ -387,6 +387,15 @@ async function refreshHistory(options: { autoOpenCurrentMonth?: boolean } = {}):
   } finally {
     historyLoading.value = false
   }
+}
+
+/** One event owns one read of each independent area; keep them independent when one IPC fails. */
+async function refreshHistoryAndRelated(): Promise<void> {
+  await Promise.all([
+    refreshHistory({ includeRelated: false }),
+    refreshSchoolHireHistory(),
+    refreshSourceVersions()
+  ])
 }
 
 async function refreshSourceVersions(): Promise<void> {
@@ -550,8 +559,9 @@ async function syncSelectedMonthSchoolHireOutput(): Promise<void> {
   const latest = candidates.find(item => !item.outdated && item.hasAccountingVoucher) ?? candidates.find(item => item.hasAccountingVoucher)
   if (latest && (!selectedSchoolHireReport.value || !candidates.some(item => item.id === selectedSchoolHireReport.value?.id))) {
     selectedSchoolHireReport.value = latest
-    await loadSchoolHireBundle(latest)
+    // viewSchoolHireReport already loads the checked bundle before displaying the sheet.
     if (!report.value) await viewSchoolHireReport(latest, 'salary-sheet')
+    else await loadSchoolHireBundle(latest)
   } else if (selectedSchoolHireReport.value && candidates.length) {
     const selected = candidates.find(item => item.id === selectedSchoolHireReport.value?.id)!
     selectedSchoolHireReport.value = selected
@@ -698,7 +708,6 @@ async function pushSchoolHireHistory(item: import('@shared/temporaryPayrollRepor
   catch (error) { if (error !== 'cancel' && error !== 'close') ElMessage.error(error instanceof Error ? error.message : String(error)) }
   finally { await refreshSchoolHireHistory() }
 }
-watch(pushInProgress, (active) => { if (!active) void refreshSchoolHireHistory() })
 const schoolHireReporter = ref<InstanceType<typeof TemporaryPayrollPage> | null>(null)
 const temporaryStateError = ref('')
 const temporarySalaryPeriod = computed(() => {
@@ -725,9 +734,10 @@ async function refreshTemporaryPayrollState(): Promise<void> {
   temporaryStateError.value = ''
   const salaryPeriod = temporarySalaryPeriod.value
   try {
+    const ledgerRead = window.salaryApi.getTemporaryPayrollLedger({ period })
     const [ledger, salaryLedger] = await Promise.all([
-      window.salaryApi.getTemporaryPayrollLedger({ period }),
-      window.salaryApi.getTemporaryPayrollLedger({ period: salaryPeriod })
+      ledgerRead,
+      salaryPeriod === period ? ledgerRead : window.salaryApi.getTemporaryPayrollLedger({ period: salaryPeriod })
     ])
     if (requestId !== temporaryStateRequestId || period !== selectedPeriodText.value || !hasTemporaryStaff.value) return
     if (ledger.period !== period || salaryLedger.period !== salaryPeriod) throw new Error('校聘本地台账返回的所属月份不一致，请刷新检测')

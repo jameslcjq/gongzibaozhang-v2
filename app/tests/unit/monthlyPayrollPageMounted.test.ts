@@ -54,7 +54,7 @@ const renderer = Vue.createRenderer({
   }
 })
 
-function loadMonthlyPayrollPageComponent() {
+function loadMonthlyPayrollPageComponent(captureSyncRefresh?: (callback: () => Promise<void>) => void) {
   const appDir = resolve('.')
   const targetPath = resolve('src/renderer/src/components/MonthlyPayrollPage.vue')
   const cache = new Map<string, { exports: any }>()
@@ -104,7 +104,7 @@ function loadMonthlyPayrollPageComponent() {
       return new Proxy({}, { get: () => ({ render: () => null }) })
     }
     if (id.endsWith('syncDataRefresh')) {
-      return { watchSyncDataRefresh: () => () => {}, notifySyncDataChanged: () => {} }
+      return { watchSyncDataRefresh: (_active: unknown, callback: () => Promise<void>) => { captureSyncRefresh?.(callback); return () => {} }, notifySyncDataChanged: () => {} }
     }
 
     const fullPath = resolveLocalModule(fromDir, id)
@@ -157,7 +157,8 @@ describe('MonthlyPayrollPage.vue SFC 挂载回归（防止 <script setup> TDZ �
   })
 
   it('setup 同步期求值（含 immediate watch 与 composable 解构）正常完成并渲染非空视图', async () => {
-    const MonthlyPayrollPage = loadMonthlyPayrollPageComponent()
+    let refreshFromSync: (() => Promise<void>) | undefined
+    const MonthlyPayrollPage = loadMonthlyPayrollPageComponent(callback => { refreshFromSync = callback })
     const prewarmMonthlyPayrollPrintSummary = vi.fn(async () => undefined)
     const salaryApi = new Proxy(
       {
@@ -245,5 +246,17 @@ describe('MonthlyPayrollPage.vue SFC 挂载回归（防止 <script setup> TDZ �
       salaryWorkbookPath: 'D:/fictional-import/2026-12工资表.xlsx',
       taxWorkbookPath: 'D:/fictional-import/2026-12个税.xlsx'
     })
+    // After initial mounted reads settle, one sync event must not call history or source IPC twice.
+    for (let index = 0; index < 5; index++) { await Vue.nextTick(); await Promise.resolve() }
+    salaryApi.listMonthlyPayrollRuns.mockClear()
+    salaryApi.listMonthlyPayrollSourceVersions.mockClear()
+    salaryApi.getUnitSettings.mockClear()
+    salaryApi.getMonthlyPayrollSettings.mockClear()
+    expect(refreshFromSync).toBeDefined()
+    await refreshFromSync!()
+    expect(salaryApi.listMonthlyPayrollRuns).toHaveBeenCalledTimes(1)
+    expect(salaryApi.listMonthlyPayrollSourceVersions).toHaveBeenCalledTimes(1)
+    expect(salaryApi.getUnitSettings).toHaveBeenCalledTimes(1)
+    expect(salaryApi.getMonthlyPayrollSettings).toHaveBeenCalledTimes(1)
   })
 })
