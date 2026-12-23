@@ -93,11 +93,11 @@ jobs:
         run: |-
           node -e "const { spawnSync } = require('node:child_process'); const r = spawnSync(require('electron'), ['node_modules/vitest/vitest.mjs', 'run', '--maxWorkers=2'], { stdio: 'inherit', env: process.env }); process.exit(r.status ?? 1)"
 
-      - name: Windows Chromium 打印及 PDF 测试
+      - name: Windows 打印、PDF 和 Excel 独占写入测试
         run: |
           $files = $env:WINDOWS_PRINT_TESTS -split '\s+'
           foreach ($file in $files) { Get-Item -LiteralPath $file -ErrorAction Stop | Out-Null }
-          node node_modules/vitest/vitest.mjs run --maxWorkers=2 --no-passWithNoTests @files
+          node node_modules/vitest/vitest.mjs run --maxWorkers=2 --no-passWithNoTests @files tests/unit/writeExternalWorkbook.test.ts
 
       - name: 开发版 Chromium 网络隔离
         run: node scripts/run-development-network-test.mjs

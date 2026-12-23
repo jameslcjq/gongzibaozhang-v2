@@ -26,7 +26,7 @@ it('R-PRINT-OPTIONS-20261021 参数严格校验、按报表保存且旧参数不
   expect(getReportPrintProfile(settings, 'salary', 'small').fontSizePt).toBeUndefined()
 })
 
-it('R-PRINT-OPTIONS-20261021 实际Chromium与PDF验证字号、边距、舒展、分页、页尾和页码', async () => {
+it.each([1, 2])('R-PRINT-OPTIONS-20261021 实际Chromium与PDF验证字号、边距、舒展、分页、页尾和页码（DPR %i）', async (scale) => {
   const dir = mkdtempSync(join(tmpdir(), 'gongzi-layout-options-'))
   const base: ReportPrintProfile = { scalePercent: 100, fontFamily: '', offsetXmm: 0, offsetYmm: 0 }
   const cases: Record<string, Partial<ReportPrintProfile>> = {
@@ -65,7 +65,8 @@ it('R-PRINT-OPTIONS-20261021 实际Chromium与PDF验证字号、边距、舒展�
             const table=page.querySelector('table'), box=page.getBoundingClientRect(),rect=table.getBoundingClientRect();
             const rows=Array.from(table.tBodies[0].rows).filter(r=>r.dataset.sourceRow);
             const detail=rows.find(r=>!r.dataset.printFooter),cell=detail?.cells[0];
-            return {width:box.width,height:box.height,left:rect.left-box.left,top:rect.top-box.top,tableWidth:rect.width,bottom:rect.bottom-box.top,
+            return {dpr:devicePixelRatio,contentWidth:page.querySelector('.print-profile-content').getBoundingClientRect().width,
+              width:box.width,height:box.height,left:rect.left-box.left,top:rect.top-box.top,tableWidth:rect.width,bottom:rect.bottom-box.top,
               rowHeight:detail?.getBoundingClientRect().height,font:cell?parseFloat(getComputedStyle(cell).fontSize)*parseFloat(getComputedStyle(page.querySelector('.print-profile-content')).zoom):0,
               header:!!table.tHead,sourceRows:rows.map(r=>Number(r.dataset.sourceRow)),numbers:page.querySelector('.print-page-number')?.textContent};
           })\`);
@@ -77,7 +78,7 @@ it('R-PRINT-OPTIONS-20261021 实际Chromium与PDF验证字号、边距、舒展�
     }).catch(e=>{console.error(e);app.exit(1)});
   `)
   const env = { ...process.env }; delete env.ELECTRON_RUN_AS_NODE
-  const run = spawnSync(electronPath, [join(dir, 'harness.cjs')], { env, windowsHide: true, encoding: 'utf8', timeout: 60000 })
+  const run = spawnSync(electronPath, [`--force-device-scale-factor=${scale}`, join(dir, 'harness.cjs')], { env, windowsHide: true, encoding: 'utf8', timeout: 60000 })
   expect(run.error, run.stderr).toBeUndefined(); expect(run.status, run.stderr).toBe(0)
   const results = JSON.parse(readFileSync(join(dir, 'results.json'), 'utf8'))
   const mm = 96 / 25.4
@@ -91,8 +92,12 @@ it('R-PRINT-OPTIONS-20261021 实际Chromium与PDF验证字号、边距、舒展�
   expect(results.mergedFooter.error).toContain('跨行合并')
   const fit = results.fit[0]
   expect(fit.left / mm).toBeCloseTo(12, 1); expect(fit.top / mm).toBeCloseTo(20, 1)
-  // Chromium折叠边框包含半像素边线；与分页器使用相同的0.75px几何容差。
-  expect(Math.abs(fit.tableWidth - 180 * mm)).toBeLessThan(0.75)
+  // 0.5px 折叠边框在这两档缩放下左右各多出半个物理像素。分别检查内容与表格外沿。
+  for (const [page, widthMm] of [[fit, 180], [results.fitOffset[0], 194]] as const) {
+    expect(page.dpr).toBe(scale)
+    expect(Math.abs(page.contentWidth - widthMm * mm)).toBeLessThan(0.05)
+    expect(Math.abs(page.tableWidth - widthMm * mm - 1 / scale)).toBeLessThan(0.05)
+  }
   expect(fit.font).toBeCloseTo(16, 1); expect(fit.rowHeight / mm).toBeCloseTo(10, 1)
   expect(results.stretch[0].rowHeight).toBeGreaterThan(results.default[0].rowHeight)
   expect(results.stretch[0].rowHeight / mm).toBeLessThanOrEqual(30.1)
@@ -104,7 +109,6 @@ it('R-PRINT-OPTIONS-20261021 实际Chromium与PDF验证字号、边距、舒展�
   expect(results.multiStretch[0].rowHeight).toBeCloseTo(results.pages[0].rowHeight, 1)
   expect(results.fitDefault[0].left / mm).toBeCloseTo(5, 1)
   expect(results.fitOffset[0].left / mm).toBeCloseTo(11, 1)
-  expect(Math.abs(results.fitOffset[0].tableWidth - 194 * mm)).toBeLessThan(0.75)
   expect(results.pages.map((p: any) => p.numbers)).toEqual(['第 1 页 / 共 3 页', '第 2 页 / 共 3 页', '第 3 页 / 共 3 页'])
   expect(results.landscape[0].width).toBeGreaterThan(results.landscape[0].height)
   expect(results.small[0].bottom / mm).toBeLessThan(123)
