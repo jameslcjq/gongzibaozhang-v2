@@ -1,13 +1,14 @@
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, writeFileSync, statSync } from 'node:fs'
 import { extname } from 'node:path'
 import ExcelJS from 'exceljs'
 import * as XLSX from 'xlsx'
 import { readExternalWorkbook } from './readExternalWorkbook'
+import { assertDevelopmentFilePath } from '../config/developmentIsolation'
 import { getDataOutputPath, getUniqueDataOutputPath } from '../config/paths'
-import { getDatabase, loadPersonnelStatusIdentitySets } from '../db/connection'
+import { getDatabase, getDatabaseSync, loadPersonnelStatusIdentitySets } from '../db/connection'
 import { readUnitSettings } from './unitSettings'
-import { listHistorySalaryRecords } from './historySalary'
-import { ensureArchiveUnit } from './archiveService'
+import { ensureHistorySalaryTables, readPreparedHistoryPeriod } from './historySalary'
+import { archiveDataVersion, ensureArchiveUnit } from './archiveService'
 import { extractBriefRecordsFromArchiveBatches } from './archivePayrollBridgeService'
 import {
   normalizeIdentityValue,
@@ -73,6 +74,7 @@ type DiffLogEntry = {
 type BriefLiteRecord = NonNullable<PerformancePayrollGenerateInput['briefRecords']>[number]
 
 type PerformancePayrollOptions = {
+  checkSources?: () => void
   personnelStatusByIdCard?: ReadonlyMap<string, string>
   resolveStatusByIdCard?: (idCard: string) => string
   /** 目标年度（targetYear）各月本地历史工资中，每人（标准化身份证号）有“事业001基本工资”记录的月份列表（1..12，升序）。 */
@@ -99,6 +101,31 @@ const headers = [
 
 const diffHeaders = ['类别', '姓名', '证件号码', '简表姓名', '任职时间', '说明']
 
+type PeriodReader = (period: IntegratedHistorySalaryPeriod) => ReturnType<typeof readPreparedHistoryPeriod>
+
+// 在所有会更新人员索引及历史表结构的准备操作后取版本，落盘前再检查一次。
+export function payrollSourceGuard(getRevision: () => string, files: (string | undefined)[]) {
+  const inputs = files.filter((path): path is string => Boolean(path))
+  function stamp() {
+    return JSON.stringify([getRevision(), ...inputs.map(path => {
+      assertDevelopmentFilePath(path)
+      const stat = statSync(path, { bigint: true })
+      return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].map(String)
+    })])
+  }
+  const initial = stamp()
+  return () => {
+    if (initial !== stamp()) throw new Error('生成期间工资来源发生变化，请刷新后重新生成')
+  }
+}
+
+function guardDatabaseAndFiles(db: Awaited<ReturnType<typeof getDatabase>>, files: (string | undefined)[]) {
+  return payrollSourceGuard(() => {
+    if (getDatabaseSync() !== db || db.inTransaction) throw new Error('工资数据库已切换或正在写入，请刷新后重新生成')
+    return archiveDataVersion(db)
+  }, files)
+}
+
 export async function generatePerformancePayrollFromHistory(
   input: PerformancePayrollHistoryGenerateInput
 ): Promise<PerformancePayrollGenerateResult> {
@@ -106,9 +133,25 @@ export async function generatePerformancePayrollFromHistory(
     throw new Error('请选择两个不同月份')
   }
 
+  const db = await getDatabase()
+  await ensureHistorySalaryTables()
+  const unit = await readUnitSettings()
+  const archiveBatchIds = (input.archiveBatchIds ?? []).map(id => String(id ?? '').trim()).filter(Boolean)
+  const unitKey = String(unit.unitImportCode || unit.unitFullName || '').trim()
+  if (archiveBatchIds.length && !unitKey) {
+    throw new Error('请先在「单位设置」中配置单位全称或预算编码，再引入工资档案批次')
+  }
+  const archiveUnit = archiveBatchIds.length ? ensureArchiveUnit(db, unitKey) : undefined
+  const resolveStatusByIdCard = await loadPersonnelStatusResolver()
+  const checkSources = guardDatabaseAndFiles(db, [input.briefPath, input.templatePath])
+  const currentUnit = await readUnitSettings()
+  if (unit.unitImportCode !== currentUnit.unitImportCode || unit.unitFullName !== currentUnit.unitFullName) {
+    throw new Error('单位已切换，请重新生成')
+  }
+  const readPeriod: PeriodReader = period => readPreparedHistoryPeriod(db, unit, period)
   const [localFirst, localSecond] = await Promise.all([
-    loadLocalHistoryDataset(input.firstPeriod),
-    loadLocalHistoryDataset(input.secondPeriod)
+    loadLocalHistoryDataset(input.firstPeriod, readPeriod),
+    loadLocalHistoryDataset(input.secondPeriod, readPeriod)
   ])
   const missingPeriods = [
     !localFirst ? periodLabel(input.firstPeriod) : '',
@@ -127,17 +170,9 @@ export async function generatePerformancePayrollFromHistory(
     )
   }
 
-  const unit = await readUnitSettings()
   const excelBriefRecords = input.briefPath ? await readBriefRecordsFromFile(input.briefPath) : []
-  const archiveBatchIds = (input.archiveBatchIds ?? []).map((id) => String(id ?? '').trim()).filter(Boolean)
   let archiveBriefRecords: BriefLiteRecord[] = []
-  if (archiveBatchIds.length > 0) {
-    const unitKey = String(unit.unitImportCode || unit.unitFullName || '').trim()
-    if (!unitKey) {
-      throw new Error('请先在「单位设置」中配置单位全称或预算编码，再引入工资档案批次')
-    }
-    const db = await getDatabase()
-    const archiveUnit = ensureArchiveUnit(db, unitKey)
+  if (archiveUnit) {
     archiveBriefRecords = extractBriefRecordsFromArchiveBatches(
       db,
       archiveUnit.unitId,
@@ -191,10 +226,8 @@ export async function generatePerformancePayrollFromHistory(
     briefRecords = archiveBriefRecords
   }
   const targetYear = input.secondPeriod.year
-  const [resolveStatusByIdCard, yearHistory] = await Promise.all([
-    loadPersonnelStatusResolver(),
-    loadTargetYearHistoryMonths(targetYear)
-  ])
+  const yearHistory = await loadTargetYearHistoryMonths(targetYear, readPeriod)
+  checkSources()
   return generatePerformancePayrollAsync(
     {
       unitName: unit.unitFullName,
@@ -207,6 +240,7 @@ export async function generatePerformancePayrollFromHistory(
     },
     {
       resolveStatusByIdCard,
+      checkSources,
       historyMonthsByIdCard: yearHistory.monthsByIdCard,
       availableYearMonths: yearHistory.availableMonths
     }
@@ -215,11 +249,11 @@ export async function generatePerformancePayrollFromHistory(
 
 /** 扫描目标年度 1-12 月本地历史工资表，统计每名事业 001 在职人员的实际在岗计发月份。 */
 async function loadTargetYearHistoryMonths(
-  year: number
+  year: number, readPeriod: PeriodReader
 ): Promise<{ monthsByIdCard: Map<string, number[]>; availableMonths: number[] }> {
   const monthNumbers = Array.from({ length: 12 }, (_, idx) => idx + 1)
   const monthlyRecords = await Promise.all(
-    monthNumbers.map((month) => listHistorySalaryRecords({ year, month }))
+    monthNumbers.map((month) => readPeriod({ year, month }))
   )
   const monthsByIdCard = new Map<string, number[]>()
   const availableMonths: number[] = []
@@ -263,9 +297,9 @@ async function readBriefRecordsFromFile(briefPath: string): Promise<BriefLiteRec
 
 /** 绩效工资只读取已经同步的本地历史工资信息表。 */
 async function loadLocalHistoryDataset(
-  period: IntegratedHistorySalaryPeriod
+  period: IntegratedHistorySalaryPeriod, readPeriod: PeriodReader
 ): Promise<IntegratedHistorySalaryDataset | undefined> {
-  const records = await listHistorySalaryRecords(period)
+  const records = await readPeriod(period)
   if (!records.length) return undefined
   const eligibleRecords = records.filter((record) => isEligiblePerformanceSalaryRecord(record))
   const first = eligibleRecords[0] ?? records[0]
@@ -300,11 +334,16 @@ export async function generatePerformancePayrollFromLocal(
   if (samePeriod(input.firstPeriod, input.secondPeriod)) {
     throw new Error('请选择两个不同月份')
   }
+  const db = await getDatabase()
+  const resolveStatusByIdCard = await loadPersonnelStatusResolver()
+  const checkSources = guardDatabaseAndFiles(db, [
+    input.firstWorkbookPath, input.secondWorkbookPath, input.briefPath, input.templatePath
+  ])
   const unit = await readUnitSettings()
   const first = await readLocalHistoryWorkbook(input.firstWorkbookPath, input.firstPeriod)
   const second = await readLocalHistoryWorkbook(input.secondWorkbookPath, input.secondPeriod)
   const briefRecords = input.briefPath ? await readBriefRecordsFromFile(input.briefPath) : undefined
-  const resolveStatusByIdCard = await loadPersonnelStatusResolver()
+  checkSources()
   return generatePerformancePayrollAsync(
     {
       unitName: unit.unitFullName,
@@ -314,7 +353,7 @@ export async function generatePerformancePayrollFromLocal(
       templatePath: input.templatePath,
       targetYear: input.secondPeriod.year
     },
-    { resolveStatusByIdCard }
+    { resolveStatusByIdCard, checkSources }
   )
 }
 
@@ -897,7 +936,8 @@ export async function generatePerformancePayrollAsync(
       filePath,
       plan.outputRows,
       plan.diffLogs,
-      plan.unitDisplayName
+      plan.unitDisplayName,
+      options.checkSources
     )
     return toGenerateResult(filePath, plan, true)
   }
@@ -908,7 +948,8 @@ export async function generatePerformancePayrollAsync(
     plan.unitDisplayName,
     plan.targetYear,
     plan.firstEligibleCount,
-    plan.secondEligibleCount
+    plan.secondEligibleCount,
+    options.checkSources
   )
   return toGenerateResult(filePath, plan, false)
 }
@@ -1125,7 +1166,8 @@ async function writeTemplateTransitionWorkbook(
   outputPath: string,
   rows: OutputRow[],
   diffLogs: DiffLogEntry[],
-  unitName: string
+  unitName: string,
+  checkSources?: () => void
 ): Promise<void> {
   if (extname(templatePath).toLowerCase() !== '.xlsx') {
     throw new Error('过渡表模板请使用 .xlsx 格式（若是旧版 .xls 请先另存为 .xlsx）')
@@ -1266,7 +1308,8 @@ async function writeTemplateTransitionWorkbook(
   diffSheet.columns = [18, 12, 22, 12, 12, 54].map((width) => ({ width }))
 
   const buffer = await workbook.xlsx.writeBuffer()
-  writeFileSync(outputPath, Buffer.from(buffer as ArrayBuffer))
+  checkSources?.()
+  writeFileSync(outputPath, Buffer.from(buffer as ArrayBuffer), { flag: 'wx' })
 }
 
 /**
@@ -1280,7 +1323,8 @@ async function writeBuiltinTransitionWorkbook(
   unitName: string,
   targetYear: number,
   firstEligibleCount: number,
-  secondEligibleCount: number
+  secondEligibleCount: number,
+  checkSources?: () => void
 ): Promise<void> {
   const prevYear = targetYear - 1
   const disciplineStartYear = targetYear - 3
@@ -1539,7 +1583,8 @@ async function writeBuiltinTransitionWorkbook(
   diffSheet.columns = [18, 12, 22, 12, 12, 54].map((width) => ({ width }))
 
   const buffer = await workbook.xlsx.writeBuffer()
-  writeFileSync(outputPath, Buffer.from(buffer as ArrayBuffer))
+  checkSources?.()
+  writeFileSync(outputPath, Buffer.from(buffer as ArrayBuffer), { flag: 'wx' })
 }
 
 function appendTotalDeclarationSheet(

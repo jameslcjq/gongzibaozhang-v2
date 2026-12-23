@@ -2092,7 +2092,7 @@ async function autoUploadRecognizedPages(pageIds: string[], explicitBatchId?: st
   try {
     const res = await syncCurrentBatchToHub(pageIds, true, targetBatchId)
     if (!res.synced) return
-    if (res.created > 0 || res.updated > 0) {
+    if (!res.failed && (res.created > 0 || res.updated > 0)) {
       const latest = await window.salaryApi.payrollArchive.listPages(targetBatchId)
       if (latest.some((p) => p.needsOrientationReview)) return
       const pubState = await window.salaryApi.payrollArchive.publishBatch(targetBatchId)
@@ -2364,27 +2364,33 @@ async function runOcrForIssuePage(issue: ArchiveBatchIssueItem): Promise<void> {
 }
 
 async function recallCurrentBatch(): Promise<void> {
-  if (!selectedBatchId.value) return
+  const batchId = selectedBatchId.value
+  if (!batchId || publishBusy.value || autoUploading.value) return
+  const retry = batchPublishState.value?.status === 'recalled'
   try {
     await ElMessageBox.confirm(
-      `确认撤回批次「${selectedBatchId.value}」的发布状态？撤回后可继续调整匹配或作废行。`,
+      retry ? `确认重试撤回批次「${batchId}」的云端查验图？` : `确认撤回批次「${batchId}」的发布状态？`,
       '撤回发布',
       { type: 'warning', confirmButtonText: '确认撤回', cancelButtonText: '取消' }
     )
   } catch {
     return
   }
+  if (selectedBatchId.value !== batchId || publishBusy.value || autoUploading.value) return
   publishBusy.value = true
   try {
-    batchPublishState.value = await window.salaryApi.payrollArchive.recallBatch(selectedBatchId.value)
+    if (!retry) {
+      const state = await window.salaryApi.payrollArchive.recallBatch(batchId)
+      if (selectedBatchId.value === batchId) batchPublishState.value = state
+    }
     if (hubStatus.value?.loggedIn) {
       const hubRecall = await window.salaryApi.payrollArchive.recallBatchFromHub(
-        selectedBatchId.value,
+        batchId,
         '经办人在桌面端撤回批次发布'
       )
       if (hubRecall.failedCount > 0) {
         ElMessage.warning(
-          `本地已撤回；云端撤回 ${hubRecall.revokedCount} 页、失败 ${hubRecall.failedCount} 页`
+          `本地已撤回；云端撤回 ${hubRecall.revokedCount} 页、失败 ${hubRecall.failedCount} 页，请重试云端撤回`
         )
       } else if (hubRecall.revokedCount > 0) {
         ElMessage.success(`已撤回本批次发布状态，并同步下架服务中台 ${hubRecall.revokedCount} 页`)
@@ -2392,7 +2398,7 @@ async function recallCurrentBatch(): Promise<void> {
         ElMessage.success('已撤回本批次发布状态')
       }
     } else {
-      ElMessage.success('已撤回本批次发布状态')
+      ElMessage.warning('仅本地已撤回，未核实云端状态。请登录中台后重试云端撤回')
     }
   } catch (error) {
     ElMessage.error(error instanceof Error ? error.message : String(error))
@@ -2703,11 +2709,12 @@ onBeforeUnmount(() => {
                   导出核验包 (.json)
                 </el-dropdown-item>
                 <el-dropdown-item
-                  v-if="canReview && batchPublishState.status === 'published'"
+                  v-if="canReview && (batchPublishState.status === 'published' || batchPublishState.status === 'recalled')"
+                  :disabled="publishBusy || autoUploading"
                   command="recall"
                   divided
                 >
-                  撤回发布
+                  {{ batchPublishState.status === 'recalled' ? '重试云端撤回' : '撤回发布' }}
                 </el-dropdown-item>
               </el-dropdown-menu>
             </template>

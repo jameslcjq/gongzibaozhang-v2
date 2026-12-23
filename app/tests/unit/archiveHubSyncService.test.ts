@@ -151,7 +151,9 @@ describe('服务中台档案查验图推送与撤回（client/v1 + R2 预签名�
     ).toBeNull()
   })
 
-  it('2. 全链路：连接配置 -> 登录 -> 首次上传R2登记 -> 同图零重传PATCH更新 -> 换图自动撤回旧页 -> 整批撤回', async () => {
+  it.each([0, 1, 2])('2. 首次上传、同图更新、换图及整批撤回（旧页前 %i 次撤回失败）', async (failures) => {
+    let attempts = 0
+    const oldRequests = new Set<string>()
     const unit = ensureArchiveUnit(db, 'TEST-SCHOOL-01')
     const imp = importArchiveBatchFiles(db, originalsRoot, {
       unitId: unit.unitId,
@@ -289,6 +291,12 @@ describe('服务中台档案查验图推送与撤回（client/v1 + R2 预签名�
         return jsonRes({ ok: true, data: { page: { pageUid: 'apg-remote-1' } } })
       }
       if (url.endsWith('/revoke') && method === 'POST') {
+        if (url.endsWith('/apg-remote-1/revoke')) {
+          oldRequests.add(JSON.stringify([new Headers(init?.headers).get('X-Idempotency-Key'), parsedBody]))
+        }
+        if (url.endsWith('/apg-remote-1/revoke') && ++attempts <= failures) {
+          return jsonRes({ ok: false, error: { code: 'unavailable', message: '服务繁忙' } }, 503)
+        }
         return jsonRes({ ok: true, data: { page: { status: 'revoked' }, r2Deleted: true } })
       }
       return jsonRes({ ok: false, error: { code: 'unexpected', message: `${method} ${url}` } }, 404)
@@ -353,7 +361,7 @@ describe('服务中台档案查验图推送与撤回（client/v1 + R2 预签名�
     expect(calls.some((c) => c.method === 'PATCH' && c.url.endsWith('/archive-images/pages/apg-remote-1'))).toBe(true)
 
     // 3) 图片内容变动（如重转重识）：上传新图登记 apg-remote-2 并自动撤回旧页 apg-remote-1
-    const res3 = await publishArchivePageToHub(
+    const change = publishArchivePageToHub(
       db,
       unit.unitId,
       unit.unitKey,
@@ -361,14 +369,22 @@ describe('服务中台档案查验图推送与撤回（client/v1 + R2 预签名�
       '财务甲',
       opts
     )
-    expect(res3.action).toBe('created')
-    expect(res3.remotePageUid).toBe('apg-remote-2')
+    if (failures) {
+      await expect(change).rejects.toThrow('旧页撤回未完成')
+    } else {
+      expect(await change).toMatchObject({ action: 'created', remotePageUid: 'apg-remote-2' })
+    }
     expect(calls.some((c) => c.method === 'POST' && c.url.endsWith('/archive-images/pages/apg-remote-1/revoke'))).toBe(true)
 
     // 4) 撤回整批：自动撤回最新页 apg-remote-2
     const recalled = await recallArchiveBatchFromHub(db, unit.unitId, '2026-12-16 自动采集', '财务甲', '核对撤回', opts)
-    expect(recalled.revokedCount).toBe(1)
-    expect(recalled.failedCount).toBe(0)
+    expect(recalled.revokedCount).toBe(failures === 1 ? 2 : 1)
+    expect(recalled.failedCount).toBe(failures === 2 ? 1 : 0)
+    const retry = await recallArchiveBatchFromHub(db, unit.unitId, '2026-12-16 自动采集', '财务甲', '核对撤回', opts)
+    expect(retry).toMatchObject({ revokedCount: failures === 2 ? 1 : 0, failedCount: 0 })
+    expect(attempts).toBe(failures + 1)
+    expect(oldRequests.size).toBe(1)
+    expect(calls.filter(c => c.url.endsWith('/apg-remote-2/revoke'))).toHaveLength(1)
     expect(calls.some((c) => c.method === 'POST' && c.url.endsWith('/archive-images/pages/apg-remote-2/revoke'))).toBe(true)
   })
 

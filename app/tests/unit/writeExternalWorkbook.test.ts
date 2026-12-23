@@ -1,16 +1,34 @@
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { link } from 'node:fs/promises'
 import * as XLSX from 'xlsx'
 import { writeExternalWorkbook } from '../../src/main/services/writeExternalWorkbook'
 import { writeAoaWorkbook } from '../../src/main/services/excelIo'
 
 let root: string
+vi.mock('node:fs/promises', async importOriginal => {
+  const fs = await importOriginal<typeof import('node:fs/promises')>()
+  return { ...fs, link: vi.fn(fs.link) }
+})
 beforeEach(() => { root = mkdtempSync(join(tmpdir(), 'payroll-export-worker-')) })
 afterEach(() => { rmSync(root, { recursive: true, force: true }) })
 
 describe('Excel 后台导出', () => {
+  it.runIf(process.platform === 'win32')('无硬链接支持时独占移动，保留已有文件和特殊字符', async () => {
+    const file = join(root, "测试 &'[1]$.xlsx")
+    const old = join(root, 'existing.xlsx')
+    writeFileSync(old, 'old')
+    const unsupported = Object.assign(new Error('unsupported'), { code: 'ENOTSUP' })
+    vi.mocked(link).mockRejectedValueOnce(unsupported).mockRejectedValueOnce(unsupported)
+    let calls = 0
+    const result = await writeExternalWorkbook(() => ++calls === 1 ? old : file, [{ name: '合成', rows: [[123.45]] }])
+    expect(result).toBe(file)
+    expect(readFileSync(old, 'utf8')).toBe('old')
+    expect(XLSX.readFile(file).Sheets.合成.A1.v).toBe(123.45)
+    expect(readdirSync(root).sort()).toEqual([old, file].map(v => v.slice(root.length + 1)).sort())
+  })
   it('保留合并单元格、数值精度、中文列宽及多 sheet', async () => {
     const path = join(root, 'export.xlsx')
     await writeExternalWorkbook(path, [

@@ -53,6 +53,7 @@ type StoredHubPageRecord = {
   remotePageUid: string
   cloudSha256: string
   objectKey: string
+  pendingRevokeUid?: string
   status: 'active' | 'revoked'
   syncedAt: string
 }
@@ -1043,6 +1044,7 @@ function loadStoredHubPageRecord(db: Database, unitId: string, pageId: string): 
         remotePageUid: parsed.remotePageUid,
         cloudSha256: parsed.cloudSha256,
         objectKey: String(parsed.objectKey ?? ''),
+        pendingRevokeUid: typeof parsed.pendingRevokeUid === 'string' ? parsed.pendingRevokeUid : undefined,
         status: parsed.status === 'revoked' ? 'revoked' : 'active',
         syncedAt: String(parsed.syncedAt ?? '')
       }
@@ -1085,8 +1087,42 @@ function decodeJpegBase64(raw: string): Buffer {
   return buf
 }
 
+// 同一数据库、单位和批次的远端写入不能交错覆盖本地撤回记录。
+const busyBatches = new WeakMap<Database, Set<string>>()
+async function withBatchLock<T>(db: Database, unitId: string, batchId: string, run: () => Promise<T>): Promise<T> {
+  const busy = busyBatches.get(db) ?? new Set<string>()
+  const key = JSON.stringify([unitId, batchId])
+  if (busy.has(key)) throw new Error('本批次正在同步，请稍后重试')
+  busyBatches.set(db, busy)
+  busy.add(key)
+  try { return await run() } finally { busy.delete(key) }
+}
+
+type HubSession = Awaited<ReturnType<typeof requireLoggedInHubContext>>
+async function revokeRemote(ctx: HubSession, uid: string, reason: string, options: ArchiveHubRuntimeOptions) {
+  const response = await callHubApi<{ page: { status: string } }>({
+    baseUrl: ctx.baseUrl, instanceUid: ctx.instanceUid, token: ctx.userToken,
+    method: 'POST',
+    path: `/schools/${encodeURIComponent(ctx.schoolUid)}/archive-images/pages/${encodeURIComponent(uid)}/revoke`,
+    idempotencyKey: 'revoke-page-' + createHash('sha256').update(JSON.stringify([uid, reason])).digest('hex'),
+    body: { reason }
+  }, options)
+  if (response?.page?.status !== 'revoked') throw new Error('中台未确认撤回状态')
+}
+
 /** 将单个档案页（已由前端 Canvas 旋正压缩）推送或零重传更新到服务中台与 R2。 */
 export async function publishArchivePageToHub(
+  db: Database,
+  unitId: string,
+  unitKey: string,
+  input: ArchiveHubPublishPageInput,
+  actor: string,
+  options: ArchiveHubRuntimeOptions = {}
+): Promise<ArchiveHubPublishPageResult> {
+  return withBatchLock(db, unitId, input.batchId, () => publishArchivePageToHubLocked(db, unitId, unitKey, input, actor, options))
+}
+
+async function publishArchivePageToHubLocked(
   db: Database,
   unitId: string,
   unitKey: string,
@@ -1151,6 +1187,32 @@ export async function publishArchivePageToHub(
   const effectiveDate = normalizeEffectiveDateForHub(extractPageEffectiveMonth(detail), batchMeta.archiveYear)
 
   const prevRecord = loadStoredHubPageRecord(db, unitId, input.pageId)
+  if (detail.page.batchId !== input.batchId) throw new Error('档案页与批次不一致，请刷新')
+  if (prevRecord && (prevRecord.status === 'active' || prevRecord.pendingRevokeUid) &&
+      prevRecord.schoolUid !== ctx.schoolUid) throw new Error('中台学校已变更，请先核对原学校的发布记录')
+
+  async function finishReplacement(record: StoredHubPageRecord) {
+    if (!record.pendingRevokeUid) return
+    try {
+      await revokeRemote(ctx, record.pendingRevokeUid, '客户端更新了新版查验图', options)
+    } catch {
+      throw new Error('新版已登记，但旧页撤回未完成，旧图可能仍可见。请重试更新发布或撤回本批次')
+    }
+    record.pendingRevokeUid = undefined
+    persistHubPageRecord(db, unitId, record, actor)
+  }
+  if (prevRecord) await finishReplacement(prevRecord)
+  async function rememberReplacement(remotePageUid: string, objectKey: string) {
+    const record: StoredHubPageRecord = {
+      batchId: input.batchId, pageId: input.pageId, schoolUid: ctx.schoolUid, remotePageUid,
+      cloudSha256, objectKey, status: 'active', syncedAt: new Date((options.now ?? Date.now)()).toISOString(),
+      pendingRevokeUid: prevRecord?.status === 'active' && prevRecord.remotePageUid !== remotePageUid
+        ? prevRecord.remotePageUid : undefined
+    }
+    // 先持久化两页的关联，断网或重启后仍能定位待撤回的旧页。
+    persistHubPageRecord(db, unitId, record, actor)
+    await finishReplacement(record)
+  }
   // 场景 A：本页已推送过且图片内容未变 -> 直接 PATCH 零重传更新行坐标、标题与人员绑定
   if (
     prevRecord &&
@@ -1262,21 +1324,7 @@ export async function publishArchivePageToHub(
       },
       options
     )
-    persistHubPageRecord(
-      db,
-      unitId,
-      {
-        batchId: input.batchId,
-        pageId: input.pageId,
-        schoolUid: ctx.schoolUid,
-        remotePageUid: grant.existingPageUid,
-        cloudSha256,
-        objectKey: grant.objectKey,
-        status: 'active',
-        syncedAt: new Date((options.now ?? Date.now)()).toISOString()
-      },
-      actor
-    )
+    await rememberReplacement(grant.existingPageUid, grant.objectKey)
     return {
       pageId: input.pageId,
       pageNo: detail.page.pageNo,
@@ -1317,46 +1365,7 @@ export async function publishArchivePageToHub(
     options
   )
 
-  // 若之前推送过旧图版本（比如旋转重识后图变了），自动撤回旧页避免教师看到重复两张
-  if (
-    prevRecord &&
-    prevRecord.status === 'active' &&
-    prevRecord.schoolUid === ctx.schoolUid &&
-    prevRecord.remotePageUid !== registered.page.pageUid
-  ) {
-    try {
-      await callHubApi(
-        {
-          baseUrl: ctx.baseUrl,
-          instanceUid: ctx.instanceUid,
-          token: ctx.userToken,
-          method: 'POST',
-          path: `/schools/${encodeURIComponent(ctx.schoolUid)}/archive-images/pages/${encodeURIComponent(prevRecord.remotePageUid)}/revoke`,
-          idempotencyKey: `revoke-old-${prevRecord.remotePageUid}`,
-          body: { reason: '客户端重新旋转识别并更新了新版查验图' }
-        },
-        options
-      )
-    } catch {
-      // 旧页撤回失败不阻断新页成功登记
-    }
-  }
-
-  persistHubPageRecord(
-    db,
-    unitId,
-    {
-      batchId: input.batchId,
-      pageId: input.pageId,
-      schoolUid: ctx.schoolUid,
-      remotePageUid: registered.page.pageUid,
-      cloudSha256,
-      objectKey: registered.page.objectKey ?? grant.objectKey,
-      status: 'active',
-      syncedAt: new Date((options.now ?? Date.now)()).toISOString()
-    },
-    actor
-  )
+  await rememberReplacement(registered.page.pageUid, registered.page.objectKey ?? grant.objectKey)
 
   return {
     pageId: input.pageId,
@@ -1379,6 +1388,17 @@ export async function recallArchiveBatchFromHub(
   reason = '经办人在桌面端撤回批次发布',
   options: ArchiveHubRuntimeOptions = {}
 ): Promise<ArchiveHubRecallBatchResult> {
+  return withBatchLock(db, unitId, batchId, () => recallArchiveBatchFromHubLocked(db, unitId, batchId, actor, reason, options))
+}
+
+async function recallArchiveBatchFromHubLocked(
+  db: Database,
+  unitId: string,
+  batchId: string,
+  actor: string,
+  reason = '经办人在桌面端撤回批次发布',
+  options: ArchiveHubRuntimeOptions = {}
+): Promise<ArchiveHubRecallBatchResult> {
   const ctx = await requireLoggedInHubContext(options)
   const pages = db
     .prepare<[string, string], { page_id: string }>(
@@ -1392,36 +1412,28 @@ export async function recallArchiveBatchFromHub(
 
   for (const p of pages) {
     const rec = loadStoredHubPageRecord(db, unitId, p.page_id)
-    if (!rec || rec.status !== 'active' || rec.schoolUid !== ctx.schoolUid) continue
-    try {
-      await callHubApi(
-        {
-          baseUrl: ctx.baseUrl,
-          instanceUid: ctx.instanceUid,
-          token: ctx.userToken,
-          method: 'POST',
-          path: `/schools/${encodeURIComponent(ctx.schoolUid)}/archive-images/pages/${encodeURIComponent(rec.remotePageUid)}/revoke`,
-          idempotencyKey: `revoke-batch-${rec.remotePageUid}-${Date.now()}`,
-          body: { reason: sanitizeSummary(reason) || '经办人撤回批次发布' }
-        },
-        options
-      )
-      persistHubPageRecord(
-        db,
-        unitId,
-        { ...rec, status: 'revoked', syncedAt: new Date((options.now ?? Date.now)()).toISOString() },
-        actor
-      )
-      revokedCount += 1
-    } catch (error) {
-      const msg = error instanceof Error ? error.message : String(error)
-      if (/not_found|404/i.test(msg)) {
-        persistHubPageRecord(db, unitId, { ...rec, status: 'revoked' }, actor)
-        revokedCount += 1
-      } else {
-        failedCount += 1
-        errors.push(`${rec.remotePageUid}: ${msg}`)
+    if (!rec || (!rec.pendingRevokeUid && rec.status !== 'active')) continue
+    if (rec.schoolUid !== ctx.schoolUid) {
+      failedCount++
+      errors.push('中台学校不一致，未撤回其他学校的图片')
+      continue
+    }
+    const targets = new Set([rec.pendingRevokeUid, rec.status === 'active' ? rec.remotePageUid : undefined])
+    for (const uid of targets) {
+      if (!uid) continue
+      try {
+        const cause = uid === rec.pendingRevokeUid ? '客户端更新了新版查验图' : sanitizeSummary(reason) || '经办人撤回批次发布'
+        await revokeRemote(ctx, uid, cause, options)
+      } catch (error) {
+        failedCount++
+        errors.push(`${uid}: ${error instanceof Error ? error.message : String(error)}`)
+        continue
       }
+      if (uid === rec.pendingRevokeUid) rec.pendingRevokeUid = undefined
+      if (uid === rec.remotePageUid) rec.status = 'revoked'
+      rec.syncedAt = new Date((options.now ?? Date.now)()).toISOString()
+      persistHubPageRecord(db, unitId, rec, actor)
+      revokedCount++
     }
   }
 

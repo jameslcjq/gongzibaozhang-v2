@@ -21,7 +21,7 @@ vi.mock('../../src/main/config/paths', () => ({
   }
 }))
 
-const { generatePerformancePayroll, generatePerformancePayrollAsync } = await import(
+const { generatePerformancePayroll, generatePerformancePayrollAsync, payrollSourceGuard } = await import(
   '../../src/main/services/performancePayroll'
 )
 
@@ -66,6 +66,25 @@ afterEach(() => {
 })
 
 describe('绩效工资表序号与基础口径', () => {
+  it('异步生成时来源变化，拒绝落盘，原文件不动', async () => {
+    let version = 'unit-a,2025'
+    const file = path.join(outputDir, 'brief.xlsx')
+    fs.writeFileSync(file, 'v1')
+    const check = payrollSourceGuard(() => version, [file])
+    check()
+    const people = [{ name: '模拟', idCard: '320000199001010011', jobSalary: 2000, salaryLevel: 1000, postAllowance: 300, livingAllowance: 200 }]
+    const task = generatePerformancePayrollAsync({
+      unitName: '模拟', first: dataset(2025, 12, people), second: dataset(2026, 12, people)
+    }, { checkSources: check })
+    version = 'unit-b,2026'
+    await expect(task).rejects.toThrow('来源发生变化')
+    expect(fs.readdirSync(outputDir)).toEqual(['brief.xlsx'])
+    const checkFile = payrollSourceGuard(() => version, [file])
+    fs.renameSync(file, file + '.old')
+    fs.writeFileSync(file, 'v2')
+    expect(checkFile).toThrow('来源发生变化')
+  })
+
   it('同一时刻重复生成不会覆盖上一份文件', () => {
     vi.useFakeTimers()
     vi.setSystemTime(new Date('2026-08-16T12:00:00.000Z'))

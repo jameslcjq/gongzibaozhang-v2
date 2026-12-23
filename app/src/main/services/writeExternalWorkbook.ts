@@ -1,6 +1,8 @@
 import { readFileSync, existsSync } from 'node:fs'
 import { link, open, unlink } from 'node:fs/promises'
 import { Worker } from 'node:worker_threads'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
 import { createRequire } from 'node:module'
 import { randomUUID } from 'node:crypto'
 import { basename, dirname, join, resolve } from 'node:path'
@@ -121,11 +123,30 @@ async function encodeWorkbook(sheets: WorkbookSheetSpec[], signal?: AbortSignal)
   })
 }
 
-/**
- * Build workbook off the Electron main thread, then publish the complete file
- * exclusively. Hard-linking from a same-directory temporary file is atomic on
- * NTFS. Fail closed on filesystems without atomic no-replace publication.
- */
+// Windows File.Move uses a same-directory move without REPLACE_EXISTING.
+// Keep names out of the script and never retry by overwriting a destination.
+async function moveExclusiveWindows(temp: string, destination: string): Promise<void> {
+  const exe = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+  const script = `
+    try { [IO.File]::Move($env:PAYROLL_EXPORT_FROM, $env:PAYROLL_EXPORT_TO) }
+    catch {
+      if ([IO.File]::Exists($env:PAYROLL_EXPORT_TO)) { exit 17 }
+      exit 1
+    }`
+  try {
+    await promisify(execFile)(exe, ['-NoProfile', '-NonInteractive', '-Command', script], {
+      windowsHide: true,
+      env: { ...process.env, PAYROLL_EXPORT_FROM: temp, PAYROLL_EXPORT_TO: destination }
+    })
+  } catch (error) {
+    if ((error as {code?: unknown}).code === 17) {
+      throw Object.assign(new Error('工作簿输出路径已存在'), { code: 'EEXIST' })
+    }
+    throw new Error('当前目录无法安全发布工作簿，请检查目录权限和磁盘空间')
+  }
+}
+
+/** Encode off-thread and publish the complete workbook without replacing any existing file. */
 export async function writeExternalWorkbook(
   destination: string | (() => string),
   sheets: WorkbookSheetSpec[],
@@ -160,8 +181,11 @@ export async function writeExternalWorkbook(
           await link(temp, filePath)
         } catch (error) {
           const code = (error as NodeJS.ErrnoException).code
-          if (!['EPERM', 'EXDEV', 'ENOTSUP', 'EOPNOTSUPP', 'EINVAL'].includes(code ?? '')) throw error
-          throw new Error('当前目录无法安全发布工作簿，请选择支持硬链接的本地目录')
+          if (process.platform !== 'win32' ||
+              !['EPERM', 'EXDEV', 'ENOTSUP', 'EOPNOTSUPP', 'EINVAL', 'ENOSYS', 'UNKNOWN'].includes(code ?? '')) throw error
+          signal?.throwIfAborted()
+          await moveExclusiveWindows(temp, filePath)
+          tempCreated = false
         }
         return filePath
       } catch (error) {

@@ -103,6 +103,15 @@ export async function listHistorySalaryRecords(period: HistorySalaryPeriod): Pro
   const unit = await readUnitSettings()
   const database = await getDatabase()
   await ensureHistorySalaryTables()
+  return readPreparedHistoryPeriod(database, unit, period)
+}
+
+/** 供同一单位、同一连接上已准备完表结构的多期只读计算复用。 */
+export async function readPreparedHistoryPeriod(
+  database: Awaited<ReturnType<typeof getDatabase>>,
+  unit: Awaited<ReturnType<typeof readUnitSettings>>,
+  period: HistorySalaryPeriod
+): Promise<HistorySalaryRecord[]> {
   const rows = await all<StoredRecordRow>(
     database,
     `SELECT r.id, p.year, p.month, r.salary_type_id, r.salary_category, r.batch_id, r.batch_name,
