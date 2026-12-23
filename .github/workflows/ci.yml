@@ -5,6 +5,16 @@ on:
     branches: [main, 'codex/**']
   pull_request:
 
+# 这些用例启动真实 Chromium 并检查 PDF，在 Windows 桌面环境执行。
+# 两个任务共用清单，避免 Linux 缺少显示器时关闭 Chromium 沙箱。
+env:
+  WINDOWS_PRINT_TESTS: >-
+    tests/unit/monthlyPayrollPrintVisibility.test.ts
+    tests/unit/payrollPrintLayout.test.ts
+    tests/unit/printLayoutOptions.test.ts
+    tests/unit/printOrientation.test.ts
+    tests/unit/printSettingsCollapse.test.ts
+
 jobs:
   check:
     runs-on: ubuntu-latest
@@ -29,8 +39,10 @@ jobs:
       - name: 类型检查
         run: npm run typecheck
 
-      - name: 单元测试（算钱路径）
-        run: npm test
+      - name: 单元测试（打印组由 Windows 执行）
+        run: |
+          read -ra print_tests <<< "$WINDOWS_PRINT_TESTS"
+          npm test -- "${print_tests[@]/#/--exclude=}"
 
       - name: 注入脚本语法校验
         run: npm run check:scripts
@@ -66,12 +78,26 @@ jobs:
       - name: 准备同步解析进程
         run: npm run prepare:sync-worker
 
+      # 默认 TEMP 可能含 RUNNER~1 短路径，档案导入的真实路径校验会拒绝它。
+      - name: 使用规范化的临时目录
+        run: |
+          $dir = node -p "require('node:fs').realpathSync.native(process.env.RUNNER_TEMP)"
+          if (!$dir) { throw 'Missing runner temp directory' }
+          "TEMP=$dir" >> $env:GITHUB_ENV
+          "TMP=$dir" >> $env:GITHUB_ENV
+
       - name: Windows Electron 单元测试组
         env:
           GZ_UNIT_TEST_GROUP: electron
           ELECTRON_RUN_AS_NODE: '1'
         run: |-
           node -e "const { spawnSync } = require('node:child_process'); const r = spawnSync(require('electron'), ['node_modules/vitest/vitest.mjs', 'run', '--maxWorkers=2'], { stdio: 'inherit', env: process.env }); process.exit(r.status ?? 1)"
+
+      - name: Windows Chromium 打印及 PDF 测试
+        run: |
+          $files = $env:WINDOWS_PRINT_TESTS -split '\s+'
+          foreach ($file in $files) { Get-Item -LiteralPath $file -ErrorAction Stop | Out-Null }
+          node node_modules/vitest/vitest.mjs run --maxWorkers=2 --no-passWithNoTests @files
 
       - name: 开发版 Chromium 网络隔离
         run: node scripts/run-development-network-test.mjs
