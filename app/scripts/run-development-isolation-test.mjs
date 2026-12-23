@@ -129,8 +129,14 @@ async function runtimeProbe() {
     }
     samePath(paths.getSalaryPeriodOutputPath(2026, 1, 'synthetic.txt'), path.join(paths.salaryOutputRoot, '2026-01', 'synthetic.txt'))
     samePath(paths.getMonthlyPayrollTempPath(2026, 1, 'synthetic.txt'), path.join(paths.tempRoot, '工资报账', '2026-01', 'synthetic.txt'))
-    fs.writeFileSync(paths.getDataOutputPath('synthetic.txt'), 'synthetic', { flag: 'wx' })
-    samePath(paths.getUniqueDataOutputPath('synthetic.txt'), path.join(paths.dataOutputRoot, 'synthetic(2).txt'))
+    // 根目录的同名文件不影响当天目录，只有当天目录中的冲突才递增序号。
+    fs.writeFileSync(paths.getDataOutputPath('synthetic.txt'), 'root', { flag: 'wx' })
+    const datedOutput = path.join(paths.dataOutputRoot, paths.outputDateKey())
+    const firstOutput = contained(paths.getUniqueDataOutputPath('synthetic.txt'))
+    samePath(firstOutput, path.join(datedOutput, 'synthetic.txt'))
+    fs.writeFileSync(firstOutput, 'synthetic', { flag: 'wx' })
+    samePath(paths.getUniqueDataOutputPath('synthetic.txt'), path.join(datedOutput, 'synthetic(2).txt'))
+    assert.equal(fs.readFileSync(firstOutput, 'utf8'), 'synthetic')
     const legacyPeriod = path.join(paths.legacySalaryOutputRoot, '2026-01')
     fs.mkdirSync(legacyPeriod, { recursive: true })
     samePath(paths.resolveSalaryPeriodOutputDirForRead(2026, 1), legacyPeriod)
