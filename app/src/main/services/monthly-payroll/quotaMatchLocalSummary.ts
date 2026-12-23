@@ -28,54 +28,26 @@ export type QuotaMatchSummaryOptions = {
   runId?: number
 }
 
-async function resolveTargetSummaryPeriod(
-  options?: QuotaMatchSummaryOptions
-): Promise<{ year: number; month: number }> {
-  if (
-    options &&
-    Number.isInteger(options.year) &&
-    Number.isInteger(options.month) &&
-    (options.month as number) >= 1 &&
-    (options.month as number) <= 12
-  ) {
-    return { year: Number(options.year), month: Number(options.month) }
-  }
-  try {
-    return await resolveCurrentSalaryPeriod()
-  } catch {
-    const now = new Date()
-    return { year: now.getFullYear(), month: now.getMonth() + 1 }
-  }
-}
-
 async function readLightweightRunPayTotal(
+  period: { year: number; month: number },
   options?: QuotaMatchSummaryOptions
 ): Promise<number> {
-  const database = await getDatabase()
-  let rows: Array<Record<string, unknown>>
-  if (options?.runId && Number.isInteger(options.runId) && options.runId > 0) {
-    rows = await all<Record<string, unknown>>(
-      database,
-      `SELECT active_actual_pay, survivor_actual_pay, retired_housing_actual_pay, retired_housing, actual_pay
-         FROM monthly_payroll_runs
-        WHERE id = ? AND COALESCE(is_outdated, 0) = 0
-        LIMIT 1`,
-      [options.runId]
-    )
-  } else {
-    const period = await resolveTargetSummaryPeriod(options)
-    rows = await all<Record<string, unknown>>(
-      database,
-      `SELECT active_actual_pay, survivor_actual_pay, retired_housing_actual_pay, retired_housing, actual_pay
-         FROM monthly_payroll_runs
-        WHERE year = ? AND month = ? AND COALESCE(is_outdated, 0) = 0
-        ORDER BY created_at DESC, id DESC
-        LIMIT 1`,
-      [period.year, period.month]
-    )
+  if ((options?.year != null && options.year !== period.year) ||
+      (options?.month != null && options.month !== period.month)) {
+    throw new Error('报账记录与本地工资期不一致，请重新核对工资年月。')
   }
+  const database = await getDatabase()
+  const rows = await all<Record<string, unknown>>(
+    database,
+    `SELECT active_actual_pay, survivor_actual_pay, retired_housing_actual_pay, retired_housing, actual_pay
+       FROM monthly_payroll_runs
+      WHERE year = ? AND month = ? AND COALESCE(is_outdated, 0) = 0 AND archived_at IS NULL
+        ${options?.runId != null ? 'AND id = ?' : ''}
+      ORDER BY created_at DESC, id DESC LIMIT 1`,
+    options?.runId != null ? [period.year, period.month, options.runId] : [period.year, period.month]
+  )
   const row = rows[0]
-  if (!row) return 0
+  if (!row) throw new Error(`未找到${period.year}年${period.month}月有效的未月结报账记录，请核对工资期和报账状态。`)
   const survivor = Number(row.survivor_actual_pay ?? 0)
   const retired =
     row.retired_housing_actual_pay !== null && row.retired_housing_actual_pay !== undefined
@@ -92,17 +64,19 @@ export async function computeSalaryQuotaMatchLocalSummary(
   options?: QuotaMatchSummaryOptions
 ): Promise<SalaryQuotaMatchLocalSummary> {
   try {
+    const period = await resolveCurrentSalaryPeriod()
     const [active, retired, other, traffic002Total, actualPayTotal, activeBatchActualPayTotals] =
       await Promise.all([
         loadIntegratedActiveAggregates({ batchCode: '001' }),
         loadIntegratedSimpleAggregates('退休工资'),
         loadIntegratedSimpleAggregates('其他工资'),
         loadTraffic002Total(),
-        readLightweightRunPayTotal(options),
+        readLightweightRunPayTotal(period, options),
         loadActiveActualPayTotalsByBatch()
       ])
     return {
       ok: true,
+      period,
       activeOtherOneTotal: active.其他一,
       activeBasicPerformanceTotal: active.基础性绩效,
       activeHousingTotal: active.住房补贴,

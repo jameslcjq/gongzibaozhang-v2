@@ -292,6 +292,7 @@ export type ImportWatcherStatus = {
 
 /** 一体化工资导出用于首次/显式重新初始化本地三张工资中转表的输入。 */
 export type IntegratedSalaryInitializationFile = {
+  expectedPeriod?: { year: number; month: number }
   filename: string
   base64: string
 }
@@ -432,6 +433,7 @@ export type PersonnelExpensePlanPrefillResult = {
 }
 
 export type SalaryQuotaMatchLocalSummary = {
+  period?: { year: number; month: number }
   ok: boolean
   activeOtherOneTotal: number
   activeBasicPerformanceTotal: number

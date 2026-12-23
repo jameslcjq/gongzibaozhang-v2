@@ -42,7 +42,9 @@ export type SalarySystemImportPushStep = {
   fileBase64: string
   fileName: string
   fileSize: number
-  month?: string
+  periodConfirmed?: boolean
+  year: number
+  month: string
   /** 目标工资批次编码，上传时按它唯一匹配一体化批次。 */
   batchCode?: string
   salaryType?: string
@@ -64,7 +66,9 @@ export type PushQueueAutomation = {
   mode: 'full-auto'
   label: string
   runId?: number
-  month?: number
+  periodConfirmed?: boolean
+  year: number
+  month: number
   /** 工资送审此前已完成（分两次报：先工资后社保），本次流水线跳过自动送审，避免重复送审 */
   skipSendReview?: boolean
 }

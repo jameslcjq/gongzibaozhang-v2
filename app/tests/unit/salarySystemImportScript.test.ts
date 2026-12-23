@@ -7,7 +7,7 @@ import { buildSalarySystemImportScript } from '../../src/renderer/src/integratio
 
 type Route = (url: string, init?: RequestInit) => { status?: number; body: unknown } | Error
 
-function installFakePortal(route: Route): { uploads: string[] } {
+function installFakePortal(route: Route, session = { set_year: 2026, sal_month: 10 }): { uploads: string[] } {
   const uploads: string[] = []
   const element = { style: {} as Record<string, string>, textContent: '', parentNode: null }
   vi.stubGlobal('document', {
@@ -17,7 +17,7 @@ function installFakePortal(route: Route): { uploads: string[] } {
   })
   vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
     if (String(url).includes('imp_jsbfExcel') || String(url).includes('sal_imp')) uploads.push(String(url))
-    const result = route(String(url), init)
+    const result = String(url).includes('getCurrenetSession') ? { body: { data: session } } : route(String(url), init)
     if (result instanceof Error) throw result
     const status = result.status ?? 200
     const text = typeof result.body === 'string' ? result.body : JSON.stringify(result.body)
@@ -34,12 +34,25 @@ async function runScript(options: { mode: 'salary' | 'backpay'; batchCode?: stri
   const code = buildSalarySystemImportScript({
     mode: options.mode,
     file: { fileName: '补发.xls', base64: 'AAAA', size: 3 },
+    year: 2026,
     month: '10',
     batchCode: options.batchCode
   })
   // eslint-disable-next-line no-eval
   return await (0, eval)(code)
 }
+
+describe('工资导入年月核对', () => {
+  it.each(['salary', 'backpay'] as const)('%s 在相同月份但不同年度时不上传', async mode => {
+    const portal = installFakePortal(url => agencyRoute(url) ?? {
+      body: { data: [{ salbatch_id: 'B1', salbatch_name: '[001]工资', is_end: '0' }] }
+    }, { set_year: 2027, sal_month: 10 })
+    const result = await runScript({ mode, batchCode: '001' })
+    expect(result).toMatchObject({ ok: false, periodMismatch: true, outcome: 'failed' })
+    expect(result.message).toContain('2027年10月')
+    expect(portal.uploads).toEqual([])
+  })
+})
 
 describe('批次选择', () => {
   it('按批次编码在未结束批次里唯一匹配，不取第一个', async () => {

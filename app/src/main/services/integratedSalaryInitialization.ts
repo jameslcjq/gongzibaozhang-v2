@@ -86,7 +86,8 @@ async function initializeIntegratedSalaryDataExclusive(
     try {
       for (const item of staged) {
         const summary = await commitExcelImport(item.path, item.worksheetId, {
-          integratedAutoConfirm: true
+          integratedAutoConfirm: true,
+          expectedPeriod: item.expectedPeriod
         })
         const allBatches = [summary, ...(summary.splitSummaries ?? [])]
         for (const batch of allBatches) {
@@ -119,11 +120,17 @@ async function initializeIntegratedSalaryDataExclusive(
   }
 }
 
+type StagedSalaryFile = {
+  path: string
+  worksheetId: string
+  expectedPeriod?: IntegratedSalaryInitializationFile['expectedPeriod']
+}
+
 async function stageAndVerifyFiles(
   tempDir: string,
   files: IntegratedSalaryInitializationFile[]
-): Promise<Array<{ path: string; worksheetId: string }>> {
-  const staged: Array<{ path: string; worksheetId: string }> = []
+): Promise<StagedSalaryFile[]> {
+  const staged: StagedSalaryFile[] = []
   for (const [index, file] of files.entries()) {
     const extension = extname(file.filename || '').toLowerCase()
     if (!allowedExtensions.has(extension)) {
@@ -135,14 +142,14 @@ async function stageAndVerifyFiles(
     const safeName = sanitizeFileName(basename(file.filename || `salary-${index + 1}${extension}`))
     const path = join(tempDir, `${String(index + 1).padStart(2, '0')}_${safeName}`)
     await writeFile(path, Buffer.from(file.base64, 'base64'))
-    const preview = await previewExcelFile(path)
+    const preview = await previewExcelFile(path, undefined, file.expectedPeriod)
     if (!integratedSalaryWorksheetNames.includes(preview.worksheetName as IntegratedSalaryWorksheetName)) {
       throw new Error(`不是工资数据三表的导出文件：${file.filename}（识别为 ${preview.worksheetName}）`)
     }
     if (preview.totalRows <= 0) {
       throw new Error(`初始化文件没有可导入数据：${file.filename}`)
     }
-    staged.push({ path, worksheetId: preview.worksheetId })
+    staged.push({ path, worksheetId: preview.worksheetId, expectedPeriod: file.expectedPeriod })
   }
   return staged
 }

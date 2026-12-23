@@ -1,3 +1,4 @@
+import { portalSalaryPeriodSource } from './portalSalaryPeriod'
 import { passiveButtonTickSource } from './portalPassiveButtonPoll'
 import type { SalaryQuotaMatchLocalSummary } from '@shared/types'
 
@@ -7,6 +8,8 @@ type SalarySendReviewScriptOptions = {
     code?: string
     name?: string
   }
+  periodConfirmed?: boolean
+  year?: number
   month?: number
   autoStart?: boolean
   headless?: boolean
@@ -19,8 +22,10 @@ export function buildSalarySendReviewScript(options: SalarySendReviewScriptOptio
   const unitJson = JSON.stringify(options.unit ?? { code: '', name: '' })
   return `
 ;(function installSalarySendReview() {
+  ${portalSalaryPeriodSource}
   var LOCAL_SUMMARY = ${localSummaryJson}
   var CONFIGURED_UNIT = ${unitJson}
+  var CONFIGURED_YEAR = ${JSON.stringify(options.year ?? 0)}
   var CONFIGURED_MONTH = ${options.month ? Number(options.month) : 0}
   var AUTO_START = ${options.autoStart ? 'true' : 'false'}
   var HEADLESS = ${options.headless ? 'true' : 'false'}
@@ -484,17 +489,6 @@ export function buildSalarySendReviewScript(options: SalarySendReviewScriptOptio
     return { id: String(session.orgId), code: sessionCode || selectedCode, name: String(session.orgName || '') }
   }
 
-  function getSelectedMonth(doc) {
-    if (CONFIGURED_MONTH >= 1 && CONFIGURED_MONTH <= 12) return CONFIGURED_MONTH
-    var inputs = Array.prototype.slice.call(doc.querySelectorAll('input.textbox-text,input[type="text"]'))
-    for (var i = 0; i < inputs.length; i++) {
-      var text = compactText(inputs[i].value || inputs[i].getAttribute('value') || '')
-      var match = /^(\\d{1,2})月份$/.exec(text)
-      if (match) return Number(match[1])
-    }
-    return new Date().getMonth() + 1
-  }
-
   function batchCode(batch) {
     var raw = String((batch && (batch.code || batch.CODE || batch.TEXT || batch.name || batch.salbatch_name)) || '')
     var match = /\\[?(\\d{3})\\]?/.exec(raw)
@@ -724,11 +718,15 @@ export function buildSalarySendReviewScript(options: SalarySendReviewScriptOptio
       item.textContent = '自动送审中…'
     })
     try {
-      var ctx = {
-        agency: await resolveAgency(doc),
-        month: getSelectedMonth(doc)
+      var summary = HEADLESS ? LOCAL_SUMMARY : getLocalSummary()
+      if (!summary || !summary.ok || !summary.period) throw new Error(summary && summary.message || '未取得本地工资期')
+      if ((CONFIGURED_YEAR && CONFIGURED_YEAR !== summary.period.year) ||
+          (CONFIGURED_MONTH && CONFIGURED_MONTH !== summary.period.month)) {
+        throw new Error('送审报账记录与本地工资期不一致，已停止操作。')
       }
-      status('自动送审：读取批次和待送审金额…\\n单位：' + (ctx.agency.code || '') + ' ' + (ctx.agency.name || '') + '\\n月份：' + ctx.month + '月')
+      var periodLabel = await verifySalaryPeriod(summary.period, isSalaryAuditPage(doc) ? doc : undefined, ${options.periodConfirmed === true})
+      var ctx = { agency: await resolveAgency(doc), month: summary.period.month }
+      status('自动送审：读取批次和待送审金额…\\n单位：' + (ctx.agency.code || '') + ' ' + (ctx.agency.name || '') + '\\n工资期：' + periodLabel)
 
       var batches = await loadBatches(ctx.agency.id)
       var batch001 = findBatch(batches, '001')
@@ -758,8 +756,8 @@ export function buildSalarySendReviewScript(options: SalarySendReviewScriptOptio
 
       // 有数币按“页面001 = 历史实发 − 页面002”对账；没数币按“页面001 = 历史实发 − 本地002交通费”对账。
       var preflight = hasDigital
-        ? preflightReview(getLocalSummary(), summary001, summary002)
-        : preflightReviewSalaryOnly(getLocalSummary(), summary001)
+        ? preflightReview(summary, summary001, summary002)
+        : preflightReviewSalaryOnly(summary, summary001)
       if (!preflight.ok) {
         alertAndStatus(preflight.message, 'err')
         return { ok: false, message: preflight.message, trace: TRACE, traceText: TRACE.join('\\n') }

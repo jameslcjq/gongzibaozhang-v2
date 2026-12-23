@@ -28,7 +28,7 @@ import { readMonthlyPayrollSettings } from './monthly-payroll/monthlyPayrollSett
 import { applyIntegratedComputedFieldsToRows } from './monthly-payroll/integratedPayrollRules'
 import { markIntegratedPeriodRunsOutdated } from './monthly-payroll/monthlyPayrollRuns'
 import { invalidateWorksheetPayrollRuns } from './monthly-payroll/invalidateWorksheetPayrollRuns'
-import { assertIntegratedAutoImportPeriod } from './monthly-payroll/integratedAutoImportGuard'
+import { assertInitializationFilePeriod, assertIntegratedAutoImportPeriod } from './monthly-payroll/integratedAutoImportGuard'
 import { assertNoRetirementImportConflict } from './monthly-payroll/retirementImportConflictGuard'
 import type { PayrollPeriod } from './monthly-payroll/payrollPeriod'
 import { createOperationBatch, logRowsBeforeDelete } from './operationLog'
@@ -60,6 +60,7 @@ type CommitExcelImportOptions = {
   // 一体化导出的三张工资表自动入库时开启：跳过“字段有变化需人工确认”门槛，
   // 改由期间护栏（assertIntegratedAutoImportPeriod）把关，仅监控器路径使用。
   integratedAutoConfirm?: boolean
+  expectedPeriod?: PayrollPeriod
 }
 
 const integratedDetailWorksheetNames = new Set(['在职工资', '退休工资', '其他工资'])
@@ -118,7 +119,8 @@ const worksheetPartitionFieldNames = new Map<string, string[]>([
 
 export async function previewExcelFile(
   filePath: string,
-  worksheetIdOverride?: string
+  worksheetIdOverride?: string,
+  expectedPeriod?: PayrollPeriod
 ): Promise<ImportPreview> {
   let worksheet: WorksheetMeta | undefined
   if (worksheetIdOverride) {
@@ -133,6 +135,7 @@ export async function previewExcelFile(
   }
 
   const rawRows = await readWorkbookRows(filePath, worksheet, { allowUnknownHeaders: true })
+  if (expectedPeriod) assertInitializationFilePeriod(rawRows, worksheet.name, expectedPeriod)
   const columns = getWorksheetLocalColumns(worksheet)
   const headerMap = new Map<string, { columnName: string; fieldName: string }>()
   const columnHeaderMap = new Map<string, string>()
@@ -312,6 +315,10 @@ async function commitExcelImportInternal(
   if (options.integratedAutoConfirm && integratedDetailWorksheetNames.has(worksheet.name)) {
     const database = await getDatabase()
     integratedPeriod = await assertIntegratedAutoImportPeriod(database, worksheet, worksheets, rows, splitConfig)
+    const expected = options.expectedPeriod
+    if (expected && (expected.year !== integratedPeriod.year || expected.month !== integratedPeriod.month)) {
+      throw new Error(`一体化返回的${worksheet.name}为${integratedPeriod.year}年${integratedPeriod.month}月，与请求的${expected.year}年${expected.month}月不符，已停止初始化。请核对登录年度。`)
+    }
     effectiveOptions = { ...options, confirmUpdates: true }
   }
   // 在职/退休换表的人会被"只增不改"当成新人追加：必须在任何写入之前整份拦下（拆分后分两次写）。

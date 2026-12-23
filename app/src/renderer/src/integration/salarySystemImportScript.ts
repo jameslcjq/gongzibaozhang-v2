@@ -1,3 +1,4 @@
+import { portalSalaryPeriodSource } from './portalSalaryPeriod'
 type SalarySystemImportMode = 'backpay' | 'salary'
 
 export type SalarySystemImportFile = {
@@ -11,7 +12,9 @@ type SalarySystemImportScriptOptions = {
   file: SalarySystemImportFile
   filterUnitName?: string
   filterUnitCode?: string
-  month?: string
+  periodConfirmed?: boolean
+  year: number
+  month: string
   /**
    * 目标工资批次编码（如 001）。一体化里同一单位常有「工资」「数币」两个批次同时开着，
    * 取"第一个未结束的批次"会把文件推错批次；这里按编码唯一匹配，匹配不上就停。
@@ -31,6 +34,7 @@ const SALARY_MENUID = '1fb8071c09c44932a99439096316db28'
 export function buildSalarySystemImportScript(options: SalarySystemImportScriptOptions): string {
   return `
 ;(async function runSalarySystemImport() {
+  ${portalSalaryPeriodSource}
   var MODE = ${JSON.stringify(options.mode)}
   var FILE_NAME = ${JSON.stringify(options.file.fileName)}
   var BASE64 = ${JSON.stringify(options.file.base64)}
@@ -351,6 +355,14 @@ export function buildSalarySystemImportScript(options: SalarySystemImportScriptO
     var agency = await discoverAgency()
     var batchId = await discoverBatch(agency.agency_id)
     status('目标批次：' + batchId + (BATCH_CODE ? '（编码 ' + BATCH_CODE + '）' : ''))
+    var periodLabel
+    try {
+      periodLabel = await verifySalaryPeriod({ year: ${JSON.stringify(options.year)}, month: Number(MONTH) }, undefined, ${options.periodConfirmed === true})
+    } catch (error) {
+      status(error.message, 'err')
+      return { ok: false, outcome: 'failed', periodMismatch: true, message: error.message }
+    }
+    status('已核对工资期：' + periodLabel)
     var file = fileFromBase64()
     var url
     if (MODE === 'backpay') {

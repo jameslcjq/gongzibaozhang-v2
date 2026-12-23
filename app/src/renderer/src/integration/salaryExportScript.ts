@@ -7,8 +7,8 @@ export type SalaryExportSaltypeInput = {
 type SalaryExportScriptOptions = {
   /** 工资模块固定 menuid（来自抓包） */
   menuid?: string
-  /** 月份；为空则用当前月 */
-  month?: string
+  year: number
+  month: number
   /** 兼容旧配置；为空时脚本运行时自动探测工资类别 */
   saltypes?: SalaryExportSaltypeInput[]
   /** 单位过滤名：只导出 agency_name 包含这个字符串的单位；为空则全导 */
@@ -31,7 +31,7 @@ type SalaryExportScriptOptions = {
  */
 export function buildSalaryExportScript(options: SalaryExportScriptOptions): string {
   const menuid = options.menuid ?? '1fb8071c09c44932a99439096316db28'
-  const month = options.month ?? ''
+  const { year, month } = options
   const saltypes = options.saltypes ?? []
   const filterUnitName = options.filterUnitName ?? ''
   const filterUnitCode = options.filterUnitCode ?? ''
@@ -39,7 +39,8 @@ export function buildSalaryExportScript(options: SalaryExportScriptOptions): str
   return `
 ;(async function runSalaryExport() {
   const MENUID = ${JSON.stringify(menuid)}
-  const FORCE_MONTH = ${JSON.stringify(month)}
+  const YEAR = ${JSON.stringify(year)}
+  const MONTH = String(${JSON.stringify(month)})
   const SALTYPES = ${JSON.stringify(saltypes)}
   const FILTER_UNIT_NAME = ${JSON.stringify(filterUnitName)}
   const FILTER_UNIT_CODE = ${JSON.stringify(filterUnitCode)}
@@ -261,6 +262,7 @@ export function buildSalaryExportScript(options: SalaryExportScriptOptions): str
 
     status('🔍 自动探测工资类别...')
     const found = []
+    const errors = []
     for (let i = 0; i < DEFAULT_SALTYPE_CANDIDATES.length; i++) {
       const candidate = DEFAULT_SALTYPE_CANDIDATES[i]
       let ok = false
@@ -273,12 +275,15 @@ export function buildSalaryExportScript(options: SalaryExportScriptOptions): str
             candidate.saltype_id,
             item.batches[bi].salbatch_id
           )
+          if (r.http) errors.push(r.http)
           ok = !!r.ok
           await sleep(80)
         }
       }
       if (ok) found.push(candidate)
     }
+    // 逐一探测的 30 个候选含未启用类别。缺失类别返回 404 时，已命中类别仍可用。
+    if (errors.length && (!found.length || errors.some(function (code) { return code !== 404 }))) throw new Error('探测工资项配置失败：HTTP ' + Array.from(new Set(errors)).join('、'))
     return found
   }
 
@@ -288,13 +293,13 @@ export function buildSalaryExportScript(options: SalaryExportScriptOptions): str
   async function exportOneCombo(month, agency, saltype, batch, firstBatchId) {
     let col = await loadItemIds(agency.agency_id, saltype.saltype_id, batch.salbatch_id)
     if (!col.ok && col.http) {
-      return { ok: false, skipped: true, reason: 'loadSalaryCollection HTTP ' + col.http }
+      return { ok: false, skipped: false, reason: 'loadSalaryCollection HTTP ' + col.http }
     }
     if (!col.ok && col.empty && batch.salbatch_id !== firstBatchId) {
       // 列定义复用首批次
       col = await loadItemIds(agency.agency_id, saltype.saltype_id, firstBatchId)
     }
-    if (!col.ok) return { ok: false, skipped: true, reason: '无工资项配置' }
+    if (!col.ok) return { ok: false, skipped: !col.http, reason: col.http ? 'loadSalaryCollection HTTP ' + col.http : '无工资项配置' }
 
     const expRes = await fetch('/sal-salary-pro-server/SalExcelController/expExcelPost', {
       method: 'POST',
@@ -315,12 +320,17 @@ export function buildSalaryExportScript(options: SalaryExportScriptOptions): str
       })
     })
     if (!expRes.ok) {
-      // 5xx 一般表示"该 (单位×类别×批次) 在服务端没数据"，视为静默跳过；
-      // 4xx 才算真错（401/403 是权限问题，404 是接口变了），需要给用户看到
-      const skipped = expRes.status >= 500
-      return { ok: false, skipped: skipped, reason: 'expExcelPost HTTP ' + expRes.status }
+      // 仅接受明确的无数据提示，服务器错误不能一概当成空工资表。
+      if (expRes.status >= 500 && typeof expRes.text === 'function') {
+        const detail = (await expRes.text()).slice(0, 1024)
+        if (/无可导出(?:的)?数据|没有可导出(?:的)?数据|暂无工资数据/.test(detail)) {
+          return { ok: false, skipped: true, reason: '该组合没有数据' }
+        }
+      }
+      return { ok: false, skipped: false, reason: 'expExcelPost HTTP ' + expRes.status }
     }
     const blob = await expRes.blob()
+    if (/json|text\\/html/i.test(blob.type)) return { ok: false, skipped: false, reason: '导出接口未返回工资表，请核对登录状态' }
     if (blob.size < EMPTY_XLS_THRESHOLD) {
       return { ok: false, skipped: true, reason: '该组合没有数据（' + blob.size + ' 字节）' }
     }
@@ -330,7 +340,7 @@ export function buildSalaryExportScript(options: SalaryExportScriptOptions): str
     function safe(s) { return String(s || '').replace(/[\\\\/:*?"<>|]/g, '_') }
     const filename =
       '工资-' + safe(agency.agency_code) + safe(agency.agency_name) +
-      '-' + month + '月-' + safe(saltype.saltype_name) +
+      '-' + YEAR + '年' + month + '月-' + safe(saltype.saltype_name) +
       '-' + safe(batch.salbatch_name) + '.xls'
 
     return {
@@ -345,9 +355,9 @@ export function buildSalaryExportScript(options: SalaryExportScriptOptions): str
   // 主流程
   // -------------------------------------------------------------------------
   try {
-    const MONTH = FORCE_MONTH || String(new Date().getMonth() + 1)
+    if (!Number.isInteger(YEAR) || YEAR < 2000 || YEAR > 2099 || !/^(?:[1-9]|1[0-2])$/.test(MONTH)) throw new Error('缺少有效的导出工资年月')
 
-    status('🔍 发现单位列表...')
+    status('正在查询 ' + YEAR + '年' + MONTH + '月工资数据…')
     const agDisc = await discoverAgencies()
     if (!agDisc.ok) throw new Error('发现单位失败：' + agDisc.reason)
     if (!agDisc.agencies.length) throw new Error('当前账号没有可访问的单位（getAllAgencyHN 返回空）')
@@ -422,7 +432,7 @@ export function buildSalaryExportScript(options: SalaryExportScriptOptions): str
       }
     }
     status(
-      '📦 ' + agencies.length + ' 单位 × ' + saltypes.length + ' 类别 = ' + totalCombos + ' 个组合\\n月份：' + MONTH
+      '📦 ' + agencies.length + ' 单位 × ' + saltypes.length + ' 类别 = ' + totalCombos + ' 个组合\\n工资期：' + YEAR + '年' + MONTH + '月'
     )
     await sleep(700)
 

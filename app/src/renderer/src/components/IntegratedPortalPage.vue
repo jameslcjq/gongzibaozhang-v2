@@ -33,6 +33,8 @@ import {
   type BudgetProjectCodeResult,
   type BudgetProjectCodeTargetUnit
 } from '../integration/budgetProjectCodeScript'
+import { buildSalaryPeriodProbeScript, reconcileSalaryPeriod, localInitializationPeriod } from '../integration/portalSalaryPeriod'
+import { formatSalaryPeriod, type SalaryPeriod } from '@shared/salaryPeriod'
 import { buildSalarySendReviewScript } from '../integration/salarySendReviewScript'
 import { buildSalarySystemImportScript } from '../integration/salarySystemImportScript'
 // 预算 xls 改成被动模式：用户在内网手动点导出，文件按"人员信息"名字拦截 → 预览确认后入库
@@ -691,6 +693,8 @@ async function runSalarySystemImportStep(
         },
         filterUnitName,
         filterUnitCode,
+        periodConfirmed: step.periodConfirmed,
+        year: step.year,
         month: step.month,
         batchCode: step.batchCode
       }),
@@ -717,6 +721,7 @@ async function runSalarySystemImportStep(
   const outcome: MonthlyPayrollPushFileOutcome = step.mode === 'backpay' && r?.outcome === 'unknown' ? 'unknown' : 'failed'
   await recordSalaryImportFileResult(runId, step, outcome, r?.message || '未知错误')
   const message = `${name}失败：${r?.message || '未知错误'}`
+  if (r?.periodMismatch) throw noRetryError(message)
   throw outcome === 'unknown' ? unknownOutcomeError(message) : new Error(message)
 }
 
@@ -884,6 +889,8 @@ async function runAutomationSendReviewStep(
     buildSalarySendReviewScript({
       localSummary,
       unit,
+      periodConfirmed: automation.periodConfirmed,
+      year: automation.year,
       month: automation.month,
       autoStart: true,
       headless: true,
@@ -938,6 +945,28 @@ async function runFullAutomationAfterPush(
   logPush(runId, 'info', '流水线', `${automation.label}：${pushedText}，继续自动送审工资`)
   await sendReviewOrSkip()
   pushCompletedSteps.value += 1
+}
+
+async function checkSalaryQueuePeriod(
+  wv: PortalWebview, steps: PushStep[], automation: PushQueueAutomation | null
+): Promise<void> {
+  const files = steps.filter((step): step is SalarySystemImportPushStep => step.kind === 'salary-system-import')
+  const actions = automation && !automation.skipSendReview ? [...files, automation] : files
+  if (!actions.length) return
+  const target = { year: actions[0].year, month: Number(actions[0].month) }
+  if (!Number.isInteger(target.year) || !Number.isInteger(target.month) || target.year < 2000 || target.year > 2099 ||
+      target.month < 1 || target.month > 12 || actions.some(item => item.year !== target.year || Number(item.month) !== target.month)) {
+    throw new Error('推送队列中的工资所属年月缺失或不一致。')
+  }
+  const observed = await wv.executeJavaScript(buildSalaryPeriodProbeScript()) as Partial<SalaryPeriod>
+  reconcileSalaryPeriod(observed, target)
+  if (observed.year && observed.month) return
+  await ElMessageBox.confirm(
+    `一体化未完整显示工资年月。请核对登录年度和工资信息维护月份，确认本批操作对应${formatSalaryPeriod(target)}。`,
+    '核对工资期', { type: 'warning', confirmButtonText: '确认本批工资期', cancelButtonText: '停止推送' }
+  )
+  // 仅本批复用人工确认。各次操作仍读取门户，明确的年月冲突始终拦截。
+  for (const action of actions) action.periodConfirmed = true
 }
 
 async function processPushQueue(): Promise<void> {
@@ -1004,6 +1033,16 @@ async function processPushQueue(): Promise<void> {
       const msg = isFullAutomation ? '推送前检测未通过，流水线已停止' : '推送前检测未通过，已停止推送'
       logPush(runId, 'err', '停止', msg)
       ElMessage.error(msg)
+      pendingPushQueue.value = []
+      return
+    }
+
+    try {
+      await checkSalaryQueuePeriod(wv, queuedSteps, automation)
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '未确认工资期，已停止推送。'
+      logPush(runId, 'err', '核对工资期', message)
+      ElMessage.error(message)
       pendingPushQueue.value = []
       return
     }
@@ -1547,7 +1586,7 @@ type SalarySystemImportResult =
       trace?: string[]
       traceText?: string
     }
-  | { ok: false; outcome?: 'failed' | 'unknown'; message?: string; trace?: string[]; traceText?: string }
+  | { ok: false; periodMismatch?: boolean; outcome?: 'failed' | 'unknown'; message?: string; trace?: string[]; traceText?: string }
 
 type SalarySendReviewResult =
   | {
@@ -1581,6 +1620,28 @@ watch([() => props.active, activeTabId], ([, currentId], [, previousId]) => {
 // ---------------------------------------------------------------------------
 // 工资数据初始化
 // ---------------------------------------------------------------------------
+async function resolveInitializationPeriod(wv: PortalWebview): Promise<SalaryPeriod | null> {
+  const local = localInitializationPeriod(await window.salaryApi.listMonthlyPayrollRuns())
+  const observed = await wv.executeJavaScript(buildSalaryPeriodProbeScript()) as Partial<SalaryPeriod>
+  const suggested = reconcileSalaryPeriod(observed, local)
+  if (observed.year && observed.month) return { year: observed.year, month: observed.month }
+  const initial = suggested.year && suggested.month
+    ? `${suggested.year}-${String(suggested.month).padStart(2, '0')}` : ''
+  const hint = local ? `本地月结后为${formatSalaryPeriod(local)}。` : ''
+  const response = await ElMessageBox.prompt(
+    `${hint}一体化未完整显示工资年月，请核对登录年度和“工资信息维护”月份，确认工资期（YYYY-MM）。`,
+    '确认初始化工资期', {
+      inputValue: initial, inputPattern: /^20\d{2}-(0[1-9]|1[0-2])$/, inputErrorMessage: '请按 YYYY-MM 填写有效工资期',
+      confirmButtonText: '按此工资期查询', cancelButtonText: '取消'
+    }
+  ).catch(() => null)
+  if (!response) return null
+  const [year, month] = response.value.split('-').map(Number)
+  reconcileSalaryPeriod(observed, { year, month })
+  reconcileSalaryPeriod({ year, month }, local)
+  return { year, month }
+}
+
 async function initializeSalaryData(): Promise<IntegratedSalaryInitializationResult | null> {
   const wv = await ensureBusinessWebview(15000)
   if (!wv) {
@@ -1592,8 +1653,13 @@ async function initializeSalaryData(): Promise<IntegratedSalaryInitializationRes
 
   try {
     const unit = await window.salaryApi.getUnitSettings()
+    const period = await resolveInitializationPeriod(wv)
+    if (!period) return null
+    const label = formatSalaryPeriod(period)
+    ElMessage.info(`正在查询${label}工资数据`)
     const result = (await wv.executeJavaScript(
       buildSalaryExportScript({
+        ...period,
         filterUnitName: (unit.unitFullName || '').trim(),
         filterUnitCode: (unit.unitImportCode || '').trim()
       })
@@ -1605,17 +1671,15 @@ async function initializeSalaryData(): Promise<IntegratedSalaryInitializationRes
       return null
     }
     if (result.failed.length) {
-      const message = `一体化工资导出不完整：${result.failed.length} 个组合失败；为避免覆盖本地数据，未执行重新初始化。`
+      const reasons = [...new Set(result.failed.map(item => item.reason))].slice(0, 3).join('、')
+      const message = `${label}工资导出不完整，${result.failed.length} 个组合失败（${reasons}），未执行初始化。`
       ElMessage.error(message)
       await wv.executeJavaScript(buildSalaryExportFeedbackScript(false, `✗ ${message}`)).catch(() => undefined)
       return null
     }
     if (!result.files.length) {
-      const currentMonth = new Date().getMonth() + 1
-      const hint = `导出按当前月份(${currentMonth}月)取数。若该月已月结或工资尚未录入，一体化维护区就没有可导的工资——请在一体化确认“工资信息维护”当前是几月、且该月未月结。`
-      const message = result.skipped.length
-        ? `本次没有可导出的工资数据（已跳过 ${result.skipped.length} 个无数据组合）。${hint}`
-        : `没有可导出的工资数据。${hint}`
+      const missing = result.skipped.filter(item => item.reason === '无工资项配置').length
+      const message = `${label}没有可导出的工资数据。无工资项配置 ${missing} 个组合，未返回有效数据 ${result.skipped.length - missing} 个组合。请核对一体化登录年度及工资信息维护月份。`
       ElMessage.warning({ message, duration: 8000 })
       await wv.executeJavaScript(buildSalaryExportFeedbackScript(false, `⊘ ${message}`)).catch(() => undefined)
       return null
@@ -1624,7 +1688,7 @@ async function initializeSalaryData(): Promise<IntegratedSalaryInitializationRes
     let initialized: IntegratedSalaryInitializationResult
     try {
       initialized = await window.salaryApi.initializeIntegratedSalaryData(
-        result.files.map((file) => ({ filename: file.filename, base64: file.base64 }))
+        result.files.map((file) => ({ filename: file.filename, base64: file.base64, expectedPeriod: period }))
       )
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
@@ -1637,7 +1701,7 @@ async function initializeSalaryData(): Promise<IntegratedSalaryInitializationRes
       .filter((item) => item.importedRows > 0)
       .map((item) => `${item.worksheetName} ${item.importedRows} 行`)
       .join('；')
-    const message = `已初始化工资数据：导入 ${initialized.importedRows} 行${worksheetSummary ? `（${worksheetSummary}）` : ''}`
+    const message = `已初始化${label}工资数据：导入 ${initialized.importedRows} 行${worksheetSummary ? `（${worksheetSummary}）` : ''}`
     ElMessage.success(message)
     await wv.executeJavaScript(
       buildSalaryExportFeedbackScript(true, `✅ ${message}\n备份：${initialized.backupPath}`)

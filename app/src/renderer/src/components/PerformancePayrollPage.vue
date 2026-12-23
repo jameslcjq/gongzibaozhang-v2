@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import PayrollSourceIndicator from './PayrollSourceIndicator.vue'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { Calendar, FolderOpened, Upload } from '@element-plus/icons-vue'
@@ -535,7 +536,14 @@ async function openResultDir(): Promise<void> {
   >
     <header class="performance-header">
       <div>
-        <h1>绩效工资</h1>
+        <h1>
+          绩效工资<PayrollSourceIndicator
+            :year="secondYear"
+            :busy="watcherBusyCount"
+            :batches="archiveBatches"
+            :brief="savedBriefs.find(item => item.storedPath === briefPath)"
+          />
+        </h1>
         <p class="performance-subtitle">
           仅含事业 001 基本工资批次；自动生成 16 列过渡表 + 总量申报表 + 差异提醒（支持拖拽上传 Excel / 审批表照片）。
         </p>

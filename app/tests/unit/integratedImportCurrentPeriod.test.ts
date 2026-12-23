@@ -7,7 +7,7 @@ vi.mock('../../src/main/db/connection', () => ({ getDatabase: async () => state.
 vi.mock('../../src/main/db/schema', () => ({ quoteIdentifier: (s: string) => `"${s}"`,
   getWorksheetLocalColumns: () => ['业务年度', '月份'].map(name => ({ columnName: name, field: { name } })) }))
 vi.mock('../../src/main/services/worksheetTable', () => ({ getWorksheetByName: (name: string) => ({ name }), tableNameOf: (s: any) => `"${s.name}"` }))
-import { assertIntegratedAutoImportPeriod } from '../../src/main/services/monthly-payroll/integratedAutoImportGuard'
+import { assertInitializationFilePeriod, assertIntegratedAutoImportPeriod } from '../../src/main/services/monthly-payroll/integratedAutoImportGuard'
 beforeEach(() => {
   vi.useFakeTimers(); vi.setSystemTime(new Date(2026, 9, 16))
   state.db = new DatabaseSync(':memory:')
@@ -53,4 +53,12 @@ it('R-GZ-20261017-06: header normalization and repeated valid periods remain sup
     state.db as any, sheets[0] as any, sheets as any,
     [{ ' 业务 年度 ': '2026年', ' 月 份 ': '10月' }, { 业务年度: 2026, 月份: 10 }], undefined
   )).resolves.toEqual({ year: 2026, month: 10 })
+})
+
+it('跨年初始化逐行核对业务年度和月份，不能只看预览前50行', () => {
+  const target = { year: 2027, month: 1 }
+  const rows = Array.from({ length: 60 }, () => ({ 业务年度: 2027, 月份: '01' }))
+  expect(() => assertInitializationFilePeriod(rows, '在职工资', target)).not.toThrow()
+  rows[59].业务年度 = 2026
+  expect(() => assertInitializationFilePeriod(rows, '在职工资', target)).toThrow(/2026年1月.*2027年1月/)
 })

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import PayrollSourceIndicator from './PayrollSourceIndicator.vue'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { FolderOpened, Upload } from '@element-plus/icons-vue'
@@ -178,6 +179,15 @@ const showArchiveIssueBanner = computed(() => !currentBriefPath.value && totalAr
 
 const firstIssueBatchId = computed(
   () => archiveBatchIds.value.find((id) => (archiveBatchSummaries.value[id]?.issueCount ?? 0) > 0) ?? ''
+)
+
+const indicatorBatches = computed(() => {
+  const batches = effectiveReadiness.value?.batches ?? Object.values(archiveBatchSummaries.value)
+  const mounted = new Set(archiveBatchIds.value)
+  return batches.filter(batch => mounted.has(batch.batchId))
+})
+const indicatorRosters = computed(() =>
+  rosterCards.value.filter(r => r.filePath && rosterPaths.value.includes(r.filePath))
 )
 
 const mountedSourceSummary = computed(() => {
@@ -951,7 +961,15 @@ function round2(value: number): number {
     <!-- 顶栏标题与步骤条 -->
     <header class="wizard-header">
       <div class="wizard-title-group">
-        <h2>年度调资补发</h2>
+        <h2>
+          年度调资补发<PayrollSourceIndicator
+            :year="adjustmentYear"
+            :busy="watcherBusyCount"
+            :batches="indicatorBatches"
+            :brief="savedBriefs.find(item => item.storedPath === currentBriefPath)"
+            :rosters="indicatorRosters"
+          />
+        </h2>
         <small class="subtitle" v-if="preview">
           {{ preview.title || preview.fileName }} ·
           {{ preview.mode === 'integrated' ? '本地一体化模式' : '工资表模式' }}

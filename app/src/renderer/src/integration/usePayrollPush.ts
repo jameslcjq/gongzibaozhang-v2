@@ -84,6 +84,7 @@ export function usePayrollPush(deps: {
         mode: 'full-auto',
         label,
         runId: row.id,
+        year: row.year,
         month: row.month,
         skipSendReview: plan.skipSendReview
       })

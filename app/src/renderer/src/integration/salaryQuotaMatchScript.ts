@@ -1,3 +1,4 @@
+import { portalSalaryPeriodSource } from './portalSalaryPeriod'
 import { passiveButtonTickSource } from './portalPassiveButtonPoll'
 import type { SalaryQuotaMatchLocalSummary } from '@shared/types'
 
@@ -27,9 +28,10 @@ export function buildSalaryQuotaMatchScript(
 
   return `
 ;(function installSalaryQuotaMatch() {
+  ${portalSalaryPeriodSource}
   var AUTO_START = ${autoStart ? 'true' : 'false'}
   var SHOW_PAGE_BUTTON = ${showPageButton ? 'true' : 'false'}
-  var VERSION = '20261204a-salary-quota-match-skip-retired-split'
+  var VERSION = '20261223-salary-quota-period'
   var BTN_ID = 'salary-quota-match-btn'
   var STATUS_ID = 'salary-quota-match-status'
   var LOCAL_SUMMARY = ${JSON.stringify(localSummary)}
@@ -1614,6 +1616,9 @@ export function buildSalaryQuotaMatchScript(
       status('自动额度匹配开始运行（脚本版本 ' + VERSION + '）...')
       var page = await waitForSalaryPage()
       if (!page) return { ok: false, code: 'not-page', message: '请先进入“工资发放/生成支付”的额度匹配页面' }
+      var summary = getLocalSummary()
+      if (!summary || !summary.ok) throw new Error(summary && summary.message || '未取得本地工资期')
+      await verifySalaryPeriod(summary.period, page)
       ensureSalaryBatch001(page)
 
       var createBtn = findButton(page, '额度匹配')
