@@ -62,11 +62,16 @@ jobs:
       - name: 重建原生模块到 Electron ABI
         run: npx --no-install electron-builder install-app-deps
 
+      # 下方直接运行 Vitest，需要与 npm test 的 pretest 一样先生成同步 worker。
+      - name: 准备同步解析进程
+        run: npm run prepare:sync-worker
+
       - name: Windows Electron 单元测试组
         env:
           GZ_UNIT_TEST_GROUP: electron
           ELECTRON_RUN_AS_NODE: '1'
-        run: node -e "const { spawnSync } = require('node:child_process'); const r = spawnSync(require('electron'), ['node_modules/vitest/vitest.mjs', 'run', '--maxWorkers=2'], { stdio: 'inherit', env: process.env }); process.exit(r.status ?? 1)"
+        run: |-
+          node -e "const { spawnSync } = require('node:child_process'); const r = spawnSync(require('electron'), ['node_modules/vitest/vitest.mjs', 'run', '--maxWorkers=2'], { stdio: 'inherit', env: process.env }); process.exit(r.status ?? 1)"
 
       - name: 开发版 Chromium 网络隔离
         run: node scripts/run-development-network-test.mjs
