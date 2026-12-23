@@ -69,17 +69,6 @@ function maxPeriod(left: PayrollPeriod, right: PayrollPeriod): PayrollPeriod {
   return comparePayrollPeriod(left, right) >= 0 ? left : right
 }
 
-// 初始化先检查所有文件（包括预览 50 行之后），再做备份及写入。
-export function assertInitializationFilePeriod(
-  rows: Array<Record<string, unknown>>, worksheetName: string, expected: PayrollPeriod
-): void {
-  for (const actual of collectDistinctPeriods(rows, worksheetName)) {
-    if (actual.year !== expected.year || actual.month !== expected.month) {
-      throw new Error(`一体化返回的${worksheetName}为${formatPayrollPeriod(actual)}，与请求的${formatPayrollPeriod(expected)}不符，已停止初始化。请核对登录年度。`)
-    }
-  }
-}
-
 function collectDistinctPeriods(rows: Array<Record<string, unknown>>, worksheetName: string): PayrollPeriod[] {
   const seen = new Map<string, PayrollPeriod>()
   for (const [index, row] of rows.entries()) {

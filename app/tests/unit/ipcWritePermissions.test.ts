@@ -26,8 +26,8 @@ describe('工资写接口权限矩阵', () => {
       expect(policy.licenseFree).not.toBe(true)
     }
   })
-  it('R-GZ-20261014-25 历史工资读取遵守工资查看权限', async () => {
-    for (const channel of ['history-salary:list-periods', 'history-salary:query-records', 'history-salary:get-record-raw']) {
+  it('R-GZ-20261014-25 历史工资与初始化进度遵守工资查看权限', async () => {
+    for (const channel of ['integrated-salary:progress', 'history-salary:list-periods', 'history-salary:query-records', 'history-salary:get-record-raw']) {
       for (const role of ['reimbursement-viewer', 'reimbursement-user', 'reimbursement-admin']) {
         state.roles = [role]
         await expect(assertIpcSecurity(event, channel)).rejects.toThrow('缺少权限')
@@ -38,9 +38,14 @@ describe('工资写接口权限矩阵', () => {
       }
     }
   })
+  it('旧工资初始化写入通道已移除，查看进度仍需授权', async () => {
+    state.roles = ['payroll-admin']
+    await expect(assertIpcSecurity(event, 'integrated-salary:initialize')).rejects.toThrow('未配置权限策略')
+    expect((await assertIpcSecurity(event, 'integrated-salary:progress')).licenseFree).not.toBe(true)
+  })
   it('只读角色不能月结、反月结、删记录或运行写工作流', async () => {
     state.roles = ['payroll-viewer']
-    for (const channel of ['monthly-payroll:archive-run', 'monthly-payroll:cancel-month-close', 'monthly-payroll:delete-run', 'app:run-workflow', 'monthly-payroll:update-review-status', 'monthly-payroll:export-import-files', 'integrated-salary:initialize', 'performance-payroll:generate-from-history', 'personnel-expense-plan:prefill']) {
+    for (const channel of ['monthly-payroll:archive-run', 'monthly-payroll:cancel-month-close', 'monthly-payroll:delete-run', 'app:run-workflow', 'monthly-payroll:update-review-status', 'monthly-payroll:export-import-files', 'performance-payroll:generate-from-history', 'personnel-expense-plan:prefill']) {
       await expect(assertIpcSecurity(event, channel)).rejects.toThrow('缺少权限')
     }
     await expect(assertIpcSecurity(event, 'monthly-payroll:get-run-report')).resolves.toBeDefined()

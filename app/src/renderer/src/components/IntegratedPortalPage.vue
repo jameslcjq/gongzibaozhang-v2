@@ -4,7 +4,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { watchSyncDataRefresh } from '../syncDataRefresh'
 import {
   Close,
-  Download,
+  List,
   Link,
   Plus,
   Refresh
@@ -25,15 +25,11 @@ import {
   type PortalAutomationInstallState
 } from '../integration/usePortalAutomationInstall'
 import {
-  buildSalaryExportScript,
-  buildSalaryExportFeedbackScript
-} from '../integration/salaryExportScript'
-import {
   buildBudgetProjectCodeScript,
   type BudgetProjectCodeResult,
   type BudgetProjectCodeTargetUnit
 } from '../integration/budgetProjectCodeScript'
-import { buildSalaryPeriodProbeScript, reconcileSalaryPeriod, localInitializationPeriod } from '../integration/portalSalaryPeriod'
+import { buildSalaryPeriodProbeScript, reconcileSalaryPeriod } from '../integration/portalSalaryPeriod'
 import { formatSalaryPeriod, type SalaryPeriod } from '@shared/salaryPeriod'
 import { buildSalarySendReviewScript } from '../integration/salarySendReviewScript'
 import { buildSalarySystemImportScript } from '../integration/salarySystemImportScript'
@@ -59,7 +55,6 @@ import {
   type IntegrationPushPreflightUnit
 } from '../integration/integrationPushPreflightScript'
 import type {
-  IntegratedSalaryInitializationResult,
   MonthlyPayrollPushFileOutcome,
   MonthlyPayrollPushStatus,
   SalaryQuotaMatchLocalSummary,
@@ -87,7 +82,9 @@ import {
   type PortalKeySuffix
 } from '../integration/portalSession'
 
+const emit = defineEmits<{ (event: 'show-salary-progress'): void }>()
 const props = defineProps<{
+  canViewSalary?: boolean
   active?: boolean
   refreshKey?: number
 }>()
@@ -98,25 +95,6 @@ const showInternalTools = internalToolsEnabled
 onMounted(() => {
   void loadExternalSiteUrls()
 })
-
-type SalaryExportFile = {
-  filename: string
-  base64: string
-  size: number
-  agency: string
-  saltype: string
-  salbatch: string
-}
-type SalaryExportSkip = { agency: string; saltype: string; salbatch: string; reason: string }
-type SalaryExportFail = { agency: string; saltype: string; salbatch: string; reason: string }
-type SalaryExportScriptResult =
-  | {
-      ok: true
-      files: SalaryExportFile[]
-      skipped: SalaryExportSkip[]
-      failed: SalaryExportFail[]
-    }
-  | { ok: false; error: string }
 
 type PortalWebview = HTMLElement & {
   executeJavaScript: (code: string) => Promise<unknown>
@@ -224,7 +202,6 @@ function buildPortalKeyTabs(activeSuffix: PortalKeySuffix = businessKeySuffix): 
 
 const tabs = ref<Tab[]>(buildPortalKeyTabs())
 const activeTabId = ref<string>(tabs.value[0].id)
-const salaryExporting = ref(false)
 // 预算 xls 改成被动模式：不再有 toolbar 按钮、不模拟点击、不自动跳转。
 // 用户在内网手动点系统的导出按钮 → main 进程 will-download 按文件名 "人员信息"
 // 判定为预算文件 → 落入 预算导出/ 子目录 → 立即调 budgetExcelImport 入库。
@@ -1369,7 +1346,7 @@ onMounted(() => {
           `已下载到「数据导入\\下载待识别」：${payload.originalName}${payload.reason ? `。${payload.reason}` : ''}`
         )
       } else {
-        ElMessage.success(`已自动入库：${payload.originalName} → ${payload.savedPath}（watcher 会自动导入）`)
+        ElMessage.success(`已下载至数据导入目录，等待自动导入：${payload.originalName}`)
       }
       return
     }
@@ -1382,8 +1359,8 @@ onMounted(() => {
       } else if (payload.kind === 'unknown') {
         ElMessage.warning(`下载文件未识别，已移到待确认：${payload.reason || payload.savedPath}`)
       } else {
-        ElMessage.success(
-          `已自动入库：${payload.originalName} → ${payload.savedPath}（watcher 会自动导入）`
+        ElMessage.info(
+          `已下载至数据导入目录，等待自动导入：${payload.originalName}`
         )
       }
     } else {
@@ -1618,103 +1595,8 @@ watch([() => props.active, activeTabId], ([, currentId], [, previousId]) => {
 })
 
 // ---------------------------------------------------------------------------
-// 工资数据初始化
+// 预算项目编码
 // ---------------------------------------------------------------------------
-async function resolveInitializationPeriod(wv: PortalWebview): Promise<SalaryPeriod | null> {
-  const local = localInitializationPeriod(await window.salaryApi.listMonthlyPayrollRuns())
-  const observed = await wv.executeJavaScript(buildSalaryPeriodProbeScript()) as Partial<SalaryPeriod>
-  const suggested = reconcileSalaryPeriod(observed, local)
-  if (observed.year && observed.month) return { year: observed.year, month: observed.month }
-  const initial = suggested.year && suggested.month
-    ? `${suggested.year}-${String(suggested.month).padStart(2, '0')}` : ''
-  const hint = local ? `本地月结后为${formatSalaryPeriod(local)}。` : ''
-  const response = await ElMessageBox.prompt(
-    `${hint}一体化未完整显示工资年月，请核对登录年度和“工资信息维护”月份，确认工资期（YYYY-MM）。`,
-    '确认初始化工资期', {
-      inputValue: initial, inputPattern: /^20\d{2}-(0[1-9]|1[0-2])$/, inputErrorMessage: '请按 YYYY-MM 填写有效工资期',
-      confirmButtonText: '按此工资期查询', cancelButtonText: '取消'
-    }
-  ).catch(() => null)
-  if (!response) return null
-  const [year, month] = response.value.split('-').map(Number)
-  reconcileSalaryPeriod(observed, { year, month })
-  reconcileSalaryPeriod({ year, month }, local)
-  return { year, month }
-}
-
-async function initializeSalaryData(): Promise<IntegratedSalaryInitializationResult | null> {
-  const wv = await ensureBusinessWebview(15000)
-  if (!wv) {
-    ElMessage.warning('0101 业务操作页面尚未就绪')
-    return null
-  }
-  if (salaryExporting.value) return null
-  salaryExporting.value = true
-
-  try {
-    const unit = await window.salaryApi.getUnitSettings()
-    const period = await resolveInitializationPeriod(wv)
-    if (!period) return null
-    const label = formatSalaryPeriod(period)
-    ElMessage.info(`正在查询${label}工资数据`)
-    const result = (await wv.executeJavaScript(
-      buildSalaryExportScript({
-        ...period,
-        filterUnitName: (unit.unitFullName || '').trim(),
-        filterUnitCode: (unit.unitImportCode || '').trim()
-      })
-    )) as SalaryExportScriptResult
-
-    if (!result || !result.ok) {
-      const message = (result && !result.ok && result.error) || '未知错误'
-      ElMessage.error(`一体化工资导出失败：${message}`)
-      return null
-    }
-    if (result.failed.length) {
-      const reasons = [...new Set(result.failed.map(item => item.reason))].slice(0, 3).join('、')
-      const message = `${label}工资导出不完整，${result.failed.length} 个组合失败（${reasons}），未执行初始化。`
-      ElMessage.error(message)
-      await wv.executeJavaScript(buildSalaryExportFeedbackScript(false, `✗ ${message}`)).catch(() => undefined)
-      return null
-    }
-    if (!result.files.length) {
-      const missing = result.skipped.filter(item => item.reason === '无工资项配置').length
-      const message = `${label}没有可导出的工资数据。无工资项配置 ${missing} 个组合，未返回有效数据 ${result.skipped.length - missing} 个组合。请核对一体化登录年度及工资信息维护月份。`
-      ElMessage.warning({ message, duration: 8000 })
-      await wv.executeJavaScript(buildSalaryExportFeedbackScript(false, `⊘ ${message}`)).catch(() => undefined)
-      return null
-    }
-
-    let initialized: IntegratedSalaryInitializationResult
-    try {
-      initialized = await window.salaryApi.initializeIntegratedSalaryData(
-        result.files.map((file) => ({ filename: file.filename, base64: file.base64, expectedPeriod: period }))
-      )
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error)
-      ElMessage.error(`初始化失败：${message}`)
-      await wv.executeJavaScript(buildSalaryExportFeedbackScript(false, `✗ 初始化失败：${message}`)).catch(() => undefined)
-      return null
-    }
-
-    const worksheetSummary = initialized.worksheets
-      .filter((item) => item.importedRows > 0)
-      .map((item) => `${item.worksheetName} ${item.importedRows} 行`)
-      .join('；')
-    const message = `已初始化${label}工资数据：导入 ${initialized.importedRows} 行${worksheetSummary ? `（${worksheetSummary}）` : ''}`
-    ElMessage.success(message)
-    await wv.executeJavaScript(
-      buildSalaryExportFeedbackScript(true, `✅ ${message}\n备份：${initialized.backupPath}`)
-    ).catch(() => undefined)
-    return initialized
-  } catch (error) {
-    ElMessage.error(`读取单位或执行工资导出失败：${error instanceof Error ? error.message : String(error)}`)
-    return null
-  } finally {
-    salaryExporting.value = false
-  }
-}
-
 async function resolveBudgetProjectCodesFromPortal(
   unitOverride?: BudgetProjectCodeTargetUnit
 ): Promise<BudgetProjectCodeResult> {
@@ -1741,8 +1623,7 @@ async function resolveBudgetProjectCodesFromPortal(
 }
 
 defineExpose({
-  resolveBudgetProjectCodesFromPortal,
-  initializeSalaryData
+  resolveBudgetProjectCodesFromPortal
 })
 
 void nextTick(() => {
@@ -1757,12 +1638,9 @@ void nextTick(() => {
       <span class="portal-url" :title="activeTab?.url">{{ activeTab?.url }}</span>
       <div class="portal-actions">
         <el-button :icon="Refresh" @click="reload">刷新</el-button>
-        <el-button
-          :icon="Download"
-          :loading="salaryExporting"
-          @click="initializeSalaryData()"
-          >初始化工资数据</el-button
-        >
+        <el-button v-if="canViewSalary" :icon="List" @click="emit('show-salary-progress')">
+          工资初始化进度
+        </el-button>
         <!-- 外部政务站点导航：各站独立 persist 分区登录；导出的 Excel 由主进程拦截落「下载待识别」。 -->
         <el-button
           v-for="site in externalSiteDefs"
@@ -1910,6 +1788,7 @@ void nextTick(() => {
 
 .portal-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
 }
 

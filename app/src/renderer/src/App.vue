@@ -38,6 +38,7 @@ import UnifiedSyncDialog from './components/UnifiedSyncDialog.vue'
 import WorksheetView from './components/WorksheetView.vue'
 // 重页面改为懒加载：各自只在所属模块/子页首次打开时再拉取自己的 chunk，
 // 不再压进首屏主包。IntegratedPortalPage 还带着 ~520KB 的内联 pdf-lib，单独切出收益最大。
+const SalaryImportProgressPanel = defineAsyncComponent(() => import('./components/SalaryImportProgressPanel.vue'))
 const IntegratedPortalPage = defineAsyncComponent(() => import('./components/IntegratedPortalPage.vue'))
 const AnnualAdjustmentPage = defineAsyncComponent(() => import('./components/AnnualAdjustmentPage.vue'))
 const TownshipAllowanceCheckPanel = defineAsyncComponent(() => import('./components/TownshipAllowanceCheckPanel.vue'))
@@ -66,7 +67,6 @@ import type {
   AppSummary,
   ExcelImportLog,
   ImportWatcherStatus,
-  IntegratedSalaryInitializationResult,
   LookupFailureEntry,
   TownshipIdCardFillResult,
   WorkflowDefinition,
@@ -112,6 +112,10 @@ const licenseLoading = ref(false)
 const appVersion = ref('dev')
 const activeModuleKey = ref((visibleModules[0] ?? modules[0]).key)
 const hasVisitedPayrollModule = ref(activeModuleKey.value === 'payroll')
+const salaryProgressOpen = ref(false)
+watch(activeModuleKey, (key) => {
+  if (key !== 'integration' && key !== 'integrated') salaryProgressOpen.value = false
+})
 const hasVisitedIntegrationModule = ref(activeModuleKey.value === 'integration')
 const hasVisitedBudgetCheckModule = ref(activeModuleKey.value === 'budgetCheck')
 const hasVisitedBudgetModule = ref(activeModuleKey.value === 'budget')
@@ -179,7 +183,6 @@ let payrollUnitKey: string | undefined
 const payrollUnitRevision = ref(0)
 const integratedPortalPageRef = ref<{
   resolveBudgetProjectCodesFromPortal: (unit?: BudgetProjectCodeTargetUnit) => Promise<BudgetProjectCodeResult>
-  initializeSalaryData: () => Promise<IntegratedSalaryInitializationResult | null>
 } | null>(null)
 
 const modulePermissionMap: Record<string, PermissionId[]> = {
@@ -754,6 +757,7 @@ function clearSignedOutState() {
   archiveNoticeLogs.value = []
   archiveYearReadiness.value = null
   importWatcher.value = null
+  salaryProgressOpen.value = false
   temporaryStaffLoadSequence += 1
   hasTemporaryStaff.value = false
   hasVisitedTemporaryPayroll.value = false
@@ -919,26 +923,6 @@ async function resolveBudgetProjectCodesFromPortal(
     return { ok: false, message: '一体化系统页面尚未加载，请稍后再试' }
   }
   return page.resolveBudgetProjectCodesFromPortal(unit)
-}
-
-async function initializeIntegratedSalaryFromPortal(): Promise<void> {
-  if (!(await openIntegrationModule())) return
-  await nextTick()
-  const page = integratedPortalPageRef.value
-  if (!page) {
-    ElMessage.warning('一体化系统页面尚未加载，请稍后再试')
-    return
-  }
-  const result = await page.initializeSalaryData()
-  if (!result) return
-
-  activeModuleKey.value = 'integrated'
-  hasVisitedWorksheetGroup.value = true
-  await loadSummary()
-  const activeSalary = summary.value?.worksheets.find((item) => item.name === '在职工资')
-  if (activeSalary) selectedWorksheetId.value = activeSalary.worksheetId
-  notifyLocalSalaryWorksheetChanged()
-  await loadRecords()
 }
 
 const worksheetOptions = computed(() =>
@@ -1139,6 +1123,8 @@ onUnmounted(() => {
         v-if="hasVisitedIntegrationModule"
         v-show="activeModuleKey === 'integration'"
         :active="activeModuleKey === 'integration'"
+        :can-view-salary="canUsePermission('payroll.view')"
+        @show-salary-progress="salaryProgressOpen = true"
         :refresh-key="monthlyPayrollRefreshKey + portalAutomationRefreshKey"
       />
 
@@ -1399,7 +1385,7 @@ onUnmounted(() => {
             @page-size-change="onPageSizeChange"
             @show-fields="fieldDialogVisible = true"
             @run-workflow="runWorkflow"
-            @initialize-integrated-salary="initializeIntegratedSalaryFromPortal"
+            @show-salary-progress="salaryProgressOpen = true"
           />
 
           <div v-if="!selectedWorksheet && !temporaryPayrollActive" class="md-empty-main">
@@ -1407,6 +1393,13 @@ onUnmounted(() => {
           </div>
         </main>
       </template>
+      <SalaryImportProgressPanel
+        v-if="salaryProgressOpen && canUsePermission('payroll.view')"
+        :key="payrollUnitRevision"
+        :watcher="importWatcher"
+        :revision="monthlyPayrollRefreshKey"
+        @close="salaryProgressOpen = false"
+      />
     </div>
 
     <RecordFormDialog

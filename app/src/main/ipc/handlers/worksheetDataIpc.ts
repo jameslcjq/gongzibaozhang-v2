@@ -1,5 +1,5 @@
 import { getVisibleViews } from '../worksheetViews'
-import type { ActiveRetirementRevertPreview, ActiveRetirementRevertResult, ActiveRetirementTransferPreview, ActiveRetirementTransferResult, AppSummary, IntegratedSalaryInitializationFile, IntegratedSalaryInitializationResult, RecycleBinBatch, RecycleBinRestoreResult, WorksheetField, WorksheetMutationResult, WorksheetRecordValue, WorksheetRecordsQuery, WorksheetRecordsResult } from '../../../shared/types'
+import type { ActiveRetirementRevertPreview, ActiveRetirementRevertResult, ActiveRetirementTransferPreview, ActiveRetirementTransferResult, AppSummary, SalaryImportProgress, RecycleBinBatch, RecycleBinRestoreResult, WorksheetField, WorksheetMutationResult, WorksheetRecordValue, WorksheetRecordsQuery, WorksheetRecordsResult } from '../../../shared/types'
 import type { IpcMain } from 'electron'
 import { clearWorksheet, createRecord, deleteRecord, deleteRecords, listRecords, updateRecord, wipeAllWorksheetData } from '../../services/worksheetRecords'
 import { exportWorksheetToExcel } from '../../services/worksheetExport'
@@ -8,7 +8,7 @@ import { listRecycleBinBatches, restoreRecycleBinBatch } from '../../services/op
 import { previewActiveRetirementRevert, previewActiveRetirementTransfer, retireActiveEmployee, revertActiveRetirement } from '../../services/activeRetirementTransfer'
 import { readWorksheetMetadata } from '../../db/metadata'
 import { saveWorksheetFields } from '../../services/worksheetFields'
-import { initializeIntegratedSalaryData } from '../../services/integratedSalaryInitialization'
+import { getSalaryImportProgress } from '../../services/salaryImportProgress'
 
 // 工作表记录读写/回收站/Excel 导入（从 appApi.ts 抽出）
 export function registerWorksheetDataIpc(ipcMain: Pick<IpcMain, 'handle'>): void {
@@ -107,12 +107,7 @@ export function registerWorksheetDataIpc(ipcMain: Pick<IpcMain, 'handle'>): void
     }
   )
 
-  ipcMain.handle(
-    'integrated-salary:initialize',
-    (_event, files: IntegratedSalaryInitializationFile[]): Promise<IntegratedSalaryInitializationResult> => {
-      return initializeIntegratedSalaryData(files)
-    }
-  )
+  ipcMain.handle('integrated-salary:progress', (): Promise<SalaryImportProgress> => getSalaryImportProgress())
 
   ipcMain.handle(
     'worksheet:export',

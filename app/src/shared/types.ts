@@ -286,25 +286,22 @@ export type ImportWatcherStatus = {
   templateFolderPath: string
   running: boolean
   logs: ExcelImportLog[]
+  deferredPortalFiles?: number
   monthlyPayroll?: MonthlyPayrollDetectedFiles
   annualAdjustment?: AnnualAdjustmentDetectedFiles
 }
 
-/** 一体化工资导出用于首次/显式重新初始化本地三张工资中转表的输入。 */
-export type IntegratedSalaryInitializationFile = {
-  expectedPeriod?: { year: number; month: number }
-  filename: string
-  base64: string
-}
-
-export type IntegratedSalaryInitializationResult = {
-  backupPath: string
-  sourceFiles: number
-  clearedRows: number
-  importedRows: number
-  worksheets: Array<{
-    worksheetName: '在职工资' | '退休工资' | '其他工资'
-    importedRows: number
+export type SalaryImportProgress = {
+  periodConflict: boolean
+  tables: Array<{
+    name: '在职工资' | '退休工资' | '其他工资'
+    people: number
+    rows: number
+    missingIdentity: number
+    periods: Array<{
+      period: string | null
+      batches: Array<{ code: string; rows: number; people: number; duplicates: number }>
+    }>
   }>
 }
 

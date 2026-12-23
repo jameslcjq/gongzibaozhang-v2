@@ -147,6 +147,7 @@ export async function getImportWatcherStatus(): Promise<ImportWatcherStatus> {
     templateFolderPath: getTemplateFolderPath(),
     running,
     logs: await readRecentImportLogs(),
+    deferredPortalFiles: [...deferredImportFiles].filter(path => basename(path).startsWith('一体化_')).length,
     monthlyPayroll: await detectMonthlyPayrollFiles(folderPath),
     annualAdjustment: await detectAnnualAdjustmentFiles(folderPath)
   }

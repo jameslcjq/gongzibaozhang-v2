@@ -66,7 +66,7 @@ const emit = defineEmits<{
   (event: 'batch-update', payload: { recordIds: number[]; column: string; value: string }): void
   (event: 'retire-active', record: WorksheetRecord): void
   (event: 'clear'): void
-  (event: 'initialize-integrated-salary'): void
+  (event: 'show-salary-progress'): void
   (event: 'export'): void
   (event: 'refresh'): void
   (event: 'page-change', page: number): void
@@ -660,12 +660,12 @@ function workflowDisabled(workflow: WorkflowDefinition) {
           </el-tooltip>
         </div>
         <SalaryAdjustmentActions v-if="!readOnly" :worksheet-name="props.worksheet.name" @changed="emit('refresh')" />
-        <el-dropdown v-if="isIntegratedSalaryWorksheet && !readOnly" trigger="click">
+        <el-dropdown v-if="isIntegratedSalaryWorksheet" trigger="click">
           <el-button :icon="MoreFilled">更多操作</el-button>
           <template #dropdown>
             <el-dropdown-menu>
-              <el-dropdown-item @click="emit('initialize-integrated-salary')">
-                从一体化重新初始化
+              <el-dropdown-item @click="emit('show-salary-progress')">
+                工资初始化进度
               </el-dropdown-item>
             </el-dropdown-menu>
           </template>

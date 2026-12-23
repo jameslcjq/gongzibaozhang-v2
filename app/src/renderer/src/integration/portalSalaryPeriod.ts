@@ -1,15 +1,6 @@
-import { formatSalaryPeriod, nextPeriod, type SalaryPeriod } from '@shared/salaryPeriod'
-import type { MonthlyPayrollRun } from '@shared/types'
+import { formatSalaryPeriod, type SalaryPeriod } from '@shared/salaryPeriod'
 
 type ObservedPeriod = Partial<SalaryPeriod>
-
-export function localInitializationPeriod(runs: Pick<MonthlyPayrollRun, 'year' | 'month' | 'archivedAt' | 'isOutdated'>[]) {
-  const active = runs.find(r => !r.archivedAt && !r.isOutdated)
-  if (active) throw new Error(`存在未月结的工资报账记录（${formatSalaryPeriod(active)}），不能重新初始化工资数据`)
-  const latest = runs.filter(r => r.archivedAt && !r.isOutdated)
-    .sort((a, b) => b.year - a.year || b.month - a.month)[0]
-  return latest ? nextPeriod(latest) : undefined
-}
 
 export function reconcileSalaryPeriod(observed: ObservedPeriod, local?: SalaryPeriod): ObservedPeriod {
   if (local && ((observed.year && observed.year !== local.year) || (observed.month && observed.month !== local.month))) {

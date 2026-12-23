@@ -1,8 +1,7 @@
 import type { SalaryQuotaMatchLocalSummary } from '../../src/shared/types'
 import { describe, expect, it, vi } from 'vitest'
 import { runInNewContext } from 'node:vm'
-import { buildSalaryPeriodProbeScript, reconcileSalaryPeriod, localInitializationPeriod, portalSalaryPeriodSource } from '../../src/renderer/src/integration/portalSalaryPeriod'
-import { buildSalaryExportScript } from '../../src/renderer/src/integration/salaryExportScript'
+import { buildSalaryPeriodProbeScript, reconcileSalaryPeriod, portalSalaryPeriodSource } from '../../src/renderer/src/integration/portalSalaryPeriod'
 import { buildSalarySendReviewScript } from '../../src/renderer/src/integration/salarySendReviewScript'
 import { buildSalaryQuotaMatchScript } from '../../src/renderer/src/integration/salaryQuotaMatchScript'
 import { payrollSourceStatus } from '../../src/renderer/src/components/payrollSourceStatus'
@@ -22,11 +21,7 @@ function probe(session: object, document: object) {
 }
 
 describe('工资跨年', () => {
-  it('按最近已月结期间跨年，不按电脑日期或记录排列顺序', () => {
-    const run = { year: 2026, month: 12, archivedAt: '2026-12-23', isOutdated: false }
-    expect(localInitializationPeriod([run, { ...run, month: 10 }])).toEqual(january)
-    expect(localInitializationPeriod([])).toBeUndefined()
-    expect(() => localInitializationPeriod([{ ...run, archivedAt: null }])).toThrow('未月结')
+  it('一体化可见年月必须与目标工资年月一致', () => {
     expect(reconcileSalaryPeriod({}, january)).toEqual(january)
     expect(() => reconcileSalaryPeriod({ year: 2026, month: 1 }, january)).toThrow('不一致')
     expect(() => reconcileSalaryPeriod({ month: 12 }, january)).toThrow('不一致')
@@ -46,31 +41,6 @@ describe('工资跨年', () => {
     expect(await probe({}, {})).toEqual({ year: undefined, month: undefined })
     await expect(probe({ set_year: 2026 }, root)).rejects.toThrow('冲突')
     await expect(probe({ sal_month: 12 }, root)).rejects.toThrow('冲突')
-  })
-
-  it('14 个类别批次组合均按 1 月请求，区分空数据与接口异常', async () => {
-    const requests: any[] = []
-    const result = await runInNewContext(buildSalaryExportScript(january), {
-      document: { getElementById: () => ({ style: {} }) },
-      setTimeout: (fn: () => void) => fn(),
-      fetch: async (url: string, options: RequestInit) => {
-        const body = JSON.parse(String(options.body || '{}'))
-        let data
-        if (url.includes('getAllAgencyHN')) data = [{ id: 'TEST' }]
-        else if (url.includes('getBatchAgency')) data = [{ salbatch_id: 'A' }, { salbatch_id: 'B' }]
-        else if (url.includes('loadSalaryCollection')) data = { itemColList: Number(body.saltype_id) <= 7 ? [{ item_id: 1 }] : [] }
-        else if (url.endsWith('/expExcelPost')) {
-          requests.push(body)
-          if (requests.length === 1) return { ok: false, status: 500 }
-          return { ok: true, blob: () => ({ size: 42 }) }
-        } else throw new Error(url)
-        return { ok: true, json: () => ({ data }) }
-      }
-    })
-    expect(requests).toHaveLength(14)
-    expect(requests.every(item => item.month === '1')).toBe(true)
-    expect(result.skipped).toHaveLength(13)
-    expect(result.failed).toMatchObject([{ reason: 'expExcelPost HTTP 500' }])
   })
 
   it.each(['review', 'quota'])('%s 在门户仍处于上年度时不点击也不提交', async action => {

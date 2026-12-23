@@ -319,11 +319,9 @@ const salaryApi = {
     | { ok: true; base64: string; fileName: string; size: number }
     | { ok: false; reason: string }
   > => ipcRenderer.invoke('voucher-push:read-xlsx', { filePath }),
-  /** 只能在三张表为空时初始化；确需重置请先清空三张表。 */
-  initializeIntegratedSalaryData: (
-    files: import('@shared/types').IntegratedSalaryInitializationFile[]
-  ): Promise<import('@shared/types').IntegratedSalaryInitializationResult> =>
-    ipcRenderer.invoke('integrated-salary:initialize', files),
+  /** 只读核对本地三张工资表，不触发门户导出或数据写入。 */
+  getSalaryImportProgress: (): Promise<import('@shared/types').SalaryImportProgress> =>
+    ipcRenderer.invoke('integrated-salary:progress'),
   // 临时人员工资社保。只在单位设置了「有临时人员」时才会被调用。
   previewTemporaryPayrollImport: (
     fileName: string,

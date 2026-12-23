@@ -155,7 +155,7 @@ export const IPC_CHANNEL_POLICIES: Record<string, IpcChannelPolicy> = {
   "import-watcher:get-status": {"module":"payroll","action":"import-watcher:get-status","permission":"payroll.view","audit":false,"sensitiveLevel":"sensitive","licenseFree":true},
   "import-watcher:open-folder": {"module":"payroll","action":"import-watcher:open-folder","permission":"payroll.edit","audit":true,"sensitiveLevel":"sensitive","licenseFree":true},
   "insurance-push:parse-xlsx": {"module":"core","action":"insurance-push:parse-xlsx","permission":"core.read","sensitiveLevel":"internal"},
-  "integrated-salary:initialize": {"module":"payroll","action":"integrated-salary:initialize","permission":"payroll.edit","sensitiveLevel":"sensitive","audit":true},
+  "integrated-salary:progress": {"module":"payroll","action":"integrated-salary:progress","permission":"payroll.view","sensitiveLevel":"sensitive"},
   "integration:capture-recording-screenshot": {"module":"automation","action":"integration:capture-recording-screenshot","permission":"automation.record","audit":true,"sensitiveLevel":"restricted"},
   "integration:drain-all-frames": {"module":"automation","action":"integration:drain-all-frames","permission":"automation.execute","audit":true,"sensitiveLevel":"sensitive"},
   "integration:exec-in-all-frames": {"module":"automation","action":"integration:exec-in-all-frames","permission":"automation.execute","audit":true,"sensitiveLevel":"sensitive"},
