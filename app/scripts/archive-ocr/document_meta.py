@@ -300,6 +300,32 @@ def analyze_document(engine,im,xs,bands,rows,warnings,old_headings):
         if second_verified:fields,verified=second,True
         elif sum(not re.fullmatch(r'列\d+',f) for f in second)>sum(not re.fullmatch(r'列\d+',f) for f in fields):
             fields=second
+        # Whole-header OCR can merge adjacent leaf captions into one long box.
+        # Re-read only unresolved physical cells in the observed leaf-heading band.
+        # No salary amount, column count, or expected template is used to invent a label.
+        unknown=[i for i,f in enumerate(fields) if re.fullmatch(r'列\d+',f)]
+        if not verified and 0<len(unknown)<=12 and len(fields)==len(xs)-1 and len(unknown)<=len(fields)//2:
+            leaf_y=[(y+b)/2 for x,y,r,b,t,c in retry_boxes if c>=.75 and header_label(t) and (y+b)/2<first]
+            mid=float(np.median(leaf_y)) if leaf_y else first-pitch*.55
+            y0=max(0,int(mid-pitch*.8)); y1=min(first-2,int(mid+pitch*.9))
+            additional=[]
+            for i in unknown:
+                l,r=xs[i],xs[i+1]
+                pad=max(2,int((r-l)*.04))
+                tile=im[y0:y1,l+pad:r-pad]
+                if not tile.size:continue
+                scale=2
+                enlarged=cv.resize(tile,None,fx=scale,fy=scale,interpolation=cv.INTER_CUBIC)
+                observed=ocr_boxes(engine,enlarged,max_width=1600)
+                tokens=[(y,x,t,c) for x,y,rr,b,t,c in observed if c>=.82]
+                if not tokens:continue
+                label=header_label(''.join(t for y,x,t,c in sorted(tokens)))
+                if label and all(not header_label(t) or header_label(t)==label for _,_,t,_ in tokens):
+                    additional.append((l+pad,y0,r-pad,y1,label,min(c for _,_,_,c in tokens)))
+            if additional:
+                cropped,cropped_verified=printed_headings(retry_boxes+additional,xs,first,old_headings)
+                if cropped_verified or sum(not re.fullmatch(r'列\d+',f) for f in cropped)>sum(not re.fullmatch(r'列\d+',f) for f in fields):
+                    fields,verified=cropped,cropped_verified
     # Verifying every printed heading is not enough: independently validate representative row types.
     if verified:
         name_index=fields.index('姓名') if '姓名' in fields else -1
