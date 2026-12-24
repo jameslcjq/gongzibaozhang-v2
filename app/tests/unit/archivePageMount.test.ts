@@ -205,6 +205,69 @@ describe('ArchivePage.vue 挂载防白屏回归', () => {
     }
   })
 
+  it('问题汇总跨页原地确认年份、重新识别和重新匹配，处理后问题消失而不跳转原页', async () => {
+    const issue = { kind:'unmatched', pageId:'p2', pageNo:2, rowId:'r2', runId:'run2', rowIndex:0, name:'测试人', note:'未匹配' }
+    let year: number|null = null
+    let unmatched = true
+    const detail = (id:string) => ({page:{pageId:id,fileId:'file-'+id,batchId:'batch'},runs:[{runId:'run2'}],
+      layoutMeta:{turn:0,headings:['序号','姓名','金额']},rows:[{...issue,kind:'main',rawCells:['1','测试人','100'],structured:{name:'测试人'}}]})
+    const update = vi.fn(async (input: {pageId:string;archiveYear:number|null}) => {year=input.archiveYear})
+    const ocr = vi.fn(async () => ({rowCount:1}))
+    const rematch = vi.fn(async () => {unmatched=false;return {readyCount:1,unmatchedCount:0}})
+    const api = {
+      getOverview: async()=>({unit:{unitId:'u1'},stats:{}}),
+      listBatches: async()=>[{batchId:'batch',archiveYear:2026,pageCount:3,recognizedPageCount:2,
+        pageYears:{p1:[2026],p2:[year??0],p3:[0]},businessYears:[2026,year??0],
+        pageYearOverrides:year===null?{}:{p2:year}}],
+      getWatcherStatus:async()=>({processingCount:0,recentLogs:[]}),getOcrStatus:async()=>({available:true}),listTeachers:async()=>[],getHubStatus:async()=>null,
+      getRosterTable:vi.fn(async()=>null),listPages:async()=>[{pageId:'p1',pageNo:1,runCount:1},{pageId:'p2',pageNo:2,runCount:1},{pageId:'p3',pageNo:3,runCount:0}],
+      getBatchPublishState:async()=>({batchId:'batch',status:'draft',issues:unmatched?[issue]:[]}),
+      getPageDetail:vi.fn(async(id:string)=>detail(id)),getMaskLayout:async()=>null,viewOriginal:vi.fn(async(fileId:string)=>({dataUrl:'image-'+fileId})),
+      updatePageYear:update,runPageOcr:ocr,autoMatchPage:rematch
+    }
+    vi.stubGlobal('window',{salaryApi:{payrollArchive:api},localStorage:{getItem:()=>null},setInterval:()=>1,clearInterval:vi.fn()})
+    vi.stubGlobal('Image',class {onload?:()=>void;set src(_url:string){this.onload?.()}})
+    const root=makeNode('root'), app=renderer.createApp(compileArchivePage(),{active:true,permissions:['archive.view','archive.review','archive.collect','archive.view_original']})
+    app.component('el-dialog',{setup(_, {attrs,slots}){return()=>attrs.modelValue?Vue.h('section',[slots.default?.(),slots.footer?.()]):null}})
+    app.component('el-table-column',{render:()=>null});app.component('el-dropdown',{render:()=>null});app.config.warnHandler=()=>{}
+    const click=async(label:string)=>{
+      const node=findNode(root,n=>!!n.props.onClick&&collectText(n).trim().startsWith(label))
+      expect(node,label).toBeDefined();await(node!.props.onClick as()=>Promise<void>)();await Vue.nextTick()
+    }
+    const issueTable=()=>findNode(root,n=>!!n.props.onRowClick&&Array.isArray(n.props.data))
+    const openIssue=async(kind:string)=>{
+      const table=issueTable()!
+      expect(table).toBeDefined()
+      const target=(table.props.data as {kind:string}[]).find(i=>i.kind===kind)!
+      expect(target).toBeDefined();(table.props.onRowClick as (r:unknown)=>void)(target)
+      await vi.waitFor(()=>expect(findNode(root,n=>n.type==='img')?.props.src).toBe('image-file-p2'))
+    }
+    app.mount(root)
+    try {
+      await vi.waitFor(()=>expect(api.getRosterTable).toHaveBeenCalled())
+      await click('问题汇总')
+      await vi.waitFor(()=>expect(collectText(root)).toContain('年份待确认 (1)'))
+      await openIssue('year_unconfirmed')
+      await click('改整页年份')
+      const input=findNode(root,n=>n.type==='el-input-number'&&n.props.min===1990&&!!n.props['onUpdate:modelValue'])!
+      ;(input.props['onUpdate:modelValue'] as (v:number)=>void)(2021)
+      await click('确认整页归属')
+      expect(update).toHaveBeenCalledWith({pageId:'p2',archiveYear:2021})
+      await vi.waitFor(()=>expect(collectText(root)).toContain('年份待确认 (0)'))
+      expect(collectText(root)).not.toContain('原图对照')
+      await openIssue('unmatched')
+      await click('重新识别整页')
+      await vi.waitFor(()=>expect(ocr).toHaveBeenCalledWith('p2'))
+      await vi.waitFor(()=>expect(findNode(root,n=>n.type==='img')).toBeUndefined())
+      expect(collectText(root)).not.toContain('原图对照')
+      await openIssue('unmatched')
+      await click('重新匹配整页人员')
+      await vi.waitFor(()=>expect(rematch).toHaveBeenCalledWith('p2'))
+      await vi.waitFor(()=>expect(collectText(root)).toContain('当前批次无异常问题'))
+      expect(collectText(root)).not.toContain('原图对照')
+    } finally {app.unmount()}
+  })
+
   it('中台请求未完成时先显示本地名册，初始读取只一轮且不预拉原图', async () => {
     let finishHub!: (value: unknown) => void
     const hub = new Promise(resolve => { finishHub = resolve })

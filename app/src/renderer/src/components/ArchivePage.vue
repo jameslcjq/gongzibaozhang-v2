@@ -75,8 +75,9 @@ const rosterTable = ref<ArchiveRosterTableResult | null>(null)
 const rosterExportResult = ref<ArchiveRosterExportResult | null>(null)
 
 // 点击人员行悬浮显示原图工资信息切片
+type ArchiveUiIssue = Omit<ArchiveBatchIssueItem, "kind"> & { kind: ArchiveBatchIssueKind | "year_unconfirmed" }
 type SlicePreviewState = {
-  issue?: ArchiveBatchIssueItem
+  issue?: ArchiveUiIssue
   visible: boolean
   loading: boolean
   showFullPage: boolean
@@ -484,7 +485,7 @@ function fmtRosterNum(v: number | null | undefined): string {
   if (v === null || v === undefined || !Number.isFinite(v)) return '--'
   return Number.isInteger(v) ? String(v) : v.toFixed(2)
 }
-const issueFilter = ref<'all' | 'duplicate_name' | 'suspected_void' | 'unmatched' | 'other'>('all')
+const issueFilter = ref<'all' | 'duplicate_name' | 'suspected_void' | 'unmatched' | 'other' | 'year_unconfirmed'>('all')
 const batchDirtySincePublish = ref(false)
 const issueActionBusy = ref(false)
 const showNonMainRows = ref(false)
@@ -913,11 +914,18 @@ const suggestedNameFixRowsOnPage = computed(() =>
   currentRunRows.value.filter((r) => r.matchStatus === 'unmatched' && Boolean(r.suggestedNameCorrection))
 )
 
-const batchIssues = computed<ArchiveBatchIssueItem[]>(() => batchPublishState.value?.issues ?? [])
+const yearIssues = computed<ArchiveUiIssue[]>(() => {
+  const summary = currentBatchSummary.value
+  if (!summary || summary.batchId !== selectedBatchId.value) return []
+  return pages.value.filter(page => page.runCount > 0 && summary.pageYears?.[page.pageId]?.includes(0))
+    .map(page => ({ kind: 'year_unconfirmed', pageId: page.pageId, pageNo: page.pageNo,
+      name: '整张图片', changeSummary: '', note: '本页存在未识别的归属年份，可直接确认整张图片的归属，不修改起薪年月。' }))
+})
+const batchIssues = computed<ArchiveUiIssue[]>(() => [...yearIssues.value, ...(batchPublishState.value?.issues ?? [])])
 const batchOtherIssueCount = computed(
   () => (batchPublishState.value?.unknownLayoutRowCount ?? 0) + (batchPublishState.value?.unprocessedPageCount ?? 0)
 )
-const filteredBatchIssues = computed<ArchiveBatchIssueItem[]>(() => {
+const filteredBatchIssues = computed<ArchiveUiIssue[]>(() => {
   const list = batchIssues.value
   if (issueFilter.value === 'all') return list
   if (issueFilter.value === 'other') {
@@ -926,8 +934,10 @@ const filteredBatchIssues = computed<ArchiveBatchIssueItem[]>(() => {
   return list.filter((item) => item.kind === issueFilter.value)
 })
 
-function issueKindBadge(kind: ArchiveBatchIssueKind): { label: string; type: 'danger' | 'warning' | 'info' } {
+function issueKindBadge(kind: ArchiveUiIssue['kind']): { label: string; type: 'danger' | 'warning' | 'info' } {
   switch (kind) {
+    case 'year_unconfirmed':
+      return { label: '年份待确认', type: 'warning' }
     case 'duplicate_name':
       return { label: '重名待选', type: 'danger' }
     case 'suspected_void':
@@ -2254,18 +2264,45 @@ async function confirmPublishBatch(): Promise<void> {
   }
 }
 
-function previewIssue(issue: ArchiveBatchIssueItem): void {
+function previewIssue(issue: ArchiveUiIssue): void {
   void openRowSlicePreview({
     issue, batchId: selectedBatchId.value, batchTitle: batchPublishState.value?.title || selectedBatchId.value,
     pageId: issue.pageId, pageNo: issue.pageNo, rowId: issue.rowId ?? '', name: issue.name
   })
 }
 
-function canRenameIssue(issue: ArchiveBatchIssueItem): boolean {
+function canRenameIssue(issue: ArchiveUiIssue): boolean {
   return canReview.value && Boolean(issue.rowId && issue.runId) && issue.kind !== 'unknown_layout'
 }
 
-async function renameIssue(issue: ArchiveBatchIssueItem): Promise<void> {
+function issuePageRecognized(issue: ArchiveUiIssue): boolean {
+  return (pages.value.find(p => p.pageId === issue.pageId)?.runCount ?? 0) > 0
+}
+
+function captureIssuePageAction(issue: ArchiveUiIssue, permission: PermissionId) {
+  const scope = archiveScope
+  const batchId = selectedBatchId.value
+  const current = () => scope === archiveScope && props.active && activeTab.value === 'issues' &&
+    hasPerm('archive.view') && hasPerm(permission) && selectedBatchId.value === batchId
+  const valid = () => current() && pages.value.some(p => p.pageId === issue.pageId) &&
+    batchIssues.value.some(i => i.pageId === issue.pageId && i.kind === issue.kind &&
+      i.rowId === issue.rowId && i.runId === issue.runId)
+  return { batchId, scope, current, valid }
+}
+
+function closeProcessedIssuePreview(pageId: string): void {
+  if (slicePreview.value.visible && slicePreview.value.issue && slicePreview.value.pageId === pageId) closeSlicePreview()
+}
+
+function editIssuePageYear(issue: ArchiveUiIssue): void {
+  const target = captureIssuePageAction(issue, 'archive.review')
+  if (!target.valid() || issueActionBusy.value || pageYearSaving.value) return
+  // 年份对话框自己持有明确的 pageId / batchId，不依赖工作台当前选页。
+  closeProcessedIssuePreview(issue.pageId)
+  openPageYearDialog(issue.pageId, target.batchId)
+}
+
+async function renameIssue(issue: ArchiveUiIssue): Promise<void> {
   if (!canRenameIssue(issue) || issueActionBusy.value) return
   const batchId = selectedBatchId.value
   issueActionBusy.value = true
@@ -2288,7 +2325,7 @@ async function renameIssue(issue: ArchiveBatchIssueItem): Promise<void> {
   }
 }
 
-async function quickAssignIssueTeacher(issue: ArchiveBatchIssueItem, teacherKey: string): Promise<void> {
+async function quickAssignIssueTeacher(issue: ArchiveUiIssue, teacherKey: string): Promise<void> {
   if (!issue.rowId || !issue.runId || !teacherKey) return
   const target = captureReview()
   if (!target.current() || issueActionBusy.value) return
@@ -2303,6 +2340,7 @@ async function quickAssignIssueTeacher(issue: ArchiveBatchIssueItem, teacherKey:
     invalidateRowPreview(issue.pageId)
     if (!target.current()) return
     markEditedIfPublished()
+    closeProcessedIssuePreview(issue.pageId)
     ElMessage.success('已确认对应教师，修改后请点「更新发布」同步结果')
     await loadBatch(target.batchId)
   } catch (error) {
@@ -2312,7 +2350,7 @@ async function quickAssignIssueTeacher(issue: ArchiveBatchIssueItem, teacherKey:
   }
 }
 
-async function markIssueVoided(issue: ArchiveBatchIssueItem): Promise<void> {
+async function markIssueVoided(issue: ArchiveUiIssue): Promise<void> {
   if (!issue.rowId || !issue.runId) return
   const target = captureReview()
   if (!target.current() || issueActionBusy.value) return
@@ -2327,6 +2365,7 @@ async function markIssueVoided(issue: ArchiveBatchIssueItem): Promise<void> {
     invalidateRowPreview(issue.pageId)
     if (!target.current()) return
     markEditedIfPublished()
+    closeProcessedIssuePreview(issue.pageId)
     ElMessage.success('已标记作废')
     await loadBatch(target.batchId)
   } catch (error) {
@@ -2336,7 +2375,7 @@ async function markIssueVoided(issue: ArchiveBatchIssueItem): Promise<void> {
   }
 }
 
-async function dismissIssueSuspectedVoid(issue: ArchiveBatchIssueItem): Promise<void> {
+async function dismissIssueSuspectedVoid(issue: ArchiveUiIssue): Promise<void> {
   if (!issue.rowId) return
   const target = captureReview()
   if (!target.current() || issueActionBusy.value) return
@@ -2348,6 +2387,7 @@ async function dismissIssueSuspectedVoid(issue: ArchiveBatchIssueItem): Promise<
     })
     invalidateRowPreview(issue.pageId)
     if (!target.current()) return
+    closeProcessedIssuePreview(issue.pageId)
     markEditedIfPublished()
     ElMessage.success('已确认保留有效并自动重新匹配')
     await loadBatch(target.batchId)
@@ -2358,7 +2398,7 @@ async function dismissIssueSuspectedVoid(issue: ArchiveBatchIssueItem): Promise<
   }
 }
 
-async function skipIssueUnmatched(issue: ArchiveBatchIssueItem): Promise<void> {
+async function skipIssueUnmatched(issue: ArchiveUiIssue): Promise<void> {
   if (!issue.rowId) return
   const target = captureReview()
   if (!target.current() || issueActionBusy.value) return
@@ -2371,6 +2411,7 @@ async function skipIssueUnmatched(issue: ArchiveBatchIssueItem): Promise<void> {
     })
     invalidateRowPreview(issue.pageId)
     if (!target.current()) return
+    closeProcessedIssuePreview(issue.pageId)
     markEditedIfPublished()
     ElMessage.success('已跳过该行（仅本地留档）')
     await loadBatch(target.batchId)
@@ -2408,17 +2449,44 @@ async function skipAllUnmatchedInBatch(): Promise<void> {
   }
 }
 
-async function runOcrForIssuePage(issue: ArchiveBatchIssueItem): Promise<void> {
-  const target = captureReview()
-  if (!target.current() || issueActionBusy.value) return
+async function runOcrForIssuePage(issue: ArchiveUiIssue): Promise<void> {
+  const target = captureIssuePageAction(issue, 'archive.collect')
+  if (!target.valid() || issueActionBusy.value || batchOcrRunning.value || ocrRunning.value || !ocrStatus.value?.available) return
+  if (issuePageRecognized(issue)) {
+    try {
+      await ElMessageBox.confirm('将重新识别第 ' + issue.pageNo + ' 页，旧识别与复核记录保留，新版人员匹配需要重新核对。人工归属年份不变。', '重新识别整页', { type: 'warning' })
+    } catch { return }
+  }
+  if (!target.valid() || issueActionBusy.value) return
   issueActionBusy.value = true
   try {
     const res = await window.salaryApi.payrollArchive.runPageOcr(issue.pageId)
-    previewCacheRevision += 1
-    pageSliceCache.delete(issue.pageId)
+    invalidateRowPreview(issue.pageId)
     if (!target.current()) return
+    closeProcessedIssuePreview(issue.pageId)
     markEditedIfPublished()
-    ElMessage.success(`第 ${issue.pageNo} 页识别完成：${res.rowCount} 行`)
+    ElMessage.success('第 ' + issue.pageNo + ' 页识别完成：' + res.rowCount + ' 行')
+    // OCR may discover new years/categories: reload summaries as well as issue rows in place.
+    await refreshAll()
+    if (target.current()) markEditedIfPublished()
+  } catch (error) {
+    if (target.current()) ElMessage.error(error instanceof Error ? error.message : String(error))
+  } finally {
+    issueActionBusy.value = false
+  }
+}
+
+async function rematchIssuePage(issue: ArchiveUiIssue): Promise<void> {
+  const target = captureIssuePageAction(issue, 'archive.review')
+  if (!target.valid() || !issuePageRecognized(issue) || issueActionBusy.value || batchOcrRunning.value || ocrRunning.value) return
+  issueActionBusy.value = true
+  try {
+    const res = await window.salaryApi.payrollArchive.autoMatchPage(issue.pageId)
+    invalidateRowPreview(issue.pageId)
+    if (!target.current()) return
+    closeProcessedIssuePreview(issue.pageId)
+    markEditedIfPublished()
+    ElMessage.success('第 ' + issue.pageNo + ' 页重配完成：就绪 ' + res.readyCount + ' 人，未匹配 ' + res.unmatchedCount + ' 条')
     await loadBatch(target.batchId)
   } catch (error) {
     if (target.current()) ElMessage.error(error instanceof Error ? error.message : String(error))
@@ -3469,9 +3537,10 @@ onBeforeUnmount(() => {
           <el-radio-button value="duplicate_name">重名 ({{ batchPublishState.duplicateRowCount }})</el-radio-button>
           <el-radio-button value="suspected_void">疑似划掉 ({{ batchPublishState.suspectedVoidCount }})</el-radio-button>
           <el-radio-button value="unmatched">查无此人 ({{ batchPublishState.unmatchedRowCount }})</el-radio-button>
+          <el-radio-button value="year_unconfirmed">年份待确认 ({{ yearIssues.length }})</el-radio-button>
           <el-radio-button value="other">未识别/未知 ({{ batchOtherIssueCount }})</el-radio-button>
         </el-radio-group>
-        <span class="issues-tip">点击问题行查看原图。未确认项发布时自动跳过，修完点「更新发布」即可补发。</span>
+        <span class="issues-tip">直接在本列表处理问题，点击行可核对原图。未确认项发布时按原规则跳过，修完点「更新发布」。</span>
       </div>
 
       <div class="table-fill">
@@ -3517,7 +3586,7 @@ onBeforeUnmount(() => {
               </div>
             </template>
           </el-table-column>
-          <el-table-column label="操作" width="186" align="right" fixed="right">
+          <el-table-column label="操作" width="300" align="left" fixed="right">
             <template #default="{ row }">
               <div class="row-actions" @click.stop>
                 <el-button v-if="canRenameIssue(row)" size="small" type="primary" link @click="renameIssue(row)">改名</el-button>
@@ -3528,11 +3597,15 @@ onBeforeUnmount(() => {
                 <template v-else-if="canReview && row.kind === 'unmatched'">
                   <el-button size="small" link @click="skipIssueUnmatched(row)">跳过</el-button>
                 </template>
-                <template v-else-if="canCollect && row.kind === 'unprocessed_page'">
-                  <el-button size="small" type="primary" link :disabled="!ocrStatus?.available" @click="runOcrForIssuePage(row)">
-                    识别
-                  </el-button>
-                </template>
+              </div>
+              <div class="issue-page-actions" @click.stop>
+                <span class="issue-page-scope">整页</span>
+                <el-button v-if="canReview" size="small" type="primary" link :disabled="issueActionBusy || pageYearSaving"
+                  @click="editIssuePageYear(row)">改年份</el-button>
+                <el-button v-if="canCollect" size="small" type="primary" link :disabled="!ocrStatus?.available || issueActionBusy || batchOcrRunning || ocrRunning"
+                  @click="runOcrForIssuePage(row)">{{ issuePageRecognized(row) ? '重新识别' : '识别' }}</el-button>
+                <el-button v-if="canReview && issuePageRecognized(row)" size="small" type="primary" link
+                  :disabled="issueActionBusy || batchOcrRunning || ocrRunning" @click="rematchIssuePage(row)">重新匹配人员</el-button>
               </div>
             </template>
           </el-table-column>
@@ -3684,8 +3757,24 @@ onBeforeUnmount(() => {
             >
               查历年档案
             </el-button>
-            <el-button v-if="slicePreview.issue" size="small" type="primary" link
-              @click="jumpToArchiveRow(slicePreview.batchId, slicePreview.pageId, slicePreview.rowId)">到原页处理</el-button>
+            <template v-if="slicePreview.issue">
+              <el-button v-if="canReview && slicePreview.issue.kind === 'suspected_void'" size="small" type="danger" link
+                @click="markIssueVoided(slicePreview.issue)">作废</el-button>
+              <el-button v-if="canReview && slicePreview.issue.kind === 'suspected_void'" size="small" type="success" link
+                @click="dismissIssueSuspectedVoid(slicePreview.issue)">保留</el-button>
+              <el-button v-if="canReview && slicePreview.issue.kind === 'unmatched'" size="small" link
+                @click="skipIssueUnmatched(slicePreview.issue)">跳过</el-button>
+              <el-button v-for="cand in (canReview && slicePreview.issue.kind === 'duplicate_name' ? slicePreview.issue.duplicateCandidates ?? [] : [])"
+                :key="cand.key" size="small" type="danger" plain @click="quickAssignIssueTeacher(slicePreview.issue, cand.key)">
+                {{ cand.name }}（{{ cand.workStartMonth || cand.category }}{{ cand.identityLast4 ? ' · ' + cand.identityLast4 : '' }}）
+              </el-button>
+              <el-button v-if="canReview" size="small" type="primary" plain :disabled="issueActionBusy || pageYearSaving"
+                @click="editIssuePageYear(slicePreview.issue)">改整页年份</el-button>
+              <el-button v-if="canCollect" size="small" type="primary" plain :disabled="!ocrStatus?.available || issueActionBusy || batchOcrRunning || ocrRunning"
+                @click="runOcrForIssuePage(slicePreview.issue)">{{ issuePageRecognized(slicePreview.issue) ? '重新识别整页' : '识别整页' }}</el-button>
+              <el-button v-if="canReview && issuePageRecognized(slicePreview.issue)" size="small" type="primary" plain
+                :disabled="issueActionBusy || batchOcrRunning || ocrRunning" @click="rematchIssuePage(slicePreview.issue)">重新匹配整页人员</el-button>
+            </template>
             <el-button size="small" link @click="closeSlicePreview">关闭</el-button>
           </div>
         </div>
@@ -4521,6 +4610,15 @@ onBeforeUnmount(() => {
   color: #c2410c;
   font-weight: 500;
 }
+.issue-page-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 3px;
+}
+.issue-page-actions :deep(.el-button + .el-button) { margin-left: 0; }
+.issue-page-scope { color: var(--text-muted, #64748b); font-size: 11px; }
 .page-review-toolbar {
   margin-bottom: 6px;
   padding: 4px 0;
