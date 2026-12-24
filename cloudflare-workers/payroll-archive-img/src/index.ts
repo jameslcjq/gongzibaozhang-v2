@@ -1,4 +1,6 @@
-export interface Env {
+import { teacherImage, type TeacherEnv } from './teacher'
+
+export interface Env extends TeacherEnv {
   ARCHIVE_BUCKET: R2Bucket
   R2_SIGNING_SECRET: string
 }
@@ -68,6 +70,7 @@ async function verifySignature(
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url)
+    if (url.pathname === '/teacher-image') return teacherImage(request, env)
 
     if (request.method !== 'GET' && request.method !== 'HEAD') {
       return jsonResponse({ error: 'method_not_allowed' }, 405)
