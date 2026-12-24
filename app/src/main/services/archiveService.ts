@@ -1651,15 +1651,7 @@ export function readArchiveFilePreview(
   if (!fileRow) throw new Error(`未找到原件登记记录：${fileId}`)
 
   const original = readArchiveOriginal(originalsRoot, unitId, fileRow.sha256, fileRow.byte_length, forbiddenRoots)
-  // 老档案首次打开时利用已存角度补齐副本，不重新识别。预览仍从原件旋转一次。
-  const pages = db.prepare<[string, string], { page_id: string }>(
-    'SELECT page_id FROM archive_pages WHERE unit_id = ? AND file_id = ?'
-  ).all(unitId, fileId)
-  for (const { page_id } of pages) {
-    const layout = loadLatestPageOcrLayoutMeta(db, unitId, page_id)
-    if (layout) cacheOrientedArchivePage(originalsRoot, unitId, page_id, original.bytes, layout, forbiddenRoots, true, db)
-  }
-  scheduleMissingArchiveCopies(db, originalsRoot, unitId, forbiddenRoots)
+  // 原件用于按需生成内存预览，不再额外写入永久分类 JPEG。
   recordOriginalView(db, unitId, cleanActor, fileId, fileRow.sha256.slice(0, 12))
   const mime = original.ext === 'png' ? 'image/png' : 'image/jpeg'
   return {

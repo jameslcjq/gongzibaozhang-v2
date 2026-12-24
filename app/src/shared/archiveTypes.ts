@@ -666,6 +666,8 @@ export type ArchiveHubPublishPageInput = {
   jpegBase64: string
   width: number
   height: number
+  /** 自动同步版本围栏；原件压缩期间修改过的页面必须重新排队。 */
+  expectedRevision?: string
 }
 
 export type ArchiveHubPublishPageResult = {

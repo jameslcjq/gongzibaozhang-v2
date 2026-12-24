@@ -28,6 +28,7 @@ import {
   DEFAULT_ARCHIVE_HUB_BASE_URL,
   getArchiveHubStatus,
   loginArchiveHubUser,
+  listArchiveAutomaticSyncTargets,
   matchTeacherToHubPersonUid,
   publishArchivePageToHub,
   recallArchiveBatchFromHub,
@@ -322,12 +323,14 @@ describe('服务中台档案查验图推送与撤回（client/v1 + R2 预签名�
     expect(logged.loggedIn).toBe(true)
     expect(logged.userDisplayName).toBe('财务甲')
 
+    const firstTarget=listArchiveAutomaticSyncTargets(db,unit.unitId,unit.unitKey)[0]
+    expect(firstTarget?.pageId).toBe(pageId)
     // 1) 首次发布：上传 JPEG 至 R2 并登记，张明的主行+续行合并为 2 段 bands，坐标等比缩放到 1000×700
     const res1 = await publishArchivePageToHub(
       db,
       unit.unitId,
       unit.unitKey,
-      { batchId: '2026-12-16 自动采集', pageId, jpegBase64: FAKE_JPEG_1.toString('base64'), width: 1000, height: 700 },
+      { batchId: '2026-12-16 自动采集', pageId, jpegBase64: FAKE_JPEG_1.toString('base64'), width: 1000, height: 700, expectedRevision:firstTarget.revision },
       '财务甲',
       opts
     )
@@ -335,6 +338,7 @@ describe('服务中台档案查验图推送与撤回（client/v1 + R2 预签名�
     expect(res1.uploadedImage).toBe(true)
     expect(res1.mappedRowCount).toBe(2)
     expect(res1.remotePageUid).toBe('apg-remote-1')
+    expect(listArchiveAutomaticSyncTargets(db,unit.unitId,unit.unitKey)).toEqual([])
 
     const registerCall = calls.find((c) => c.method === 'POST' && c.url.endsWith('/archive-images/pages'))!
     const regBody = registerCall.body as Record<string, unknown>
@@ -350,16 +354,20 @@ describe('服务中台档案查验图推送与撤回（client/v1 + R2 预签名�
 
     // 2) 人工整页归属变更：同图再次发布走 PATCH，真实起薪日期不变。
     saveArchivePageYearOverride(db, unit.unitId, { pageId, archiveYear: 2023 }, '财务甲')
+    const changedTarget=listArchiveAutomaticSyncTargets(db,unit.unitId,unit.unitKey)[0]
+    expect(changedTarget.revision).not.toBe(firstTarget.revision)
+    await expect(publishArchivePageToHub(db,unit.unitId,unit.unitKey,{batchId:'2026-12-16 自动采集',pageId,jpegBase64:FAKE_JPEG_1.toString('base64'),width:1000,height:700,expectedRevision:firstTarget.revision},'财务甲',opts)).rejects.toThrow('档案已修改')
     const res2 = await publishArchivePageToHub(
       db,
       unit.unitId,
       unit.unitKey,
-      { batchId: '2026-12-16 自动采集', pageId, jpegBase64: FAKE_JPEG_1.toString('base64'), width: 1000, height: 700 },
+      { batchId: '2026-12-16 自动采集', pageId, jpegBase64: FAKE_JPEG_1.toString('base64'), width: 1000, height: 700, expectedRevision:changedTarget.revision },
       '财务甲',
       opts
     )
     expect(res2.action).toBe('updated')
     expect(res2.uploadedImage).toBe(false)
+    expect(listArchiveAutomaticSyncTargets(db,unit.unitId,unit.unitKey)).toEqual([])
     expect(calls.some((c) => c.method === 'PATCH' && c.url.endsWith('/archive-images/pages/apg-remote-1'))).toBe(true)
     const patch = calls.find((c) => c.method === 'PATCH' && c.url.endsWith('/archive-images/pages/apg-remote-1'))!
     expect(patch.body).toMatchObject({ title: '归属2023年 · 2024年调整工资标准', effectiveDate: '2024-07' })

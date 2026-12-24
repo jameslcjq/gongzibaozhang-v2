@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { createRequire } from 'node:module'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import JSZip from 'jszip'
 import { ensureArchiveSchema } from '../../src/main/db/archiveSchema'
+import { runAutomaticArchiveBackup } from '../../src/main/services/archiveAutomaticBackup'
 import { guardArchiveRestore } from '../../src/main/services/archiveRestoreGuard'
 import {
   ARCHIVE_CACHE_DIR_NAME,
@@ -460,4 +461,25 @@ describe('独立离线档案备份、空目录恢复演练与双向恢复闭环'
       finalDb.close()
     }
   })
+})
+
+it('自动备份含原件与索引，重复轮询和查看原图不新增备份，业务修改自动创建新版本', async()=>{
+  const dbPath=join(root,'source-auto.sqlite'), originalsRoot=join(root,'originals'),backupRoot=join(root,'backups')
+  const db=initPayrollAndArchiveDb(dbPath)
+  try{
+    db.exec('CREATE TABLE app_settings(key TEXT PRIMARY KEY,value TEXT,updated_at TEXT)')
+    seedUnitAndHistory(db,originalsRoot)
+    const opts={sourceDbPath:dbPath,originalsRoot,backupRoot,instanceId:'main',forbiddenRoots:[]}
+    expect((await runAutomaticArchiveBackup(db,opts)).status).toBe('saved')
+    const dir=join(backupRoot,'工资档案自动备份')
+    const file=readdirSync(dir)[0]
+    expect(file).toBeTruthy()
+    await expect(inspectArchiveOfflineBackup(join(dir,file))).resolves.toBeTruthy()
+    expect((await runAutomaticArchiveBackup(db,opts)).status).toBe('unchanged')
+    db.prepare("INSERT INTO archive_activity(unit_id,activity_id,action,actor,target_type,target_id) VALUES('u_school_a','view1','view_original','tester','file','x')").run()
+    expect((await runAutomaticArchiveBackup(db,opts)).status).toBe('unchanged')
+    db.prepare("INSERT INTO archive_activity(unit_id,activity_id,action,actor,target_type,target_id) VALUES('u_school_a','change1','update_page_year','tester','page','page_1')").run()
+    expect((await runAutomaticArchiveBackup(db,opts)).status).toBe('saved')
+    expect(readdirSync(dir)).toHaveLength(2)
+  }finally{db.close()}
 })

@@ -16,7 +16,8 @@ import type {
 import { assertDevelopmentExternalAction, isIsolatedDevelopment } from '../config/developmentIsolation'
 import { dataRoot } from '../config/paths'
 import { buildSchoolTeacherIndex, getEnrichedArchivePageDetail } from './archiveAutoMatchService'
-import { getArchiveBatchMetadata, getArchivePageYearOverride } from './archiveService'
+import { getArchiveBatchMetadata, getArchivePageYearOverride, listArchiveBatches, listArchiveBatchPages } from './archiveService'
+
 import { getHardwareIdentity } from './hardwareFingerprint'
 import { getSavedLicenseKey } from './licenseService'
 import { readUnitSettings } from './unitSettings'
@@ -56,6 +57,7 @@ type StoredHubPageRecord = {
   pendingRevokeUid?: string
   status: 'active' | 'revoked'
   syncedAt: string
+  contentRevision?: string
 }
 
 export type HubRosterItem = {
@@ -1046,7 +1048,8 @@ function loadStoredHubPageRecord(db: Database, unitId: string, pageId: string): 
         objectKey: String(parsed.objectKey ?? ''),
         pendingRevokeUid: typeof parsed.pendingRevokeUid === 'string' ? parsed.pendingRevokeUid : undefined,
         status: parsed.status === 'revoked' ? 'revoked' : 'active',
-        syncedAt: String(parsed.syncedAt ?? '')
+        syncedAt: String(parsed.syncedAt ?? ''),
+        contentRevision: typeof parsed.contentRevision === 'string' ? parsed.contentRevision : undefined
       }
     }
   } catch {
@@ -1075,6 +1078,56 @@ function persistHubPageRecord(db: Database, unitId: string, record: StoredHubPag
        VALUES(?, ?, 'hub_sync', 'succeeded', ?, 'hub-page-v1', ?, 1, ?)`
     ).run(unitId, randomUUID(), targetRef, JSON.stringify(record), actor)
   }
+}
+
+/** 哈希只标记具体档案版本，避免重启后重复发送，也不把查阅日志当作修改。 */
+export function archiveHubContentRevision(db: Database, unitId: string, detail: ArchivePageDetail): string {
+  const meta = getArchiveBatchMetadata(db, unitId, detail.page.batchId)
+  return createHash('sha256').update(JSON.stringify({
+    page: detail.page, runs: detail.runs, rows: detail.rows, layout: detail.layoutMeta,
+    orientationReview: detail.orientationReview, title: meta.title, year: meta.archiveYear,
+    changeType: meta.changeType, yearOverride: getArchivePageYearOverride(db, unitId, detail.page.pageId)
+  })).digest('hex')
+}
+
+function isAutomaticPageReady(detail:ArchivePageDetail):boolean {
+  if(!detail.page.runCount || detail.orientationReview || !detail.layoutMeta?.bands.length) return false
+  return !detail.rows.some(r=>r.runId===detail.runs.at(-1)?.runId &&
+    (['duplicate_name','suspected_void','unmatched'].includes(r.matchStatus??'') ||
+      (r.kind==='unknown' && !r.voided && r.matchStatus!=='local_only')))
+}
+type AutoTarget={pageId:string;batchId:string;revision:string}
+const automaticPlanCache=new WeakMap<Database,Map<string,{token:string;time:number;targets:AutoTarget[]}>>()
+/** 只差异扫描业务版本；查档日志不影响同步，无变化时返回上次结果。 */
+export function listArchiveAutomaticSyncTargets(db: Database, unitId: string, unitKey: string):AutoTarget[] {
+  const token=createHash('sha256').update(JSON.stringify([
+    db.prepare("SELECT count(*) n,max(rowid) latest FROM archive_activity WHERE unit_id=? AND action<>'view_original'").get(unitId),
+    db.prepare("SELECT job_id,status,target_ref,payload_json FROM archive_jobs WHERE unit_id=? AND job_kind='hub_sync' ORDER BY job_id").all(unitId),
+    db.prepare("SELECT job_id,status,updated_at FROM archive_jobs WHERE unit_id=? AND job_kind='ocr' ORDER BY job_id").all(unitId)
+  ])).digest('hex')
+  const cache=automaticPlanCache.get(db)??new Map()
+  const previous=cache.get(unitId)
+  if(previous?.token===token && Date.now()-previous.time<60000)return previous.targets
+  const teachers = buildSchoolTeacherIndex(db, unitKey)
+  const targets:AutoTarget[]=[]
+  for (const batch of listArchiveBatches(db, unitId)) {
+    if (batch.publishStatus === 'recalled') continue
+    for (const page of listArchiveBatchPages(db, unitId, batch.batchId)) {
+      if (!page.runCount || page.needsOrientationReview || batch.pageYears?.[page.pageId]?.includes(0)) continue
+      const detail = getEnrichedArchivePageDetail(db, unitId, page.pageId, unitKey, teachers)
+      if (!isAutomaticPageReady(detail)) continue
+      const record = loadStoredHubPageRecord(db, unitId, page.pageId)
+      const latestRun = detail.runs.at(-1)?.runId
+      const rows = detail.rows.filter(r => r.runId === latestRun)
+      if (!rows.some(r => r.matchStatus === 'ready') && record?.status !== 'active') continue
+      const revision = archiveHubContentRevision(db, unitId, detail)
+      if (!record || record.status === 'revoked' || record.pendingRevokeUid || record.contentRevision !== revision) {
+        targets.push({ pageId: page.pageId, batchId: page.batchId, revision })
+      }
+    }
+  }
+  cache.set(unitId,{token,time:Date.now(),targets});automaticPlanCache.set(db,cache)
+  return targets
 }
 
 function decodeJpegBase64(raw: string): Buffer {
@@ -1138,6 +1191,18 @@ async function publishArchivePageToHubLocked(
   const teachers = buildSchoolTeacherIndex(db, unitKey)
   const detail = getEnrichedArchivePageDetail(db, unitId, input.pageId, unitKey, teachers)
   const batchMeta = getArchiveBatchMetadata(db, unitId, input.batchId)
+  if (detail.page.batchId !== input.batchId) throw new Error('档案页与批次不一致，请刷新')
+  const contentRevision = archiveHubContentRevision(db, unitId, detail)
+  if (input.expectedRevision && input.expectedRevision !== contentRevision) throw new Error('档案已修改，等待自动重试')
+  if (input.expectedRevision) {
+    const batch = listArchiveBatches(db, unitId).find(b=>b.batchId===input.batchId)
+    const published = loadStoredHubPageRecord(db, unitId, input.pageId)
+    if (batch?.publishStatus==='recalled' || !isAutomaticPageReady(detail) ||
+        batch?.pageYears?.[input.pageId]?.includes(0) ||
+        (published?.status==='active' && !published.pendingRevokeUid && published.contentRevision===contentRevision)) {
+      throw new Error('本页已同步或仍有待确认问题，不自动发布')
+    }
+  }
 
   if (!detail.layoutMeta || detail.layoutMeta.bands.length === 0) {
     return {
@@ -1163,6 +1228,24 @@ async function publishArchivePageToHubLocked(
   const { maskLayout, rows, unmappedNames } = buildHubMaskAndRows(detail, width, height, roster, identityByHash)
 
   if (rows.length === 0) {
+    if (input.expectedRevision && unmappedNames.length === 0) {
+      const previous = loadStoredHubPageRecord(db, unitId, input.pageId)
+      const currentRows = detail.rows.filter(r => r.runId === detail.runs.at(-1)?.runId)
+      if (previous?.status === 'active' && previous.schoolUid === ctx.schoolUid &&
+          currentRows.every(r => r.matchStatus !== 'ready') &&
+          currentRows.some(r => r.matchStatus === 'voided' || r.matchStatus === 'local_only')) {
+        if(previous.pendingRevokeUid){
+          await revokeRemote(ctx,previous.pendingRevokeUid,'客户端更新了新版查验图',options)
+          previous.pendingRevokeUid=undefined;persistHubPageRecord(db,unitId,previous,actor)
+        }
+        await revokeRemote(ctx, previous.remotePageUid, '本页有效记录已由经办人全部作废或仅本地留档', options)
+        persistHubPageRecord(db, unitId, { ...previous, status: 'revoked', contentRevision,
+          syncedAt: new Date((options.now ?? Date.now)()).toISOString() }, actor)
+        return { pageId: input.pageId, pageNo: detail.page.pageNo, action: 'updated',
+          remotePageUid: null, uploadedImage: false, mappedRowCount: 0, unmappedNames: [],
+          message: '已自动更新：本页不再公开' }
+      }
+    }
     return {
       pageId: input.pageId,
       pageNo: detail.page.pageNo,
@@ -1207,6 +1290,7 @@ async function publishArchivePageToHubLocked(
     const record: StoredHubPageRecord = {
       batchId: input.batchId, pageId: input.pageId, schoolUid: ctx.schoolUid, remotePageUid,
       cloudSha256, objectKey, status: 'active', syncedAt: new Date((options.now ?? Date.now)()).toISOString(),
+      contentRevision: unmappedNames.length ? undefined : contentRevision,
       pendingRevokeUid: prevRecord?.status === 'active' && prevRecord.remotePageUid !== remotePageUid
         ? prevRecord.remotePageUid : undefined
     }
@@ -1242,7 +1326,7 @@ async function publishArchivePageToHubLocked(
       persistHubPageRecord(
         db,
         unitId,
-        { ...prevRecord, syncedAt: new Date((options.now ?? Date.now)()).toISOString() },
+        { ...prevRecord, contentRevision: unmappedNames.length ? undefined : contentRevision, syncedAt: new Date((options.now ?? Date.now)()).toISOString() },
         actor
       )
       return {

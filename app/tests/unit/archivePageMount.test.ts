@@ -180,8 +180,9 @@ describe('ArchivePage.vue 挂载防白屏回归', () => {
       await vi.waitFor(() => expect(state).toHaveBeenCalledTimes(1))
       await vi.waitFor(() => expect(api.getRosterTable).toHaveBeenCalledTimes(1))
       expect(api.viewOriginal).not.toHaveBeenCalled()
-      await click('问题汇总')
+      await click('待办中心')
       expect(api.viewOriginal).not.toHaveBeenCalled()
+      await vi.waitFor(()=>expect(findNode(root,n=>Boolean(n.props.onRowClick))).toBeDefined())
       const table = findNode(root, (n) => Boolean(n.props.onRowClick))!
       expect(table).toBeDefined()
       ;(table.props.onRowClick as (row: unknown) => void)(issue)
@@ -199,7 +200,7 @@ describe('ArchivePage.vue 挂载防白屏回归', () => {
       expect(fix).toHaveBeenCalledWith({
         pageId: 'p2', rowId: 'r2', runId: 'run2', reviewedCells: ['1', '模拟甲', '120']
       })
-      expect(collectText(root)).toContain('当前批次无异常问题')
+      expect(collectText(root)).toContain('暂无待处理问题')
     } finally {
       app.unmount()
     }
@@ -245,15 +246,15 @@ describe('ArchivePage.vue 挂载防白屏回归', () => {
     app.mount(root)
     try {
       await vi.waitFor(()=>expect(api.getRosterTable).toHaveBeenCalled())
-      await click('问题汇总')
-      await vi.waitFor(()=>expect(collectText(root)).toContain('年份待确认 (1)'))
+      await click('待办中心')
+      await vi.waitFor(()=>expect(collectText(root)).toContain('1 年份待确认'))
       await openIssue('year_unconfirmed')
       await click('改整页年份')
       const input=findNode(root,n=>n.type==='el-input-number'&&n.props.min===1990&&!!n.props['onUpdate:modelValue'])!
       ;(input.props['onUpdate:modelValue'] as (v:number)=>void)(2021)
       await click('确认整页归属')
       expect(update).toHaveBeenCalledWith({pageId:'p2',archiveYear:2021})
-      await vi.waitFor(()=>expect(collectText(root)).toContain('年份待确认 (0)'))
+      await vi.waitFor(()=>expect(collectText(root)).toContain('0 年份待确认'))
       expect(collectText(root)).not.toContain('原图对照')
       await openIssue('unmatched')
       await click('重新识别整页')
@@ -263,9 +264,45 @@ describe('ArchivePage.vue 挂载防白屏回归', () => {
       await openIssue('unmatched')
       await click('重新匹配整页人员')
       await vi.waitFor(()=>expect(rematch).toHaveBeenCalledWith('p2'))
-      await vi.waitFor(()=>expect(collectText(root)).toContain('当前批次无异常问题'))
+      await vi.waitFor(()=>expect(collectText(root)).toContain('暂无待处理问题'))
       expect(collectText(root)).not.toContain('原图对照')
     } finally {app.unmount()}
+  })
+
+  it('待办中心跨批次批量重配，勾选多条同一图片问题只执行一次', async()=>{
+    const issue=(pageId:string,rowId:string)=>({kind:'unmatched',pageId,pageNo:1,rowId,runId:'run',rowIndex:0,name:'模拟',note:'未匹配'})
+    let a=[issue('page-a','r1'),issue('page-a','r2')],b=[issue('page-b','r3')]
+    const match=vi.fn(async(pageId:string)=>{if(pageId==='page-a')a=[];else b=[];return {readyCount:1,unmatchedCount:0}})
+    const api={
+      getOverview:async()=>({unit:{unitId:'u1'},stats:{}}),
+      listBatches:async()=>[{batchId:'a',archiveYear:2026,pageCount:1,recognizedPageCount:1,pageYears:{'page-a':[2026]}},{batchId:'b',archiveYear:2025,pageCount:1,recognizedPageCount:1,pageYears:{'page-b':[2025]}}],
+      getWatcherStatus:async()=>({processingCount:0,recentLogs:[]}),getOcrStatus:async()=>({available:true}),listTeachers:async()=>[],getHubStatus:async()=>null,
+      getRosterTable:async()=>null,listPages:async(batchId:string)=>[{pageId:'page-'+batchId,batchId,pageNo:1,runCount:1}],
+      getBatchPublishState:async(batchId:string)=>({batchId,status:'draft',issues:batchId==='a'?a:b}),
+      autoMatchPage:match
+    }
+    vi.stubGlobal('window',{salaryApi:{payrollArchive:api},localStorage:{getItem:()=>null},setInterval:()=>1,clearInterval:vi.fn()})
+    const root=makeNode('root'),app=renderer.createApp(compileArchivePage(),{active:true,permissions:['archive.view','archive.review']})
+    app.component('el-dialog',{setup(_, {attrs,slots}){return()=>attrs.modelValue?Vue.h('section',[slots.default?.(),slots.footer?.()]):null}})
+    app.component('el-table-column',{render:()=>null});app.config.warnHandler=()=>{}
+    const click=async(label:string)=>{
+      const node=findNode(root,n=>!!n.props.onClick&&collectText(n).trim().startsWith(label))
+      expect(node,label).toBeDefined();await(node!.props.onClick as()=>Promise<void>)();await Vue.nextTick()
+    }
+    app.mount(root)
+    try{
+      await click('待办中心')
+      await vi.waitFor(()=>expect(findNode(root,n=>!!n.props.onSelectionChange)).toBeDefined())
+      const toggle=findNode(root,n=>!!n.props['onUpdate:modelValue']&&collectText(n).includes('按图片按问题'))!
+      ;(toggle.props['onUpdate:modelValue'] as (v:string)=>void)('issues')
+      await Vue.nextTick()
+      const table=findNode(root,n=>!!n.props.onSelectionChange)!
+      await vi.waitFor(()=>expect((table.props.data as unknown[]).length).toBe(3))
+      ;(table.props.onSelectionChange as (rows:unknown[])=>void)(table.props.data as unknown[])
+      await Vue.nextTick();await click('批量重新匹配')
+      await vi.waitFor(()=>expect(match.mock.calls.map(c=>c[0]).sort()).toEqual(['page-a','page-b']))
+      await vi.waitFor(()=>expect(collectText(root)).toContain('暂无待处理问题'))
+    }finally{app.unmount()}
   })
 
   it('中台请求未完成时先显示本地名册，初始读取只一轮且不预拉原图', async () => {
@@ -383,8 +420,8 @@ describe('ArchivePage.vue 挂载防白屏回归', () => {
     app.mount(root)
     const click = (text:string) => (findNode(root,n=>!!n.props.onClick && collectText(n).includes(text))!.props.onClick as ()=>Promise<void>)()
     try {
-      await vi.waitFor(()=>expect(findNode(root,n=>!!n.props['onUpdate:modelValue'] && collectText(n).includes('逐页原图核对'))).toBeDefined())
-      const group = findNode(root,n=>!!n.props['onUpdate:modelValue'] && collectText(n).includes('逐页原图核对'))!
+      await vi.waitFor(()=>expect(findNode(root,n=>!!n.props['onUpdate:modelValue'] && collectText(n).includes('原件'))).toBeDefined())
+      const group = findNode(root,n=>!!n.props['onUpdate:modelValue'] && collectText(n).includes('原件'))!
       ;(group.props['onUpdate:modelValue'] as (v:string)=>void)('pages')
       await vi.waitFor(()=>expect(collectText(root)).toContain('跳过查无此人'))
       const op = click('跳过查无此人')
@@ -431,8 +468,8 @@ describe('ArchivePage.vue 挂载防白屏回归', () => {
     app.mount(root)
     try {
       await vi.waitFor(()=>expect(api.getBatchPublishState).toHaveBeenCalled())
-      expect(collectText(root)).toContain('按导入批次筛选')
-      const group=findNode(root,n=>!!n.props['onUpdate:modelValue']&&collectText(n).includes('逐页原图核对'))!
+      expect(collectText(root)).not.toContain('按导入批次筛选')
+      const group=findNode(root,n=>!!n.props['onUpdate:modelValue']&&collectText(n).includes('原件'))!
       ;(group.props['onUpdate:modelValue'] as (v:string)=>void)('pages')
       await vi.waitFor(()=>expect(collectText(root)).toContain('归属年份：年份待确认'))
       expect(collectText(root)).toContain('重新识别')
@@ -478,7 +515,7 @@ describe('ArchivePage.vue 挂载防白屏回归', () => {
     app.mount(root)
     try {
       await vi.waitFor(() => expect(api.getBatchPublishState).toHaveBeenCalledTimes(1))
-      const group = findNode(root, n => Boolean(n.props['onUpdate:modelValue']) && collectText(n).includes('逐页原图核对'))
+      const group = findNode(root, n => Boolean(n.props['onUpdate:modelValue']) && collectText(n).includes('原件'))
       expect(group).toBeDefined()
       ;(group!.props['onUpdate:modelValue'] as (val: string) => void)('pages')
       await vi.waitFor(() => expect(api.viewOriginal).toHaveBeenCalledWith('file-p1'))

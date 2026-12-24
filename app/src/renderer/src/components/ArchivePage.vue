@@ -75,12 +75,14 @@ const rosterTable = ref<ArchiveRosterTableResult | null>(null)
 const rosterExportResult = ref<ArchiveRosterExportResult | null>(null)
 
 // 点击人员行悬浮显示原图工资信息切片
-type ArchiveUiIssue = Omit<ArchiveBatchIssueItem, "kind"> & { kind: ArchiveBatchIssueKind | "year_unconfirmed" }
+type ArchiveUiIssue = Omit<ArchiveBatchIssueItem, "kind"> & { kind: ArchiveBatchIssueKind | "year_unconfirmed" | "sync_failed"; batchId?: string }
 type SlicePreviewState = {
   issue?: ArchiveUiIssue
   visible: boolean
   loading: boolean
   showFullPage: boolean
+  maskedUrl?: string
+  showMask?: boolean
   error: string
   sliceUrl: string
   fullPageUrl: string
@@ -476,6 +478,7 @@ function switchArchiveViewMode(mode: 'roster' | 'pages'): void {
     }
     void loadRosterTable()
   } else if (batches.value.length > 0) {
+    void loadLibraryPages()
     const first = currentBatchSummary.value ?? pendingBatches.value[0] ?? batches.value[0]
     if (first) void loadBatch(first.batchId)
   }
@@ -485,7 +488,116 @@ function fmtRosterNum(v: number | null | undefined): string {
   if (v === null || v === undefined || !Number.isFinite(v)) return '--'
   return Number.isInteger(v) ? String(v) : v.toFixed(2)
 }
-const issueFilter = ref<'all' | 'duplicate_name' | 'suspected_void' | 'unmatched' | 'other' | 'year_unconfirmed'>('all')
+const issueFilter = ref<'all' | 'duplicate_name' | 'suspected_void' | 'unmatched' | 'other' | 'year_unconfirmed' | 'sync_failed'>('all')
+const issueYear = ref<'all' | number>('all')
+const issueChangeType = ref<'all' | ArchiveBatchChangeType>('all')
+const issueKeyword = ref('')
+const globalIssues = ref<ArchiveUiIssue[]>([])
+const globalIssuesLoading = ref(false)
+const globalIssuePages=ref<Record<string,ArchivePageSummary>>({})
+const issueGroupMode=ref<"pages"|"issues">("pages")
+const issueSelected = ref<ArchiveUiIssue[]>([])
+const syncFailures = ref<Record<string,{batchId:string; note:string; pageNo:number}>>({})
+const autoBackupStatus = ref<'waiting'|'saved'|'failed'>('waiting')
+const autoBackupError = ref('')
+const autoSyncStatus = ref<'waiting'|'syncing'|'synced'|'failed'|'paused'>('waiting')
+let globalIssuesRequest = 0
+const allIssueRows = computed<ArchiveUiIssue[]>(() => [
+  ...globalIssues.value, ...Object.entries(syncFailures.value).map(([pageId,r])=>({
+    ...r,pageId,kind:'sync_failed' as const,name:'自动同步',changeSummary:''
+  }))
+])
+const globalIssuePageCount = computed(()=>new Set(allIssueRows.value.map(i=>i.pageId)).size)
+const selectedIssuePages = computed(()=>Array.from(new Map(issueSelected.value.map(i=>[i.pageId,i])).values()))
+const selectedIssueCount=computed(()=>issueGroupMode.value==='issues'?issueSelected.value.length:visibleGlobalIssues.value.filter(i=>selectedIssuePages.value.some(p=>p.pageId===i.pageId)).length)
+const visibleGlobalIssues = computed(()=>allIssueRows.value.filter(i=>{
+  const batch=batches.value.find(b=>b.batchId===i.batchId)
+  if(issueYear.value !== 'all' && !(batch?.pageYears?.[i.pageId] ?? [batch?.archiveYear]).includes(issueYear.value)) return false
+  if(issueChangeType.value !== 'all' && (batch?.pageTypes?.[i.pageId] || batch?.changeType)!==issueChangeType.value) return false
+  if(issueKeyword.value.trim() && ![i.name,i.pageId,i.note,String(i.pageNo)].some(v=>v.includes(issueKeyword.value.trim()))) return false
+  return issueFilter.value==='all' || (issueFilter.value==='other' ? ['unknown_layout','unprocessed_page'].includes(i.kind) : i.kind===issueFilter.value)
+}))
+const displayGlobalIssues=computed(()=>{
+  if(issueGroupMode.value==='issues')return visibleGlobalIssues.value
+  const groups=new Map<string,ArchiveUiIssue>()
+  for(const item of visibleGlobalIssues.value)if(!groups.has(item.pageId) || item.kind==="year_unconfirmed")groups.set(item.pageId,item)
+  return Array.from(groups.values())
+})
+function issueCountForPage(id:string){return visibleGlobalIssues.value.filter(i=>i.pageId===id).length}
+watch([issueYear,issueChangeType,issueFilter,issueKeyword,issueGroupMode],()=>{issueSelected.value=[]})
+function issueTotal(kind:string) { return allIssueRows.value.filter(i=>kind==='other' ? ['unknown_layout','unprocessed_page'].includes(i.kind) : i.kind===kind).length }
+async function loadGlobalIssues(reuseSelected=false):Promise<void>{
+  if(!hasPerm('archive.view')) return
+  const req=++globalIssuesRequest, scope=archiveScope
+  globalIssuesLoading.value=true
+  const current=()=>req===globalIssuesRequest && scope===archiveScope && hasPerm('archive.view')
+  try{
+    const list=batches.value.slice()
+    const result:ArchiveUiIssue[]=[]
+    const index:Record<string,ArchivePageSummary>={}
+    for(const b of list){
+      const [state,batchPages]=reuseSelected && selectedBatchId.value===b.batchId && batchPublishState.value
+        ? [batchPublishState.value,pages.value] : await Promise.all([
+        window.salaryApi.payrollArchive.getBatchPublishState(b.batchId),window.salaryApi.payrollArchive.listPages(b.batchId)
+      ])
+      if(!current()) return
+      for(const p of batchPages)index[p.pageId]=p
+      result.push(...state.issues.map(i=>({...i,batchId:b.batchId})))
+      for(const page of batchPages) {
+        if(page.runCount>0 && b.pageYears?.[page.pageId]?.includes(0)) result.push({
+          batchId:b.batchId,pageId:page.pageId,pageNo:page.pageNo,kind:'year_unconfirmed',
+          name:'整张图片',changeSummary:'',note:'归属年份待确认'
+        })
+      }
+    }
+    if(current()){globalIssues.value=result;globalIssuePages.value=index;issueSelected.value=[]}
+  }catch(err){ if(current()) ElMessage.warning('待办刷新失败：'+(err instanceof Error?err.message:String(err))) }
+  finally{if(req===globalIssuesRequest)globalIssuesLoading.value=false}
+}
+async function ensureIssueBatch(issue:ArchiveUiIssue):Promise<boolean>{
+  if(!props.active || activeTab.value!=='issues' || !hasPerm('archive.view')) return false
+  const scope=archiveScope,batch=issue.batchId || selectedBatchId.value
+  if(batch && batch!==selectedBatchId.value) await loadBatch(batch)
+  return scope===archiveScope && props.active && activeTab.value==='issues' && selectedBatchId.value===batch
+}
+async function bulkIssuePages(kind:'ocr'|'match'|'year'){
+  const selected=selectedIssuePages.value.slice(),scope=archiveScope
+  if(!selected.length || issueActionBusy.value || ocrRunning.value || batchOcrRunning.value) return
+  const allowed=()=>props.active && activeTab.value==='issues' && archiveScope===scope &&
+    (kind==='ocr'?canCollect.value:canReview.value)
+  if(!allowed())return
+  let year:number|undefined
+  try{
+    if(kind==='year'){
+      const result=await ElMessageBox.prompt('将修改选中的 '+selected.length+' 张整页图片归属年份，不修改实际工资及起薪日期。','批量修改归属年份',{
+        inputPattern:/^(19[9][0-9]|20[0-9]{2})$/,inputErrorMessage:'请输入 1990 至 2099 年份',inputValue:String(new Date().getFullYear())
+      })
+      year=Number(result.value)
+    }else if(kind==='ocr'){
+      await ElMessageBox.confirm('重新识别选中的 '+selected.length+' 张图片？旧识别及人工复核记录保留，新结果重新匹配。','批量重新识别',{type:'warning'})
+    }
+  }catch{return}
+  if(!allowed())return
+  issueActionBusy.value=true
+  let completed=0,failed=0
+  try {
+    for(const item of selected){
+      if(!allowed())break
+      batchMatchProgress.value='正在处理 '+(completed+failed+1)+' / '+selected.length+' 张'
+      try{
+        if(kind==='ocr') await window.salaryApi.payrollArchive.runPageOcr(item.pageId)
+        else if(kind==='match') await window.salaryApi.payrollArchive.autoMatchPage(item.pageId)
+        else await window.salaryApi.payrollArchive.updatePageYear({pageId:item.pageId,archiveYear:year!})
+        invalidateRowPreview(item.pageId);completed++
+      }catch{failed++}
+    }
+    if(allowed()){
+      ElMessage[failed?'warning':'success']('处理完成：'+completed+' 张成功，'+failed+' 张失败；已保存内容自动同步')
+      await refreshAll()
+    }
+  }finally{issueActionBusy.value=false;batchMatchProgress.value='';scheduleAutomaticArchiveCycle()}
+}
+
 const batchDirtySincePublish = ref(false)
 const issueActionBusy = ref(false)
 const showNonMainRows = ref(false)
@@ -700,6 +812,8 @@ async function savePageYear(reset = false): Promise<void> {
     if (target.batchId === selectedBatchId.value) selectedYearFilter.value = 'all'
     ElMessage.success(reset ? '已恢复自动归属' : '整张图片及人员档案已归属 ' + target.year + ' 年')
     await refreshAll()
+    if(activeTab.value==='person')await searchPersonArchiveAction()
+    scheduleAutomaticArchiveCycle()
     if (target.batchId === selectedBatchId.value) markEditedIfPublished()
   } catch (error) {
     ElMessage.error(error instanceof Error ? error.message : String(error))
@@ -750,9 +864,7 @@ async function saveBatchMetaDialog(): Promise<void> {
 }
 
 watch(activeTab, tab => {
-  if (tab === 'issues' && batches.value.length) {
-    void loadBatch((currentBatchSummary.value ?? pendingBatches.value[0] ?? batches.value[0]).batchId)
-  }
+  if (tab === 'issues') void loadGlobalIssues()
 })
 watch([rosterYear,rosterChangeType,rosterBatchId,rosterKeyword],()=>{ rosterPage.value=1 }, { flush: 'sync' })
 watch(selectedYearFilter, (year) => {
@@ -768,6 +880,34 @@ watch(selectedYearFilter, (year) => {
 })
 const batchPublishState = ref<ArchiveBatchPublishState | null>(null)
 const pages = ref<ArchivePageSummary[]>([])
+const libraryPages=ref<ArchivePageSummary[]>([])
+const libraryYear=ref<'all'|number>('all')
+const libraryType=ref<'all'|ArchiveBatchChangeType>('all')
+const libraryPageLoading=ref(false)
+let libraryRequest=0
+const libraryFiltered=computed(()=>libraryPages.value.filter(p=>{
+  const b=batches.value.find(i=>i.batchId===p.batchId)
+  return (libraryYear.value==='all' || (b?.pageYears?.[p.pageId]??[b?.archiveYear]).includes(libraryYear.value)) &&
+    (libraryType.value==='all' || (b?.pageTypes?.[p.pageId]||b?.changeType)===libraryType.value)
+}))
+async function loadLibraryPages(){
+  const scope=archiveScope,req=++libraryRequest
+  libraryPageLoading.value=true
+  try{
+    const result:ArchivePageSummary[]=[]
+    for(const batch of batches.value){result.push(...(await window.salaryApi.payrollArchive.listPages(batch.batchId)).map(p=>({...p,batchId:batch.batchId})))
+      if(scope!==archiveScope || req!==libraryRequest || !hasPerm('archive.view'))return}
+    libraryPages.value=result
+  }finally{if(req===libraryRequest)libraryPageLoading.value=false}
+}
+async function openLibraryPage(p:ArchivePageSummary){
+  const scope=archiveScope
+  if(!hasPerm('archive.view') || !props.active)return
+  selectedYearFilter.value='all'
+  if(selectedBatchId.value!==p.batchId){selectedPageId.value=p.pageId;await loadBatch(p.batchId)}
+  else await loadPageDetail(p.pageId)
+  if(scope!==archiveScope)return
+}
 const visibleArchivePages = computed(() => {
   const selected = selectedYearFilter.value
   const byPage = currentBatchSummary.value?.pageYears
@@ -782,6 +922,7 @@ const teachers = ref<ArchiveTeacherCandidate[]>([])
 const importBatchId = ref(`${new Date().toISOString().slice(0, 10)} 自动采集`)
 const isDraggingFiles = ref(false)
 const lastImportResult = ref<ArchiveBatchImportResult | null>(null)
+const importProgressVisible=ref(false)
 const batchOcrRunning = ref(false)
 const lastBatchOcrResult = ref<ArchiveBatchOcrResult | null>(null)
 const batchMatching = ref(false)
@@ -807,6 +948,7 @@ function onExternalAutoUploadSettingChanged(event: Event): void {
   const custom = event as CustomEvent<boolean>
   if (typeof custom.detail === 'boolean' && autoUploadAfterOcr.value !== custom.detail) {
     autoUploadAfterOcr.value = custom.detail
+    scheduleAutomaticArchiveCycle()
   }
 }
 
@@ -830,6 +972,8 @@ const hasPendingRotation = computed(() => Boolean(originalPreview.value) && prev
 const fixDialogVisible = ref(false)
 const fixTargetRow = ref<ArchiveRowDetail | null>(null)
 const fixPageId = ref('')
+const fixBatchId = ref('')
+const fixScope = ref(0)
 const fixHeadings = ref<string[]>([])
 const fixNameIndex = ref(-1)
 const fixCells = ref<string[]>([])
@@ -849,6 +993,7 @@ const historyMatchReport = ref<ArchivePersonHistoryMatchReport | null>(null)
 // Tab 2: 原件与离线备份
 const auditSummary = ref<ArchiveAuditSummary | null>(null)
 const backupBusy = ref(false)
+const advancedArchiveVisible=ref(false)
 
 let pollTimer: number | null = null
 
@@ -900,6 +1045,7 @@ function conciseRowNote(row: ArchiveRowDetail): string {
 }
 
 function handleBatchCommand(command: string): void {
+  if(command==='resume'){void confirmPublishBatch();return}
   if (command === 'batch-ocr') void runBatchOcr(true)
   else if (command === 'batch-match') void autoMatchEntireBatch()
   else if (command === 'export-pkg') void exportPublishPackage()
@@ -936,6 +1082,7 @@ const filteredBatchIssues = computed<ArchiveUiIssue[]>(() => {
 
 function issueKindBadge(kind: ArchiveUiIssue['kind']): { label: string; type: 'danger' | 'warning' | 'info' } {
   switch (kind) {
+    case 'sync_failed': return { label: '同步失败', type: 'danger' }
     case 'year_unconfirmed':
       return { label: '年份待确认', type: 'warning' }
     case 'duplicate_name':
@@ -952,6 +1099,7 @@ function issueKindBadge(kind: ArchiveUiIssue['kind']): { label: string; type: 'd
 }
 
 function markEditedIfPublished(): void {
+  scheduleAutomaticArchiveCycle()
   if (batchPublishState.value?.status === 'published') {
     batchDirtySincePublish.value = true
   }
@@ -1111,6 +1259,14 @@ async function renderWhitelistMaskCanvas(): Promise<void> {
     const img = await loadImage(srcUrl)
     if (scope !== archiveScope || request !== pageRequest || !canViewOriginal.value ||
         maskCanvasRef.value !== canvas || orientedOriginalUrl.value !== srcUrl || maskLayout.value !== layout || activeRow.value !== row) return
+    drawArchiveMask(canvas,img,layout,row, currentRunRows.value)
+  } catch (error) {
+    maskPreviewError.value = error instanceof Error ? error.message : String(error)
+  }
+}
+
+function drawArchiveMask(canvas:HTMLCanvasElement,img:HTMLImageElement,layout:ArchivePageWhitelistMaskLayout,
+  row:ArchiveRowDetail|null,rows:ArchiveRowDetail[]):void{
     const imgW = img.naturalWidth || layout.width
     const imgH = img.naturalHeight || layout.height
     if (imgW <= 0 || imgH <= 0) return
@@ -1150,7 +1306,7 @@ async function renderWhitelistMaskCanvas(): Promise<void> {
       const targetPersonId = row.activeBinding?.personId
       const targetTeacherKey = row.matchedTeacher?.key
       if (targetPersonId || targetTeacherKey) {
-        for (const candidate of currentRunRows.value) {
+        for (const candidate of rows) {
           if (candidate.matchStatus === 'voided' || candidate.matchStatus === 'local_only') continue
           const samePerson =
             (targetPersonId && candidate.activeBinding?.personId === targetPersonId) ||
@@ -1193,9 +1349,20 @@ async function renderWhitelistMaskCanvas(): Promise<void> {
       }
     }
     ctx.restore()
-  } catch (error) {
-    maskPreviewError.value = error instanceof Error ? error.message : String(error)
-  }
+}
+async function showSliceTeacherMask(){
+  const preview=slicePreview.value,scope=archiveScope
+  if(!canViewOriginal.value || !preview.visible || !preview.rowId || !preview.fullPageUrl)return
+  try{
+    const {detail,layout}=await pageWithLayout(preview.pageId)
+    const row=detail.rows.find(r=>r.rowId===preview.rowId && r.runId===detail.runs.at(-1)?.runId)
+    if(!row || !layout)return ElMessage.warning('本页尚无可用遮罩坐标')
+    const image=await loadImage(preview.fullPageUrl)
+    if(scope!==archiveScope || !canViewOriginal.value || slicePreview.value!==preview || !preview.visible)return
+    const canvas=document.createElement('canvas')
+    drawArchiveMask(canvas,image,layout,row,detail.rows.filter(r=>r.runId===row.runId))
+    preview.maskedUrl=canvas.toDataURL('image/png');preview.showMask=true
+  }catch(err){ElMessage.warning(err instanceof Error?err.message:String(err))}
 }
 
 function refreshHubStatusInBackground(): void {
@@ -1248,6 +1415,8 @@ function clearArchiveSensitiveState(): void {
   hubStatus.value = null
   overview.value = null
   batches.value = []
+  libraryPages.value=[];libraryRequest++
+  globalIssues.value = []; globalIssuePages.value={}; issueSelected.value = []; syncFailures.value = {}; retryAfter.clear(); globalIssuesRequest++
   teachers.value = []
   clearSelectedBatch()
 }
@@ -1303,6 +1472,9 @@ async function refreshAll(): Promise<void> {
       clearSelectedBatch()
     }
     await Promise.all([roster, auxiliary])
+    if (activeTab.value === 'issues' && current()) await loadGlobalIssues(true)
+    else if(props.active && current())void loadGlobalIssues(true)
+    if(activeTab.value==='workspace' && archiveViewMode.value==='pages' && current())await loadLibraryPages()
   } catch (error) {
     if (current()) ElMessage.error(error instanceof Error ? error.message : String(error))
   } finally {
@@ -1336,28 +1508,7 @@ async function refreshWatcherOnly(): Promise<void> {
         await refreshAll()
         if (scope !== archiveScope || !hasPerm('archive.view')) return
       }
-      if (autoUploadAfterOcr.value && !publishBusy.value && !autoUploading.value && !ocrRunning.value && !batchOcrRunning.value) {
-        if (archiveViewMode.value === 'pages' && selectedBatchId.value) {
-          const newlyRecognizedIds = pages.value
-            .filter((p) => p.runCount > 0 && !prevRecognizedIds.has(p.pageId))
-            .map((p) => p.pageId)
-          if (newlyRecognizedIds.length > 0) {
-            void autoUploadRecognizedPages(newlyRecognizedIds, selectedBatchId.value)
-          }
-        } else {
-          for (const b of batches.value) {
-            const prevRec = prevBatchRecMap.get(b.batchId) ?? 0
-            if (b.recognizedPageCount > prevRec) {
-              const batchPages = await window.salaryApi.payrollArchive.listPages(b.batchId)
-              if (scope !== archiveScope || !hasPerm('archive.view')) return
-              const readyIds = batchPages.filter((p) => p.runCount > 0).map((p) => p.pageId)
-              if (readyIds.length > 0) {
-                void autoUploadRecognizedPages(readyIds, b.batchId)
-              }
-            }
-          }
-        }
-      }
+      scheduleAutomaticArchiveCycle()
     }
   } catch {
     // 后台轮询静默忽略
@@ -1388,6 +1539,14 @@ async function loadBatch(batchId: string): Promise<void> {
   pages.value = pageList
   const shown = visibleArchivePages.value
   batchPublishState.value = pubState
+  if(activeTab.value==='issues'){
+    for(const p of pageList)globalIssuePages.value[p.pageId]=p
+    const years=batches.value.find(b=>b.batchId===batchId)?.pageYears
+    globalIssues.value=[...globalIssues.value.filter(i=>i.batchId!==batchId),...pubState.issues.map(i=>({...i,batchId})),
+      ...pageList.filter(p=>p.runCount>0 && years?.[p.pageId]?.includes(0)).map(p=>({
+        batchId,pageId:p.pageId,pageNo:p.pageNo,kind:'year_unconfirmed' as const,name:'整张图片',changeSummary:'',note:'归属年份待确认'
+      }))]
+  }
 
   const pageId = shown.some(p => p.pageId === selectedPageId.value) ? selectedPageId.value : shown[0]?.pageId ?? ''
   selectedPageId.value = pageId
@@ -1566,12 +1725,11 @@ async function pickAndImportFiles(): Promise<void> {
     const res = await window.salaryApi.payrollArchive.pickAndImport(batch)
     if ('cancelled' in res) return
     lastImportResult.value = res
+    importProgressVisible.value=true
     selectedBatchId.value = res.batchId
     ElMessage.success(`已入库 ${res.importedCount} 页，自动去重 ${res.deduplicatedCount} 页`)
     await refreshAll()
-    if (res.importedCount > 0 && ocrStatus.value?.available) {
-      await runBatchOcr(true)
-    }
+    scheduleAutomaticArchiveCycle()
   } catch (error) {
     ElMessage.error(error instanceof Error ? error.message : String(error))
   }
@@ -1605,6 +1763,7 @@ async function handleFileDrop(event: DragEvent): Promise<void> {
     }
     const res = await window.salaryApi.payrollArchive.dropImportImages({ batchId: batch, items })
     lastImportResult.value = res
+    importProgressVisible.value=true
     selectedBatchId.value = res.batchId
     ElMessage.success(
       `已入库 ${res.importedCount} 页（去重 ${res.deduplicatedCount} 页，失败 ${res.failedCount} 页），已自动排队识别与匹配`
@@ -1897,6 +2056,7 @@ async function confirmAssignFromDialog(teacher: ArchiveTeacherCandidate): Promis
 function openFixDialog(row: ArchiveRowDetail, detail = pageDetail.value, rename = false): void {
   if (!detail || !canReview.value) return
   fixPageId.value = detail.page.pageId
+  fixBatchId.value=detail.page.batchId;fixScope.value=archiveScope
   fixHeadings.value = detail.layoutMeta?.headings ?? []
   fixTargetRow.value = row
   fixCells.value = [...(row.latestRevision?.reviewedCells ?? row.rawCells)]
@@ -1905,6 +2065,48 @@ function openFixDialog(row: ArchiveRowDetail, detail = pageDetail.value, rename 
   const index = found >= 0 ? found : fixHeadings.value.findIndex((h) => h.replace(/\s/g, '').includes('姓名'))
   fixNameIndex.value = rename && index < fixCells.value.length ? index : -1
   fixDialogVisible.value = true
+}
+
+async function editArchiveRecord(source:{pageId:string;rowId:string}):Promise<void>{
+  if(!canReview.value)return
+  const scope=archiveScope,tab=activeTab.value
+  try{
+    const detail=await window.salaryApi.payrollArchive.getPageDetail(source.pageId)
+    if(scope!==archiveScope || !props.active || activeTab.value!==tab || !canReview.value)return
+    const row=detail.rows.find(r=>r.rowId===source.rowId && r.runId===detail.runs.at(-1)?.runId)
+    if(!row){ElMessage.warning('识别结果已更新，请重新查询');return}
+    closeSlicePreview();openFixDialog(row,detail)
+  }catch(err){ElMessage.error(err instanceof Error?err.message:String(err))}
+}
+async function rematchArchiveRecord(source:{pageId:string;batchId:string}):Promise<void>{
+  if(!canReview.value || issueActionBusy.value)return
+  const scope=archiveScope,tab=activeTab.value
+  issueActionBusy.value=true
+  try{
+    await window.salaryApi.payrollArchive.autoMatchPage(source.pageId)
+    invalidateRowPreview(source.pageId)
+    if(scope!==archiveScope || activeTab.value!==tab)return
+    closeSlicePreview();markEditedIfPublished()
+    if(tab==='person')await searchPersonArchiveAction();else await refreshAll()
+    ElMessage.success('重新匹配完成，保存后自动同步')
+  }catch(err){ElMessage.error(err instanceof Error?err.message:String(err))}
+  finally{issueActionBusy.value=false}
+}
+async function reOcrArchiveRecord(source:{pageId:string;batchId:string}){
+  if(!canCollect.value || !ocrStatus.value?.available || issueActionBusy.value)return
+  const scope=archiveScope,tab=activeTab.value
+  try{await ElMessageBox.confirm('重新识别整张图片会生成新版本，旧识别和人工复核记录仍保留。是否继续？','重新识别整页',{type:'warning'})}catch{return}
+  if(scope!==archiveScope || !props.active || activeTab.value!==tab || !canCollect.value)return
+  issueActionBusy.value=true
+  try{
+    await window.salaryApi.payrollArchive.runPageOcr(source.pageId)
+    invalidateRowPreview(source.pageId)
+    if(scope!==archiveScope || activeTab.value!==tab)return
+    closeSlicePreview();scheduleAutomaticArchiveCycle()
+    if(tab==='person')await searchPersonArchiveAction();else await refreshAll()
+    ElMessage.success('识别完成，需要核对的异常会进入待办中心')
+  }catch(err){ElMessage.error(err instanceof Error?err.message:String(err))}
+  finally{issueActionBusy.value=false}
 }
 
 function fixIssueForCell(colIndex: number) {
@@ -1926,7 +2128,10 @@ async function saveFixAndRematch(): Promise<void> {
     fixCells.value[fixNameIndex.value] = name
   }
   const targetPage = fixPageId.value
-  const target = captureReview()
+  const targetBatch = fixBatchId.value
+  const scope = fixScope.value
+  const tab = activeTab.value
+  const target = {pageId:targetPage,batchId:targetBatch,current:()=>scope===archiveScope && props.active && canReview.value && activeTab.value===tab && fixPageId.value===targetPage}
   if (!target.current()) return
   fixSaving.value = true
   try {
@@ -1938,9 +2143,12 @@ async function saveFixAndRematch(): Promise<void> {
     })
     invalidateRowPreview(targetPage)
     if (!target.current() || updated.page.pageId !== targetPage || fixPageId.value !== targetPage) return
-    if (target.pageId === targetPage) pageDetail.value = updated
+    if (selectedPageId.value === targetPage && selectedBatchId.value===targetBatch) pageDetail.value = updated
     fixDialogVisible.value = false
-    if (await refreshReviewedBatch(target)) ElMessage.success('已保存修正内容并重新自动匹配')
+    markEditedIfPublished()
+    if(tab==='person')await searchPersonArchiveAction()
+    else await refreshAll()
+    ElMessage.success('已保存修正内容，自动重新匹配并同步')
   } catch (error) {
     if (target.current()) ElMessage.error(error instanceof Error ? error.message : String(error))
   } finally {
@@ -2158,41 +2366,92 @@ async function syncCurrentBatchToHub(
   }
 }
 
-/** 新识别完成后自动静默上传就绪页到服务中台（仅含已就绪行，后续修改由用户点「更新发布」手动上传）。 */
-async function autoUploadRecognizedPages(pageIds: string[], explicitBatchId?: string): Promise<void> {
-  const targetBatchId = explicitBatchId || selectedBatchId.value
-  if (!targetBatchId || pageIds.length === 0 || autoUploading.value || publishBusy.value) return
-  autoUploading.value = true
-  try {
-    const res = await syncCurrentBatchToHub(pageIds, true, targetBatchId)
-    if (!res.synced) return
-    if (!res.failed && (res.created > 0 || res.updated > 0)) {
-      const latest = await window.salaryApi.payrollArchive.listPages(targetBatchId)
-      if (latest.some((p) => p.needsOrientationReview)) return
-      const pubState = await window.salaryApi.payrollArchive.publishBatch(targetBatchId)
-      if (targetBatchId === selectedBatchId.value) {
-        batchPublishState.value = pubState
-        batchDirtySincePublish.value = false
+/** 首次入库与人工修改统一持久化版本检查；即使不在档案页也会继续重试。 */
+let automaticTimer:number|undefined
+let automaticDelay:number|undefined
+let automaticRunning=false
+let lastBackupAttempt=0
+const retryAfter=new Map<string,number>()
+function scheduleAutomaticArchiveCycle(){
+  if(typeof window.setTimeout!=='function' || automaticDelay!==undefined) return
+  automaticDelay=window.setTimeout(()=>{automaticDelay=undefined;void runAutomaticArchiveCycle()},1200)
+}
+async function runAutomaticArchiveCycle():Promise<void>{
+  if(automaticRunning || !hasPerm('archive.view') || issueActionBusy.value || ocrRunning.value ||
+     batchOcrRunning.value || publishBusy.value || fixSaving.value || pageYearSaving.value) return
+  const api=window.salaryApi.payrollArchive
+  const scope=archiveScope, current=()=>scope===archiveScope && hasPerm('archive.view') && canReview.value &&
+    canViewOriginal.value && autoUploadAfterOcr.value
+  automaticRunning=true
+  try{
+    // 先独立保存本地完整档案。中台断网或长时间重试不阻塞本机备份。
+    if(scope===archiveScope && canExport.value && typeof api.runAutomaticBackup==='function' &&
+       Date.now()-lastBackupAttempt>=60000 && !issueActionBusy.value && !batchOcrRunning.value){
+      lastBackupAttempt=Date.now()
+      try{
+        const result=await api.runAutomaticBackup()
+        if(scope===archiveScope){autoBackupStatus.value=result.status==='empty'?'waiting':'saved';autoBackupError.value=''}
+      }catch(err){
+        if(scope===archiveScope){autoBackupStatus.value='failed';autoBackupError.value=err instanceof Error?err.message:String(err)}
       }
-      clearArchiveRuntimeWarning('工资档案 · 中台上传')
-      ElMessage.success(
-        `已自动上传 ${res.created + res.updated} 页到服务中台（后续修改完成后请点「更新发布」手动同步）`
-      )
-    } else if (res.failed > 0) {
-      pushArchiveRuntimeWarning(
-        '工资档案 · 中台上传',
-        `自动上传中台有 ${res.failed} 页失败：${res.errors[0] || '请检查网络连接'}，可点「更新发布」重试`
-      )
-      ElMessage.warning(`自动上传中台有 ${res.failed} 页失败：${res.errors[0] || ''}，稍后可点「更新发布」重试`)
     }
-  } catch (err) {
-    pushArchiveRuntimeWarning(
-      '工资档案 · 中台上传',
-      `自动上传服务中台失败：${err instanceof Error ? err.message : String(err)}`
-    )
-  } finally {
-    autoUploading.value = false
-  }
+    if(current() && typeof api.getAutomaticSyncTargets==='function'){
+      const targets=await api.getAutomaticSyncTargets()
+      if(!current())return
+      const ids=new Set(targets.map(t=>t.pageId))
+      for(const id of Object.keys(syncFailures.value)) if(!ids.has(id)) delete syncFailures.value[id]
+      if(targets.length){
+        const status=await api.getHubStatus(true).catch(()=>null)
+        if(!current())return
+        if(status)hubStatus.value=status
+        if(!status?.loggedIn || !status.platformEnabled || !status.schoolEnabled){
+          autoSyncStatus.value='failed'
+          for(const target of targets)syncFailures.value[target.pageId]={batchId:target.batchId,pageNo:0,note:'服务中台暂未连接或未开启档案查验，稍后自动重试'}
+        }else{
+          autoSyncStatus.value='syncing';autoUploading.value=true
+          try{
+            const batchesSynced=new Set<string>()
+            const todo=targets.filter(t=>(retryAfter.get(t.pageId)??0)<=Date.now()).slice(0,20)
+            for(const [index,target] of todo.entries()){
+              if(!current())break
+              hubSyncProgress.value=(index+1)+'/'+todo.length
+              let pageNo=0
+              try{
+                const detail=await api.getPageDetail(target.pageId);pageNo=detail.page.pageNo
+                if(!current() || detail.page.batchId!==target.batchId || !detail.layoutMeta || detail.orientationReview)continue
+                const p=detail.page
+                const compressed=await archiveJpegCache.encode({
+                  scope:scope+':'+(overview.value?.unit?.unitId??''),schoolUid:status.schoolUid,fileId:p.fileId,
+                  sha256:p.sha256,turn:detail.layoutMeta.turn,maxBytes:status.maxBytes||1048576
+                },known=>api.viewOriginal(p.fileId,known),renderOrientedCompressedJpeg,current)
+                if(!current())break
+                const result=await api.publishPageToHub({batchId:target.batchId,pageId:p.pageId,
+                  jpegBase64:compressed.jpegBase64,width:compressed.width,height:compressed.height,expectedRevision:target.revision})
+                if(!current())break
+                if(result.action==='skipped' || result.unmappedNames.length) throw new Error(result.message)
+                delete syncFailures.value[target.pageId];retryAfter.delete(target.pageId)
+                batchesSynced.add(target.batchId)
+              }catch(err){
+                if(!current())break
+                syncFailures.value[target.pageId]={batchId:target.batchId,pageNo,note:err instanceof Error?err.message:String(err)}
+                retryAfter.set(target.pageId,Date.now()+60000)
+              }
+            }
+            for(const batchId of batchesSynced){
+              if(!current())break
+              const state=await api.getBatchPublishState(batchId)
+              if(state.status==='draft') await api.publishBatch(batchId)
+            }
+          }finally{hubSyncProgress.value='';autoUploading.value=false}
+          autoSyncStatus.value=Object.keys(syncFailures.value).length?'failed':'synced'
+        }
+      }else autoSyncStatus.value='synced'
+    }else if(!autoUploadAfterOcr.value)autoSyncStatus.value='paused'
+  }catch(err){if(current()){autoSyncStatus.value='failed';pushArchiveRuntimeWarning('工资档案 · 自动同步',err instanceof Error?err.message:String(err))}}
+  finally{automaticRunning=false}
+}
+async function autoUploadRecognizedPages(_pageIds:string[], _explicitBatchId?:string):Promise<void>{
+  scheduleAutomaticArchiveCycle()
 }
 
 async function confirmPublishBatch(): Promise<void> {
@@ -2264,9 +2523,10 @@ async function confirmPublishBatch(): Promise<void> {
   }
 }
 
-function previewIssue(issue: ArchiveUiIssue): void {
+async function previewIssue(issue: ArchiveUiIssue): Promise<void> {
+  if(!await ensureIssueBatch(issue))return
   void openRowSlicePreview({
-    issue, batchId: selectedBatchId.value, batchTitle: batchPublishState.value?.title || selectedBatchId.value,
+    issue, batchId: issue.batchId || selectedBatchId.value, batchTitle: batchPublishState.value?.title || selectedBatchId.value,
     pageId: issue.pageId, pageNo: issue.pageNo, rowId: issue.rowId ?? '', name: issue.name
   })
 }
@@ -2276,7 +2536,7 @@ function canRenameIssue(issue: ArchiveUiIssue): boolean {
 }
 
 function issuePageRecognized(issue: ArchiveUiIssue): boolean {
-  return (pages.value.find(p => p.pageId === issue.pageId)?.runCount ?? 0) > 0
+  return (globalIssuePages.value[issue.pageId]?.runCount ?? pages.value.find(p => p.pageId === issue.pageId)?.runCount ?? 0) > 0
 }
 
 function captureIssuePageAction(issue: ArchiveUiIssue, permission: PermissionId) {
@@ -2294,7 +2554,8 @@ function closeProcessedIssuePreview(pageId: string): void {
   if (slicePreview.value.visible && slicePreview.value.issue && slicePreview.value.pageId === pageId) closeSlicePreview()
 }
 
-function editIssuePageYear(issue: ArchiveUiIssue): void {
+async function editIssuePageYear(issue: ArchiveUiIssue): Promise<void> {
+  if(!await ensureIssueBatch(issue))return
   const target = captureIssuePageAction(issue, 'archive.review')
   if (!target.valid() || issueActionBusy.value || pageYearSaving.value) return
   // 年份对话框自己持有明确的 pageId / batchId，不依赖工作台当前选页。
@@ -2303,6 +2564,7 @@ function editIssuePageYear(issue: ArchiveUiIssue): void {
 }
 
 async function renameIssue(issue: ArchiveUiIssue): Promise<void> {
+  if(!await ensureIssueBatch(issue)) return
   if (!canRenameIssue(issue) || issueActionBusy.value) return
   const batchId = selectedBatchId.value
   issueActionBusy.value = true
@@ -2326,6 +2588,7 @@ async function renameIssue(issue: ArchiveUiIssue): Promise<void> {
 }
 
 async function quickAssignIssueTeacher(issue: ArchiveUiIssue, teacherKey: string): Promise<void> {
+  if(!await ensureIssueBatch(issue)) return
   if (!issue.rowId || !issue.runId || !teacherKey) return
   const target = captureReview()
   if (!target.current() || issueActionBusy.value) return
@@ -2341,7 +2604,7 @@ async function quickAssignIssueTeacher(issue: ArchiveUiIssue, teacherKey: string
     if (!target.current()) return
     markEditedIfPublished()
     closeProcessedIssuePreview(issue.pageId)
-    ElMessage.success('已确认对应教师，修改后请点「更新发布」同步结果')
+    ElMessage.success('已确认对应教师，保存后自动同步')
     await loadBatch(target.batchId)
   } catch (error) {
     if (target.current()) ElMessage.error(error instanceof Error ? error.message : String(error))
@@ -2351,6 +2614,7 @@ async function quickAssignIssueTeacher(issue: ArchiveUiIssue, teacherKey: string
 }
 
 async function markIssueVoided(issue: ArchiveUiIssue): Promise<void> {
+  if(!await ensureIssueBatch(issue)) return
   if (!issue.rowId || !issue.runId) return
   const target = captureReview()
   if (!target.current() || issueActionBusy.value) return
@@ -2376,6 +2640,7 @@ async function markIssueVoided(issue: ArchiveUiIssue): Promise<void> {
 }
 
 async function dismissIssueSuspectedVoid(issue: ArchiveUiIssue): Promise<void> {
+  if(!await ensureIssueBatch(issue)) return
   if (!issue.rowId) return
   const target = captureReview()
   if (!target.current() || issueActionBusy.value) return
@@ -2399,6 +2664,7 @@ async function dismissIssueSuspectedVoid(issue: ArchiveUiIssue): Promise<void> {
 }
 
 async function skipIssueUnmatched(issue: ArchiveUiIssue): Promise<void> {
+  if(!await ensureIssueBatch(issue)) return
   if (!issue.rowId) return
   const target = captureReview()
   if (!target.current() || issueActionBusy.value) return
@@ -2450,6 +2716,7 @@ async function skipAllUnmatchedInBatch(): Promise<void> {
 }
 
 async function runOcrForIssuePage(issue: ArchiveUiIssue): Promise<void> {
+  if(!await ensureIssueBatch(issue)) return
   const target = captureIssuePageAction(issue, 'archive.collect')
   if (!target.valid() || issueActionBusy.value || batchOcrRunning.value || ocrRunning.value || !ocrStatus.value?.available) return
   if (issuePageRecognized(issue)) {
@@ -2477,6 +2744,7 @@ async function runOcrForIssuePage(issue: ArchiveUiIssue): Promise<void> {
 }
 
 async function rematchIssuePage(issue: ArchiveUiIssue): Promise<void> {
+  if(!await ensureIssueBatch(issue)) return
   const target = captureIssuePageAction(issue, 'archive.review')
   if (!target.valid() || !issuePageRecognized(issue) || issueActionBusy.value || batchOcrRunning.value || ocrRunning.value) return
   issueActionBusy.value = true
@@ -2627,10 +2895,10 @@ watch(
   () => props.active,
   (isActive) => {
     if (isActive) {
-      void refreshAll()
+      void refreshAll().then(()=>scheduleAutomaticArchiveCycle())
       if (!pollTimer) {
         pollTimer = window.setInterval(() => {
-          if (props.active && activeTab.value === 'workspace') {
+          if (props.active && (activeTab.value === 'workspace' || activeTab.value==='issues')) {
             void refreshWatcherOnly()
           }
         }, 4000)
@@ -2652,6 +2920,7 @@ watch(
 )
 
 onMounted(() => {
+  if(typeof window.setInterval==='function') { automaticTimer=window.setInterval(()=>void runAutomaticArchiveCycle(),30000) }
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
     window.addEventListener(ARCHIVE_AUTO_UPLOAD_EVENT, onExternalAutoUploadSettingChanged)
   }
@@ -2663,6 +2932,8 @@ watch([() => [...props.permissions].sort().join('|'), () => props.refreshKey], (
 })
 
 onBeforeUnmount(() => {
+  if(automaticTimer!==undefined)window.clearInterval(automaticTimer)
+  if(automaticDelay!==undefined)window.clearTimeout(automaticDelay)
   clearArchiveSensitiveState()
   if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
     window.removeEventListener(ARCHIVE_AUTO_UPLOAD_EVENT, onExternalAutoUploadSettingChanged)
@@ -2693,7 +2964,16 @@ onBeforeUnmount(() => {
             :class="{ active: activeTab === 'workspace' }"
             @click="openArchiveMainTab"
           >
-            工资档案
+            档案库
+          </button>
+          <button
+            type="button"
+            class="nav-pill"
+            :class="{ active: activeTab === 'issues' }"
+            @click="activeTab = 'issues'"
+          >
+            待办中心
+            <span v-if="globalIssuePageCount > 0" class="pill-count">{{ globalIssuePageCount }}</span>
           </button>
           <button
             type="button"
@@ -2702,23 +2982,6 @@ onBeforeUnmount(() => {
             @click="activeTab = 'person'"
           >
             按人查档
-          </button>
-          <button
-            type="button"
-            class="nav-pill"
-            :class="{ active: activeTab === 'issues' }"
-            @click="activeTab = 'issues'"
-          >
-            问题汇总
-            <span v-if="batchIssues.length > 0" class="pill-count">{{ batchIssues.length }}</span>
-          </button>
-          <button
-            type="button"
-            class="nav-pill"
-            :class="{ active: activeTab === 'backup' }"
-            @click="activeTab = 'backup'"
-          >
-            原件备份
           </button>
         </div>
       </div>
@@ -2730,8 +2993,8 @@ onBeforeUnmount(() => {
           size="small"
           @update:model-value="(val: string | number | boolean | undefined) => switchArchiveViewMode(val === 'pages' ? 'pages' : 'roster')"
         >
-          <el-radio-button value="roster">连续明细</el-radio-button>
-          <el-radio-button value="pages">逐页原图核对</el-radio-button>
+          <el-radio-button value="roster">电子花名册</el-radio-button>
+          <el-radio-button value="pages">原件</el-radio-button>
         </el-radio-group>
         <span v-if="watcherStatus && watcherStatus.processingCount > 0" class="watcher-busy">
           正在识别 {{ watcherStatus.processingCount }} 项…
@@ -2739,213 +3002,47 @@ onBeforeUnmount(() => {
         <span v-else-if="hubSyncProgress" class="watcher-busy">
           同步中台 {{ hubSyncProgress }}…
         </span>
+        <span v-else class="watcher-busy" :title="autoBackupError || '自动识别、同步、备份，无需手工上传'">
+          {{ autoSyncStatus === 'paused' ? '仅本地保存' : autoSyncStatus === 'failed' ? '同步异常 · 自动重试' : '自动同步' }} · {{ autoBackupStatus === 'failed' ? '备份异常' : autoBackupStatus === 'saved' ? '已备份' : '自动备份' }}
+        </span>
         <el-button v-if="canCollect" size="small" type="primary" @click="pickAndImportFiles">
           导入图片
         </el-button>
-        <el-button size="small" :loading="loading" @click="refreshAll">刷新</el-button>
+        <el-button v-if="autoSyncStatus==='failed' && canReview" size="small" text @click="openHubDialog">连接检查</el-button>
       </div>
     </header>
 
     <!-- 视图 1：工资档案 - 逐页原图核对与发布 -->
     <template v-if="activeTab === 'workspace' && archiveViewMode === 'pages'">
-      <section v-if="selectedBatchId && batchPublishState" class="publish-bar">
-        <div class="publish-summary">
-          <el-tag size="small" effect="plain" type="primary" :title="batchPublishState.yearInferred ? '系统按表内起薪年月自动推断，点右侧「编辑」可修改' : '已确认所属年度'">
-            {{ currentBatchSummary ? batchLabel(currentBatchSummary) : yearText(batchPublishState.archiveYear) }}
-          </el-tag>
-          <strong class="batch-title">{{ batchPublishState.title || selectedBatchId }}</strong>
-          <el-tag v-if="batchPublishState.changeType" size="small" effect="plain">
-            {{ batchChangeTypeLabel(batchPublishState.changeType, true) }}
-          </el-tag>
-          <el-button v-if="canReview" size="small" text type="primary" @click="openBatchMetaDialog">
-            批次信息
-          </el-button>
-          <el-tag :type="publishStatusMeta.type" size="small">{{ publishStatusMeta.label }}</el-tag>
-          <el-tag v-if="batchDirtySincePublish" type="warning" size="small">已修改 · 待更新</el-tag>
-          <span class="stat-pill ok">就绪 {{ batchPublishState.readyRowCount }}</span>
-          <span
-            v-if="batchPublishState.duplicateRowCount"
-            class="stat-pill danger clickable"
-            @click="issueFilter = 'duplicate_name'; activeTab = 'issues'"
-          >
-            重名 {{ batchPublishState.duplicateRowCount }}
-          </span>
-          <span
-            v-if="batchPublishState.suspectedVoidCount"
-            class="stat-pill warn clickable"
-            @click="issueFilter = 'suspected_void'; activeTab = 'issues'"
-          >
-            疑似划掉 {{ batchPublishState.suspectedVoidCount }}
-          </span>
-          <span
-            v-if="batchPublishState.unmatchedRowCount"
-            class="stat-pill muted clickable"
-            @click="issueFilter = 'unmatched'; activeTab = 'issues'"
-          >
-            查无此人 {{ batchPublishState.unmatchedRowCount }}
-          </span>
-          <span v-if="batchPublishState.voidedRowCount || batchPublishState.localOnlyRowCount" class="stat-pill muted">
-            作废 {{ batchPublishState.voidedRowCount }} · 跳过 {{ batchPublishState.localOnlyRowCount }}
-          </span>
+      <div class="roster-toolbar">
+        <div class="roster-filters">
+          <el-select v-model="libraryYear" size="small" style="width:130px"><el-option label="全部年份" value="all"/><el-option v-for="yr in availableAllYears" :key="yr" :label="yearText(yr)" :value="yr"/></el-select>
+          <el-select v-model="libraryType" size="small" style="width:150px"><el-option label="全部变动类型" value="all"/><el-option v-for="opt in BATCH_CHANGE_TYPE_OPTIONS.filter(o=>o.value)" :key="opt.value" :label="opt.label" :value="opt.value"/></el-select>
+          <span>共 {{ libraryFiltered.length }} 张原件</span>
         </div>
-
-        <div class="publish-actions">
-          <el-button v-if="batchOcrRunning" size="small" type="danger" @click="cancelBatchOcr">
-            中止识别
-          </el-button>
-          <span v-if="batchMatching" class="batch-progress">正在重配 {{ batchMatchProgress }}…</span>
-          <span v-if="hubSyncProgress" class="batch-progress">同步中台 {{ hubSyncProgress }}…</span>
-
-          <el-button
-            v-if="canReview && batchPublishState.status !== 'published'"
-            size="small"
-            type="success"
-            :loading="publishBusy"
-            @click="confirmPublishBatch"
-          >
-            确认发布
-          </el-button>
-          <el-button
-            v-if="canReview && batchPublishState.status === 'published'"
-            size="small"
-            type="primary"
-            :loading="publishBusy"
-            @click="confirmPublishBatch"
-          >
-            更新发布{{ batchDirtySincePublish ? ' *' : '' }}
-          </el-button>
-
-          <el-dropdown trigger="click" @command="handleBatchCommand">
-            <el-button size="small">更多 ▾</el-button>
-            <template #dropdown>
-              <el-dropdown-menu>
-                <el-dropdown-item
-                  v-if="canCollect"
-                  command="batch-ocr"
-                  :disabled="!ocrStatus?.available || batchOcrRunning"
-                >
-                  批量识别未处理页
-                </el-dropdown-item>
-                <el-dropdown-item
-                  v-if="canReview"
-                  command="batch-match"
-                  :disabled="batchOcrRunning || batchMatching || !pages.some((p) => p.runCount > 0)"
-                >
-                  批量重新自动匹配
-                </el-dropdown-item>
-                <el-dropdown-item
-                  v-if="canExport"
-                  command="export-pkg"
-                  :disabled="publishBusy || batchPublishState.readyRowCount === 0"
-                >
-                  导出核验包 (.json)
-                </el-dropdown-item>
-                <el-dropdown-item
-                  v-if="canReview && (batchPublishState.status === 'published' || batchPublishState.status === 'recalled')"
-                  :disabled="publishBusy || autoUploading"
-                  command="recall"
-                  divided
-                >
-                  {{ batchPublishState.status === 'recalled' ? '重试云端撤回' : '撤回发布' }}
-                </el-dropdown-item>
-              </el-dropdown-menu>
-            </template>
+        <div class="roster-actions" v-if="selectedBatchId && batchPublishState">
+          <el-button v-if="batchOcrRunning" size="small" type="danger" @click="cancelBatchOcr">中止识别</el-button>
+          <el-dropdown v-if="canReview || canExport" trigger="click" @command="handleBatchCommand">
+            <el-button size="small" text>高级操作</el-button>
+            <template #dropdown><el-dropdown-menu>
+              <el-dropdown-item v-if="canExport" command="export-pkg">导出核验包</el-dropdown-item>
+              <el-dropdown-item v-if="canReview" command="recall" :disabled="publishBusy || autoUploading">撤回本来源发布</el-dropdown-item>
+              <el-dropdown-item v-if="canReview && batchPublishState.status==='recalled'" command="resume">恢复本来源同步</el-dropdown-item>
+            </el-dropdown-menu></template>
           </el-dropdown>
-          <el-button
-            v-if="currentBatchIsCompleted"
-            size="small"
-            text
-            @click="clearSelectedBatch"
-          >
-            收起
-          </el-button>
         </div>
-      </section>
+      </div>
 
       <!-- 主体三栏：占满剩余高度 -->
       <div class="workspace-grid" :class="{ 'is-empty-stage': !selectedBatchId }">
         <aside class="sidebar-pane">
-          <div class="sidebar-main">
-            <template v-if="pendingBatches.length > 0">
-              <div class="pane-title">待处理（{{ pendingBatches.length }}）</div>
-              <div class="batch-list">
-                <div
-                  v-for="b in pendingBatches"
-                  :key="b.batchId"
-                  class="list-item"
-                  :class="{ active: b.batchId === selectedBatchId }"
-                  @click="loadBatch(b.batchId)"
-                >
-                  <div class="item-main">
-                    <span class="batch-year-badge">{{ batchLabel(b) }}</span>
-                    <span class="batch-name-ellipsis">{{ b.title || b.batchId }}</span>
-                  </div>
-                  <div class="item-sub">
-                    {{ b.recognizedPageCount }}/{{ b.pageCount }} 页
-                  </div>
-                </div>
-              </div>
-            </template>
-
-            <template v-if="selectedBatchId && pages.length > 0">
-              <div class="pane-title" :style="pendingBatches.length > 0 ? 'margin-top: 10px' : ''">
-                页码（{{ pages.length }}）
-              </div>
-              <div class="page-list">
-                <div
-                  v-for="p in visibleArchivePages"
-                  :key="p.pageId"
-                  class="list-item page-item"
-                  :class="{ active: p.pageId === selectedPageId }"
-                  @click="loadPageDetail(p.pageId)"
-                >
-                  <span class="item-main">第 {{ p.pageNo }} 页 · {{ (currentBatchSummary?.pageYears?.[p.pageId] ?? [0]).map(yearText).join("、") }}</span>
-                  <span class="item-sub">{{ p.needsOrientationReview ? '待人工处理' : p.runCount > 0 ? `${p.boundRowCount}/${p.rowCount}` : '待识' }}</span>
-                </div>
-              </div>
-            </template>
-
-            <div v-else-if="pendingBatches.length === 0" class="sidebar-empty-hint">
-              暂无待处理批次
-            </div>
-          </div>
-
-          <div v-if="completedBatches.length > 0" class="completed-drawer">
-            <button
-              type="button"
-              class="completed-toggle"
-              @click="completedExpanded = !completedExpanded"
-            >
-              <span class="completed-arrow">{{ completedExpanded ? '▾' : '▸' }}</span>
-              <span class="completed-label">已完成</span>
-              <span class="completed-count">{{ completedBatches.length }}</span>
-            </button>
-            <div v-if="completedExpanded" class="completed-body">
-              <el-select
-                v-if="availableCompletedYears.length > 1"
-                v-model="selectedYearFilter"
-                size="small"
-                class="completed-year-select"
-              >
-                <el-option label="全部年份" value="all" />
-                <el-option v-for="y in availableCompletedYears" :key="y" :label="yearText(y)" :value="y" />
-              </el-select>
-              <div class="completed-list">
-                <div
-                  v-for="b in filteredCompletedBatches"
-                  :key="b.batchId"
-                  class="list-item"
-                  :class="{ active: b.batchId === selectedBatchId }"
-                  @click="loadBatch(b.batchId)"
-                >
-                  <div class="item-main">
-                    <span class="batch-year-badge">{{ batchLabel(b) }}</span>
-                    <span class="batch-name-ellipsis">{{ b.title || b.batchId }}</span>
-                  </div>
-                  <div class="item-sub">
-                    {{ b.pageCount }} 页{{ b.changeType ? ` · ${batchChangeTypeLabel(b.changeType, true)}` : '' }}
-                  </div>
-                </div>
+          <div class="sidebar-main" v-loading="libraryPageLoading">
+            <div class="pane-title">原件图片（{{ libraryFiltered.length }}）</div>
+            <div class="page-list">
+              <div v-for="p in libraryFiltered" :key="p.pageId" class="list-item page-item"
+                :class="{active:p.pageId===selectedPageId}" @click="openLibraryPage(p)">
+                <span class="item-main">第 {{ p.pageNo }} 页 · {{ (batches.find(b=>b.batchId===p.batchId)?.pageYears?.[p.pageId]??[0]).map(yearText).join('、') }}</span>
+                <span class="item-sub">{{ p.pageId.slice(0,6) }} · {{ p.needsOrientationReview ? '待人工处理' : p.runCount ? '已识别' : '待识别' }}</span>
               </div>
             </div>
           </div>
@@ -2958,9 +3055,7 @@ onBeforeUnmount(() => {
             <el-button v-if="canCollect" type="primary" @click="pickAndImportFiles">
               导入图片
             </el-button>
-            <span v-if="completedBatches.length > 0" class="empty-stage-foot">
-              已识别的 {{ completedBatches.length }} 个批次已收拢在左下角「已完成」中，点击即可展开查看或修改。
-            </span>
+            <span>从左侧按年份及变动类型选择原件。</span>
           </div>
         </section>
 
@@ -3265,25 +3360,6 @@ onBeforeUnmount(() => {
               :value="opt.value"
             />
           </el-select>
-          <el-button size="small" text @click="toggleRosterBatchFilter">
-            {{ rosterBatchFilterVisible ? '收起批次筛选' : '按导入批次筛选' }}
-          </el-button>
-          <el-select
-            v-if="rosterBatchFilterVisible"
-            v-model="rosterBatchId"
-            size="small"
-            clearable
-            placeholder="全部导入批次"
-            style="width: 220px"
-            @change="loadRosterTable"
-          >
-            <el-option
-              v-for="b in rosterSelectableBatches"
-              :key="b.batchId"
-              :label="`${batchLabel(b)} · ${b.title || b.batchId}`"
-              :value="b.batchId"
-            />
-          </el-select>
           <el-input
             v-model="rosterKeyword"
             size="small"
@@ -3376,9 +3452,9 @@ onBeforeUnmount(() => {
             <el-button
               size="small"
               link
-              @click.stop="jumpToArchiveRow((row as ArchiveRosterRowItem).batchId, (row as ArchiveRosterRowItem).pageId, (row as ArchiveRosterRowItem).rowId)"
+              :disabled="!canReview" @click.stop="editArchiveRecord(row as ArchiveRosterRowItem)"
             >
-              原页
+              修正
             </el-button>
             <el-button v-if="canReview" size="small" link type="primary"
               @click.stop="openPageYearDialog((row as ArchiveRosterRowItem).pageId, (row as ArchiveRosterRowItem).batchId)">
@@ -3462,9 +3538,9 @@ onBeforeUnmount(() => {
               size="small"
               type="primary"
               plain
-              @click="jumpToArchiveRow(activePersonRecord.batchId, activePersonRecord.pageId, activePersonRecord.rowId)"
+              @click="openRowSlicePreview(activePersonRecord)"
             >
-              定位到核对页（看高亮与教师遮罩）
+              核对与修改
             </el-button>
           </div>
           <div v-if="personPreviewUrl" class="person-preview-img-wrap">
@@ -3477,85 +3553,48 @@ onBeforeUnmount(() => {
 
     <!-- 视图 2：批次问题汇总 -->
     <div v-else-if="activeTab === 'issues'" class="issues-panel" v-loading="issueActionBusy">
-      <div class="issues-toolbar">
-        <div class="issues-toolbar-left">
-          <el-select
-            v-if="batches.length > 0 && (!selectedBatchId || batches.length > 1)"
-            :model-value="selectedBatchId"
-            size="small"
-            placeholder="请选择要查看问题的批次"
-            style="width: 240px"
-            @change="(val: string) => loadBatch(val)"
-          >
-            <el-option
-              v-for="b in batches"
-              :key="b.batchId"
-              :label="`[${batchLabel(b)}] ${b.title || b.batchId} (${b.pageCount}页)`"
-              :value="b.batchId"
-            />
-          </el-select>
-          <strong v-else-if="selectedBatchId">
-            [{{ currentBatchSummary ? batchLabel(currentBatchSummary) : '待确认' }}]
-            {{ batchPublishState?.title || selectedBatchId }}
-          </strong>
-          <span v-else class="issues-tip">暂无档案批次</span>
-          <el-tag v-if="batchPublishState" :type="publishStatusMeta.type" size="small">{{ publishStatusMeta.label }}</el-tag>
-          <el-tag v-if="batchDirtySincePublish" type="warning" size="small">已修改 · 待更新</el-tag>
-        </div>
-        <div class="issues-toolbar-right">
-          <el-button
-            v-if="canReview && (batchPublishState?.unmatchedRowCount ?? 0) > 0"
-            size="small"
-            @click="skipAllUnmatchedInBatch"
-          >
-            一键跳过查无此人 ({{ batchPublishState?.unmatchedRowCount }})
-          </el-button>
-          <el-button
-            v-if="canReview && batchPublishState && batchPublishState.status !== 'published'"
-            size="small"
-            type="success"
-            :loading="publishBusy"
-            @click="confirmPublishBatch"
-          >
-            确认发布
-          </el-button>
-          <el-button
-            v-if="canReview && batchPublishState && batchPublishState.status === 'published'"
-            size="small"
-            type="primary"
-            :loading="publishBusy"
-            @click="confirmPublishBatch"
-          >
-            更新发布{{ batchDirtySincePublish ? ' *' : '' }}
-          </el-button>
-        </div>
+      <div class="issues-metrics">
+        <button @click="issueFilter='all'"><strong>{{ globalIssuePageCount }}</strong> 待处理图片</button>
+        <button @click="issueFilter='year_unconfirmed'"><strong>{{ issueTotal('year_unconfirmed') }}</strong> 年份待确认</button>
+        <button @click="issueFilter='other'"><strong>{{ issueTotal('other') }}</strong> 识别异常</button>
+        <button @click="issueFilter='unmatched'"><strong>{{ issueTotal('unmatched')+issueTotal('duplicate_name') }}</strong> 人员待匹配</button>
+        <button @click="issueFilter='sync_failed'"><strong>{{ issueTotal('sync_failed') }}</strong> 同步失败</button>
       </div>
-
-      <div class="issues-filter-bar" v-if="batchPublishState">
-        <el-radio-group v-model="issueFilter" size="small">
-          <el-radio-button value="all">全部 ({{ batchIssues.length }})</el-radio-button>
-          <el-radio-button value="duplicate_name">重名 ({{ batchPublishState.duplicateRowCount }})</el-radio-button>
-          <el-radio-button value="suspected_void">疑似划掉 ({{ batchPublishState.suspectedVoidCount }})</el-radio-button>
-          <el-radio-button value="unmatched">查无此人 ({{ batchPublishState.unmatchedRowCount }})</el-radio-button>
-          <el-radio-button value="year_unconfirmed">年份待确认 ({{ yearIssues.length }})</el-radio-button>
-          <el-radio-button value="other">未识别/未知 ({{ batchOtherIssueCount }})</el-radio-button>
-        </el-radio-group>
-        <span class="issues-tip">直接在本列表处理问题，点击行可核对原图。未确认项发布时按原规则跳过，修完点「更新发布」。</span>
+      <div class="issues-filter-bar">
+        <el-select v-model="issueYear" size="small" style="width:130px"><el-option label="全部年份" value="all"/><el-option v-for="yr in availableAllYears" :key="yr" :label="yearText(yr)" :value="yr"/></el-select>
+        <el-select v-model="issueChangeType" size="small" style="width:150px"><el-option label="全部变动类型" value="all"/><el-option v-for="opt in BATCH_CHANGE_TYPE_OPTIONS.filter(o=>o.value)" :key="opt.value" :label="opt.label" :value="opt.value"/></el-select>
+        <el-select v-model="issueFilter" size="small" style="width:145px">
+          <el-option label="全部问题" value="all"/><el-option label="年份待确认" value="year_unconfirmed"/><el-option label="识别异常" value="other"/><el-option label="重名待选" value="duplicate_name"/><el-option label="人员未匹配" value="unmatched"/><el-option label="疑似划掉" value="suspected_void"/><el-option label="同步失败" value="sync_failed"/>
+        </el-select>
+        <el-input v-model="issueKeyword" clearable size="small" placeholder="搜索姓名或图片编号" style="width:220px"/>
+        <el-radio-group v-model="issueGroupMode" size="small"><el-radio-button value="pages">按图片</el-radio-button><el-radio-button value="issues">按问题</el-radio-button></el-radio-group>
+        <span class="issues-tip">修改保存后自动同步；失败自动重试</span>
+      </div>
+      <div class="issues-toolbar simple-batch-toolbar">
+        <span>已选 {{ selectedIssuePages.length }} 张图片（{{ selectedIssueCount }} 项问题）</span>
+        <el-button v-if="canCollect" :disabled="!selectedIssuePages.length || !ocrStatus?.available" type="primary" size="small" @click="bulkIssuePages('ocr')">批量重新识别</el-button>
+        <el-button v-if="canReview" :disabled="!selectedIssuePages.length" size="small" @click="bulkIssuePages('match')">批量重新匹配</el-button>
+        <el-button v-if="canReview" :disabled="!selectedIssuePages.length" size="small" @click="bulkIssuePages('year')">批量改年份</el-button>
+        <span v-if="batchMatchProgress">{{ batchMatchProgress }}</span>
+        <el-button size="small" text :loading="globalIssuesLoading" @click="loadGlobalIssues()">刷新待办</el-button>
       </div>
 
       <div class="table-fill">
         <el-table
-          v-if="filteredBatchIssues.length > 0"
-          :data="filteredBatchIssues"
+          v-if="displayGlobalIssues.length > 0"
+          :data="displayGlobalIssues"
+          :key="String(issueYear)+issueChangeType+issueFilter+issueKeyword+issueGroupMode"
+          @selection-change="(rows:ArchiveUiIssue[])=>issueSelected=rows"
           size="small"
           height="100%"
           class="is-clickable-rows"
           highlight-current-row
           @row-click="previewIssue"
         >
-          <el-table-column label="位置" width="108" align="center">
+          <el-table-column type="selection" width="42" :selectable="(row:ArchiveUiIssue)=>row.kind!=='sync_failed'" />
+          <el-table-column label="图片" width="108" align="center">
             <template #default="{ row }">
-              第{{ row.pageNo }}页 {{ row.rowIndex !== undefined ? `· 第${row.rowIndex + 1}行` : '' }}
+              {{ row.pageId.slice(0,6) }} · {{ row.pageNo || '?' }}页 {{ row.rowIndex !== undefined ? `· 第${row.rowIndex + 1}行` : '' }}
             </template>
           </el-table-column>
           <el-table-column label="类型" width="96" align="center">
@@ -3568,7 +3607,7 @@ onBeforeUnmount(() => {
           </el-table-column>
           <el-table-column label="说明" min-width="260">
             <template #default="{ row }">
-              <div class="cell-note" :class="{ 'is-danger': row.kind === 'duplicate_name' }">{{ row.note }}</div>
+              <div class="cell-note" :class="{ 'is-danger': row.kind === 'duplicate_name' }">{{ row.note }} <el-button v-if="issueGroupMode==='pages' && issueCountForPage(row.pageId)>1" link type="primary" @click.stop="issueGroupMode='issues';issueKeyword=row.pageId">查看全部 {{issueCountForPage(row.pageId)}} 项</el-button></div>
               <div
                 v-if="canReview && row.kind === 'duplicate_name' && row.duplicateCandidates?.length"
                 class="dup-candidates"
@@ -3589,6 +3628,7 @@ onBeforeUnmount(() => {
           <el-table-column label="操作" width="300" align="left" fixed="right">
             <template #default="{ row }">
               <div class="row-actions" @click.stop>
+                <el-button v-if="row.kind==='sync_failed'" size="small" link @click="retryAfter.delete(row.pageId);scheduleAutomaticArchiveCycle()">重试连接</el-button>
                 <el-button v-if="canRenameIssue(row)" size="small" type="primary" link @click="renameIssue(row)">改名</el-button>
                 <template v-if="canReview && row.kind === 'suspected_void'">
                   <el-button size="small" type="danger" link @click="markIssueVoided(row)">作废</el-button>
@@ -3598,7 +3638,7 @@ onBeforeUnmount(() => {
                   <el-button size="small" link @click="skipIssueUnmatched(row)">跳过</el-button>
                 </template>
               </div>
-              <div class="issue-page-actions" @click.stop>
+              <div v-if="row.kind!=='sync_failed'" class="issue-page-actions" @click.stop>
                 <span class="issue-page-scope">整页</span>
                 <el-button v-if="canReview" size="small" type="primary" link :disabled="issueActionBusy || pageYearSaving"
                   @click="editIssuePageYear(row)">改年份</el-button>
@@ -3612,100 +3652,8 @@ onBeforeUnmount(() => {
         </el-table>
 
         <div v-else class="issues-empty">
-          <strong>{{ batchIssues.length === 0 ? '当前批次无异常问题' : '该分类下暂无问题' }}</strong>
-          <span>可直接发布，或随时回来修改后点击「更新发布」。</span>
-        </div>
-      </div>
-    </div>
-
-    <!-- 视图 3：原件与离线备份 -->
-    <div v-else class="backup-panel">
-      <div class="backup-actions">
-        <el-button v-if="canExport" type="primary" :loading="backupBusy" @click="runAuditOriginals">
-          校验原件完整性
-        </el-button>
-        <el-button v-if="canExport" type="success" :loading="backupBusy" @click="exportOfflineBackup">
-          导出离线备份 (.ljarchive)
-        </el-button>
-        <el-button v-if="canExport" :loading="backupBusy" @click="restoreOfflineBackup('fresh-directory')">
-          换机空目录恢复
-        </el-button>
-        <el-button v-if="canExport" type="warning" :loading="backupBusy" @click="restoreOfflineBackup('replace-archive-only')">
-          仅覆盖恢复档案
-        </el-button>
-      </div>
-
-      <el-descriptions v-if="overview" :column="4" border size="small" style="margin-top: 16px">
-        <el-descriptions-item label="归档单位">{{ overview.unit.unitKey }}</el-descriptions-item>
-        <el-descriptions-item label="批次数">{{ overview.stats.batches }}</el-descriptions-item>
-        <el-descriptions-item label="原件数">{{ overview.stats.files }} 份</el-descriptions-item>
-        <el-descriptions-item label="已匹配">{{ overview.stats.activeBindings }} 行</el-descriptions-item>
-      </el-descriptions>
-
-      <el-alert
-        v-if="auditSummary"
-        :type="auditSummary.healthy ? 'success' : 'error'"
-        show-icon
-        :closable="false"
-        style="margin-top: 16px"
-        :title="`核验完成（${auditSummary.checkedAt}）：总原件 ${auditSummary.totalDbFiles}，完整 ${auditSummary.verifiedCount}，缺失 ${auditSummary.missingCount}，损坏 ${auditSummary.corruptedCount}，孤立 ${auditSummary.orphanCount}`"
-      />
-
-      <div class="backup-settings-box">
-        <div class="backup-settings-title">采集监听与服务中台设置</div>
-        <div class="backup-settings-grid">
-          <div class="backup-setting-row">
-            <span>自动监听「数据导入」及子文件夹中的照片</span>
-            <div class="backup-setting-ctrl">
-              <el-switch
-                v-if="canCollect && watcherStatus"
-                :model-value="watcherStatus.enabled"
-                :loading="watcherBusy"
-                size="small"
-                @change="onWatcherSwitchChange"
-              />
-              <el-button v-if="canCollect" size="small" :loading="watcherBusy" @click="scanWatchFolder">立即扫描</el-button>
-              <el-button v-if="canCollect" size="small" @click="openWatchFolder">打开目录</el-button>
-            </div>
-          </div>
-          <div class="watch-pop-path" :title="watcherStatus?.folderPath">
-            {{ watcherStatus?.folderPath || '初始化中…' }}
-          </div>
-          <div class="backup-setting-row" v-if="canCollect">
-            <span>默认导入批次名</span>
-            <el-input v-model="importBatchId" size="small" style="width: 240px" placeholder="默认按日期命名" />
-          </div>
-          <div class="backup-setting-row">
-            <span>首次识别后自动上传服务中台</span>
-            <el-switch v-model="autoUploadAfterOcr" size="small" />
-          </div>
-          <div class="backup-setting-row" v-if="canReview">
-            <span>服务中台连接</span>
-            <div class="backup-setting-ctrl">
-              <el-tag
-                size="small"
-                :type="hubStatus?.loggedIn && hubStatus?.schoolEnabled ? 'success' : 'warning'"
-              >
-                {{
-                  hubStatus?.loggedIn && hubStatus?.schoolEnabled
-                    ? `已连接 · ${hubStatus.schoolName || hubStatus.financeCode}`
-                    : hubStatus?.loggedIn
-                      ? '本校档案查验开关未开'
-                      : '未连接'
-                }}
-              </el-tag>
-              <el-button size="small" @click="openHubDialog">检查 / 重连</el-button>
-            </div>
-          </div>
-          <div class="backup-setting-row">
-            <span>离线 OCR 识别引擎</span>
-            <div class="backup-setting-ctrl">
-              <el-tag v-if="ocrStatus" :type="ocrStatus.available ? 'success' : 'warning'" size="small">
-                {{ ocrStatus.available ? '已就绪' : '未就绪' }}
-              </el-tag>
-              <el-button size="small" text @click="emit('disable-entry')">隐藏工资档案入口</el-button>
-            </div>
-          </div>
+          <strong>{{ allIssueRows.length === 0 ? '暂无待处理问题' : '该分类下暂无问题' }}</strong>
+          <span>已保存的有效档案由程序自动同步。</span>
         </div>
       </div>
     </div>
@@ -3729,10 +3677,11 @@ onBeforeUnmount(() => {
               v-if="slicePreview.sliceUrl && slicePreview.fullPageUrl && slicePreview.sliceUrl !== slicePreview.fullPageUrl"
               size="small"
               plain
-              @click="slicePreview.showFullPage = !slicePreview.showFullPage"
+              @click="slicePreview.showMask=false;slicePreview.showFullPage = !slicePreview.showFullPage"
             >
               {{ slicePreview.showFullPage ? '只看本人切片' : '查看整页原图' }}
             </el-button>
+            <el-button v-if="slicePreview.rowId && canViewOriginal" size="small" @click="showSliceTeacherMask">教师遮罩</el-button>
             <el-button
               v-if="slicePreview.issue && canRenameIssue(slicePreview.issue)"
               size="small"
@@ -3745,9 +3694,9 @@ onBeforeUnmount(() => {
               size="small"
               type="primary"
               plain
-              @click="jumpToArchiveRow(slicePreview.batchId, slicePreview.pageId, slicePreview.rowId)"
+              @click="editArchiveRecord(slicePreview)"
             >
-              去原页核对/校准
+              修正本行
             </el-button>
             <el-button
               v-if="!slicePreview.issue"
@@ -3757,6 +3706,9 @@ onBeforeUnmount(() => {
             >
               查历年档案
             </el-button>
+            <el-button v-if="!slicePreview.issue && canReview" size="small" @click="openPageYearDialog(slicePreview.pageId,slicePreview.batchId)">改整页年份</el-button>
+            <el-button v-if="!slicePreview.issue && canReview" size="small" @click="rematchArchiveRecord(slicePreview)">重新匹配</el-button>
+            <el-button v-if="!slicePreview.issue && canCollect" size="small" :disabled="!ocrStatus?.available" @click="reOcrArchiveRecord(slicePreview)">重新识别整页</el-button>
             <template v-if="slicePreview.issue">
               <el-button v-if="canReview && slicePreview.issue.kind === 'suspected_void'" size="small" type="danger" link
                 @click="markIssueVoided(slicePreview.issue)">作废</el-button>
@@ -3781,14 +3733,23 @@ onBeforeUnmount(() => {
         <div class="slice-float-body" v-loading="slicePreview.loading">
           <el-alert v-if="slicePreview.error" type="warning" :closable="false" :title="slicePreview.error" />
           <img
-            v-else-if="slicePreview.showFullPage ? slicePreview.fullPageUrl : slicePreview.sliceUrl"
-            :src="slicePreview.showFullPage ? slicePreview.fullPageUrl : slicePreview.sliceUrl"
+            v-else-if="slicePreview.showMask ? slicePreview.maskedUrl : (slicePreview.showFullPage ? slicePreview.fullPageUrl : slicePreview.sliceUrl)"
+            :src="slicePreview.showMask ? slicePreview.maskedUrl : (slicePreview.showFullPage ? slicePreview.fullPageUrl : slicePreview.sliceUrl)"
             class="slice-preview-img"
             alt="工资信息原件切片"
           />
         </div>
       </div>
     </div>
+
+    <el-dialog v-model="importProgressVisible" title="导入图片 · 自动处理" width="570px">
+      <p>关闭本窗口后仍会继续识别、匹配、同步和备份，无需手工上传。</p>
+      <el-alert v-if="lastImportResult" :closable="false" type="info" :title="'已入库 '+lastImportResult.importedCount+' 张，去重 '+lastImportResult.deduplicatedCount+' 张，导入失败 '+lastImportResult.failedCount+' 张'"/>
+      <p v-if="batchOcrRunning || watcherStatus?.processingCount">正在后台识别与匹配，请稍候…</p>
+      <p v-else>已入库图片进入自动处理流程。需要人工确认的项目将显示在待办中心。</p>
+      <p v-if="lastBatchOcrResult">本次识别成功 {{lastBatchOcrResult.succeededCount}} 页，失败 {{lastBatchOcrResult.failedCount}} 页</p>
+      <template #footer><el-button @click="importProgressVisible=false">关闭，后台继续</el-button><el-button type="primary" @click="importProgressVisible=false;activeTab='issues'">前往待办中心</el-button></template>
+    </el-dialog>
 
     <!-- 拖入图片全屏提示层 -->
     <div v-if="isDraggingFiles" class="drop-overlay">
@@ -4028,6 +3989,10 @@ onBeforeUnmount(() => {
   overflow: hidden;
   box-sizing: border-box;
 }
+.issues-metrics{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:8px}
+.issues-metrics button{flex:1;min-width:120px;padding:10px;border:1px solid var(--border);border-radius:7px;background:var(--surface,#fff);color:var(--text);cursor:pointer;text-align:left}
+.issues-metrics strong{font-size:21px;color:var(--primary);margin-right:6px}
+.simple-batch-toolbar{display:flex;gap:8px;align-items:center;justify-content:flex-start;background:var(--gray-soft,#eff6ff);padding:8px;border-radius:6px;flex-wrap:wrap}
 .archive-topbar {
   display: flex;
   align-items: center;

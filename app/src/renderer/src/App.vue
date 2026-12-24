@@ -1141,7 +1141,7 @@ onUnmounted(() => {
       />
 
       <ArchivePage
-        v-if="hasVisitedArchiveModule && archiveEntryEnabled"
+        v-if="archiveEntryEnabled && isLoggedIn && isLicenseValid && canUsePermission('archive.view')"
         v-show="activeModuleKey === 'archive'"
         :active="activeModuleKey === 'archive'"
         :permissions="authSession.permissions"
@@ -1510,6 +1510,9 @@ onUnmounted(() => {
     :initial-tab="settingsInitialTab"
     :license-valid="Boolean(licenseStatus?.valid)"
     :resolve-budget-project-codes="resolveBudgetProjectCodesFromPortal"
+    :can-archive-export="canUsePermission('archive.export')"
+    :can-archive-collect="canUsePermission('archive.collect')"
+    :can-archive-review="canUsePermission('archive.review')"
     @changed="onSettingsChanged"
     @open-worksheet="openSettingsWorksheet"
   />

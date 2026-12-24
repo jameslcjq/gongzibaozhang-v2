@@ -84,6 +84,8 @@ export const IPC_CHANNEL_POLICIES: Record<string, IpcChannelPolicy> = {
   "payroll-archive:set-row-local-only": {"module":"archive","action":"payroll-archive:set-row-local-only","permission":"archive.review","audit":true,"sensitiveLevel":"sensitive"},
   "payroll-archive:dismiss-suspected-void": {"module":"archive","action":"payroll-archive:dismiss-suspected-void","permission":"archive.review","audit":true,"sensitiveLevel":"sensitive"},
   "payroll-archive:get-mask-layout": {"module":"archive","action":"payroll-archive:get-mask-layout","permission":"archive.view","sensitiveLevel":"sensitive"},
+  "payroll-archive:auto-sync-targets": {"module":"archive","action":"payroll-archive:auto-sync-targets","permission":"archive.review","sensitiveLevel":"sensitive"},
+  "payroll-archive:auto-backup": {"module":"archive","action":"payroll-archive:auto-backup","permission":"archive.export","sensitiveLevel":"restricted"},
   "payroll-archive:batch-publish-state": {"module":"archive","action":"payroll-archive:batch-publish-state","permission":"archive.view","sensitiveLevel":"sensitive"},
   "payroll-archive:publish-batch": {"module":"archive","action":"payroll-archive:publish-batch","permission":"archive.review","audit":true,"sensitiveLevel":"restricted"},
   "payroll-archive:recall-batch": {"module":"archive","action":"payroll-archive:recall-batch","permission":"archive.review","audit":true,"sensitiveLevel":"restricted"},

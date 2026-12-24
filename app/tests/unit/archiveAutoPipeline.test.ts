@@ -286,7 +286,7 @@ describe('阶段 2：工资档案极简自动化流水线（监听入库 / 划�
     expect(r1.status).toBe('imported')
     expect(r1.pageId).toBeTruthy()
     expect(existsSync(img1)).toBe(false)
-    expect(existsSync(join(succeededDir, '2026定级_01.png'))).toBe(true)
+    expect(existsSync(join(succeededDir, '2026定级_01.png'))).toBe(false)
 
     // 同字节图片重丢 -> SHA-256 去重
     const imgDup = join(watchDir, '2026定级_副本.png')
@@ -302,7 +302,7 @@ describe('阶段 2：工资档案极简自动化流水线（监听入库 / 划�
       runOcr: false
     })
     expect(rDup.status).toBe('deduplicated')
-    expect(existsSync(join(succeededDir, '2026定级_副本.png'))).toBe(true)
+    expect(existsSync(join(succeededDir, '2026定级_副本.png'))).toBe(false)
 
     // 伪造扩展名文件 -> 魔数校验拦截并移入「导入失败」
     const badFile = join(watchDir, 'fake.jpg')

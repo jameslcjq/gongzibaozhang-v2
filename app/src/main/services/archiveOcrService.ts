@@ -12,7 +12,7 @@ import type {
   ArchiveRowKind
 } from '../../shared/archiveTypes'
 import { ARCHIVE_MAX_ORIGINAL_BYTES, readArchiveOriginal } from './archiveStorage'
-import { cacheOrientedArchivePage, recordArchiveOcrRun } from './archiveService'
+import { recordArchiveOcrRun } from './archiveService'
 import { detectSuspectedVoidRowIndices } from './archiveStrikethrough'
 import { ArchiveOcrPersistentWorker } from './archiveOcrPersistentWorker'
 
@@ -749,7 +749,6 @@ export async function runArchivePageOcr(
 
       return recorded
     })()
-    cacheOrientedArchivePage(originalsRoot, input.unitId, input.pageId, original.bytes, payload, input.forbiddenRoots, false, db)
     return {
       jobId,
       runId: run.runId,
@@ -772,9 +771,6 @@ export async function runArchivePageOcr(
            payload_json = json_patch(payload_json, ?)
        WHERE unit_id = ? AND job_id = ?`
     ).run(cancelled ? 'cancelled' : 'failed', message, attempts, JSON.stringify({ orientationReview: review }), input.unitId, jobId)
-    if (!cancelled && !db.prepare('SELECT 1 FROM archive_runs WHERE unit_id=? AND page_id=?').get(input.unitId,input.pageId)) {
-      cacheOrientedArchivePage(originalsRoot,input.unitId,input.pageId,original.bytes,{turn:review?.turn ?? 0},input.forbiddenRoots,false,db,true)
-    }
     throw error
   } finally {
     activeOcrJobs.delete(jobId)

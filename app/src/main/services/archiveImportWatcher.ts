@@ -1,6 +1,6 @@
 import chokidar, { type FSWatcher } from 'chokidar'
-import { randomUUID } from 'node:crypto'
-import { copyFileSync, existsSync, mkdirSync, lstatSync, realpathSync, readdirSync, readFileSync, renameSync, rmdirSync, statSync, writeFileSync } from 'node:fs'
+import { createHash, randomUUID } from 'node:crypto'
+import { copyFileSync, existsSync, mkdirSync, lstatSync, realpathSync, readdirSync, readFileSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { basename, dirname, extname, join, normalize, relative, resolve, sep } from 'node:path'
 import type { Database } from 'better-sqlite3'
 import type {
@@ -26,7 +26,7 @@ import { getDatabase } from '../db/connection'
 import { readUnitSettings } from './unitSettings'
 import {
   ARCHIVE_MAX_ORIGINAL_BYTES,
-  detectArchiveImageFormat
+  detectArchiveImageFormat, readArchiveOriginal
 } from './archiveStorage'
 import { ensureArchiveUnit, importArchiveBatchFiles } from './archiveService'
 import { archiveOcrEpoch, closeArchiveOcrPersistentWorkers, getArchiveOcrEngineStatus, runArchivePageOcr } from './archiveOcrService'
@@ -44,6 +44,7 @@ let watcherSuspended = false
 const processingPaths = new Set<string>()
 const recentlyHandledPaths = new Map<string, number>()
 const pipelineQueue: Array<() => Promise<void>> = []
+const queuedArchivePages=new Set<string>()
 let pipelineRunning = false
 const pipelineIdleResolvers: Array<() => void> = []
 const recentLogs: ArchiveImportWatcherLog[] = []
@@ -107,6 +108,23 @@ function moveToSubfolder(filePath: string, targetDir: string): string | null {
   } catch {
     return null
   }
+}
+
+/** 成功入库后只保留受控原件。若像素查重但原始字节不同，或原件校验失败，仍保留采集文件。 */
+function finishImportedImage(filePath:string, targetDir:string, db:Database, unitId:string,
+  originalsRoot:string, bytes:Buffer, forbidden:readonly string[]):void {
+  mkdirSync(targetDir,{recursive:true})
+  const moved=moveToSubfolder(filePath,targetDir)
+  if(!moved)return
+  try{
+    const sha=createHash('sha256').update(bytes).digest('hex')
+    const registered=db.prepare('SELECT byte_length FROM archive_files f WHERE unit_id=? AND sha256=? AND EXISTS(SELECT 1 FROM archive_pages p WHERE p.unit_id=f.unit_id AND p.file_id=f.file_id)').get(unitId,sha) as {byte_length:number}|undefined
+    if(!registered)return
+    readArchiveOriginal(originalsRoot,unitId,sha,registered.byte_length,forbidden)
+    const stat=lstatSync(moved)
+    if(stat.isSymbolicLink() || !stat.isFile() || createHash('sha256').update(readFileSync(moved)).digest('hex')!==sha)return
+    unlinkSync(moved)
+  }catch{ /* 已导入副本保留，绝不因校验异常丢失原始扫描件 */ }
 }
 
 function defaultAutoBatchId(now = new Date()): string {
@@ -295,11 +313,11 @@ export async function processWatchedArchiveImageFile(
     }
 
     if (item.deduplicated && item.status === 'skipped') {
-      moveToSubfolder(filePath, succeededDir)
+      finishImportedImage(filePath,succeededDir,db,unitId,originalsDir,bytes,forbidden)
       pushWatcherLog({ fileName, batchId, status: 'deduplicated', message: item.message })
       return { status: 'deduplicated', message: item.message }
     }
-    moveToSubfolder(filePath, succeededDir)
+    finishImportedImage(filePath,succeededDir,db,unitId,originalsDir,bytes,forbidden)
     const status = 'imported'
     const baseMsg = `已自动入库「${batchId}」第 ${item.pageNo} 页`
 
@@ -591,6 +609,7 @@ export async function startArchiveImportWatcher(): Promise<ArchiveImportWatcherS
     watcher.on('error', (error: unknown) => {
       console.warn('[archive-watcher] 目录监听异常', error)
     })
+    void resumeUnprocessedArchivePages()
   }
   return getArchiveWatcherStatus()
 }
@@ -612,6 +631,7 @@ export async function suspendArchiveImportWatcherForRestore(): Promise<boolean> 
   closeArchiveOcrPersistentWorkers()
   await stopArchiveImportWatcher()
   pipelineQueue.length = 0
+  queuedArchivePages.clear()
   if (pipelineRunning) {
     await new Promise<void>((resolve) => {
       pipelineIdleResolvers.push(resolve)
@@ -728,24 +748,40 @@ export async function importDroppedArchiveImages(
     files
   })
 
-  if (input.autoRunOcr !== false && getArchiveOcrEngineStatus().available) {
-    for (const item of result.items) {
-      if (item.status === 'imported' && item.pageId) {
-        const targetPageId = item.pageId
-        const epoch = archiveOcrEpoch()
-        enqueuePipelineTask(async () => {
-          if (epoch !== archiveOcrEpoch() || !db.open) return
-          await runAutoOcrAndMatchForPage(db, originalsRoot, {
-            unitId: input.unitId,
-            unitKey: input.unitKey,
-            pageId: targetPageId,
-            actor: input.actor,
-            forbiddenRoots: input.forbiddenRoots
-          })
-        })
-      }
-    }
-  }
+  if (input.autoRunOcr !== false) enqueueImportedArchiveOcr(db, originalsRoot, {
+    unitId:input.unitId,unitKey:input.unitKey,actor:input.actor,forbiddenRoots:input.forbiddenRoots,
+    pages:result.items.filter(i=>i.status==='imported' && i.pageId).map(i=>({pageId:i.pageId!,fileName:i.fileName}))
+  })
 
   return result
+}
+
+
+/** 手选、拖入及重启恢复共用同一个串行 OCR 队列。重复导入不重复识别。 */
+export function enqueueImportedArchiveOcr(db:Database,originalsRoot:string,input:{
+  unitId:string;unitKey:string;actor:string;forbiddenRoots?:readonly string[];pages:Array<{pageId:string;fileName:string}>
+}):void{
+  if(watcherSuspended || !getArchiveOcrEngineStatus().available)return
+  for(const item of input.pages){
+    const key=input.unitId+':'+item.pageId,epoch=archiveOcrEpoch()
+    if(queuedArchivePages.has(key))continue
+    queuedArchivePages.add(key)
+    enqueuePipelineTask(async()=>{
+      try{
+        if(epoch!==archiveOcrEpoch() || !db.open || watcherSuspended)return
+        if(db.prepare('SELECT 1 FROM archive_runs WHERE unit_id=? AND page_id=?').get(input.unitId,item.pageId))return
+        const result=await runAutoOcrAndMatchForPage(db,originalsRoot,{...input,pageId:item.pageId})
+        if(result.ocrError)pushWatcherLog({fileName:item.fileName,pageId:item.pageId,status:'failed',message:'离线识别失败：'+result.ocrError})
+      }finally{queuedArchivePages.delete(key)}
+    })
+  }
+}
+
+async function resumeUnprocessedArchivePages(){
+  try{
+    const unit=await resolveWatcherUnit()
+    if(!unit || watcherSuspended)return
+    const rows=unit.db.prepare("SELECT page_id,batch_id,page_no FROM archive_pages p WHERE unit_id=? AND NOT EXISTS(SELECT 1 FROM archive_runs r WHERE r.unit_id=p.unit_id AND r.page_id=p.page_id) AND COALESCE((SELECT status FROM archive_jobs j WHERE j.unit_id=p.unit_id AND j.target_ref=p.page_id AND j.job_kind='ocr' ORDER BY rowid DESC LIMIT 1),'pending') IN ('running','pending')").all(unit.unitId) as Array<{page_id:string;batch_id:string;page_no:number}>
+    enqueueImportedArchiveOcr(unit.db,archiveOriginalsRoot,{unitId:unit.unitId,unitKey:unit.unitKey,actor:'自动恢复采集',forbiddenRoots:getForbiddenOriginalRoots(),pages:rows.map(r=>({pageId:r.page_id,fileName:r.batch_id+' 第'+r.page_no+'页'}))})
+  }catch(err){console.warn('[archive-watcher] 恢复未开始识别任务失败',err)}
 }

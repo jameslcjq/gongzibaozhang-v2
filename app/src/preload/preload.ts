@@ -670,6 +670,10 @@ const salaryApi = {
     ipcRenderer.invoke('archive:list-lookup-failures', query ?? {}),
 
   payrollArchive: {
+    getAutomaticSyncTargets: (): Promise<Array<{ pageId: string; batchId: string; revision: string }>> =>
+      ipcRenderer.invoke('payroll-archive:auto-sync-targets'),
+    runAutomaticBackup: (): Promise<{ status: 'empty' | 'unchanged' | 'saved'; savedAt?: string }> =>
+      ipcRenderer.invoke('payroll-archive:auto-backup'),
     getOverview: (): Promise<import('@shared/archiveTypes').ArchiveOverview> =>
       ipcRenderer.invoke('payroll-archive:overview'),
     listBatches: (): Promise<import('@shared/archiveTypes').ArchiveBatchSummary[]> =>

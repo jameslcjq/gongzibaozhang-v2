@@ -1,5 +1,5 @@
 import { dialog, shell, type IpcMain } from 'electron'
-import { basename } from 'node:path'
+import { basename, join } from 'node:path'
 import { readFileSync } from 'node:fs'
 import {
   archiveImportFolder,
@@ -16,7 +16,8 @@ import { getCurrentAuthSession } from '../../core/auth/authService'
 import { hasPermission } from '../../core/permissions/permissions'
 import { readUnitSettings } from '../../services/unitSettings'
 import { getBackupFolder } from '../../services/backup'
-import { withExclusiveBusinessOperation } from '../../services/businessOperationGate'
+import { runAutomaticArchiveBackup } from '../../services/archiveAutomaticBackup'
+import { withBusinessOperation, withExclusiveBusinessOperation } from '../../services/businessOperationGate'
 import {
   ARCHIVE_BACKUP_EXTENSION,
   createArchiveOfflineBackup,
@@ -51,7 +52,6 @@ import {
   listSalaryCandidatePeople,
   markArchiveRowVoided,
   readArchiveFilePreview,
-  refreshArchiveCopies,
   recordArchiveEvent,
   recordArchiveOcrRun,
   revokeArchiveBinding,
@@ -70,6 +70,7 @@ import {
 } from '../../services/archiveAutoMatchService'
 import {
   getArchiveWatcherStatus,
+  enqueueImportedArchiveOcr,
   importDroppedArchiveImages,
   resumeArchiveImportWatcherAfterRestore,
   scanArchiveWatchFolderNow,
@@ -89,6 +90,7 @@ import {
   connectArchiveHubByLicense,
   getArchiveHubStatus,
   loginArchiveHubUser,
+  listArchiveAutomaticSyncTargets,
   logoutArchiveHubUser,
   publishArchivePageToHub,
   recallArchiveBatchFromHub,
@@ -191,6 +193,18 @@ function parsePageNoFromFileName(fileName: string): number | undefined {
 }
 
 export function registerArchiveIpc(ipcMain: Pick<IpcMain, 'handle'>): void {
+  ipcMain.handle('payroll-archive:auto-sync-targets', async () => {
+    const { database, unit } = await resolveCurrentArchiveUnit()
+    return listArchiveAutomaticSyncTargets(database, unit.unitId, unit.unitKey)
+  })
+  ipcMain.handle('payroll-archive:auto-backup', async () => {
+    const { database } = await resolveCurrentArchiveUnit()
+    return withBusinessOperation(() => runAutomaticArchiveBackup(database, {
+      sourceDbPath: getDatabasePath(), originalsRoot: archiveOriginalsRoot, backupRoot: getBackupFolder(),
+      instanceId: payrollInstance.id, forbiddenRoots: getForbiddenRoots()
+    }))
+  })
+
   ipcMain.handle('payroll-archive:overview', async (): Promise<ArchiveOverview> => {
     const { database, unit } = await resolveCurrentArchiveUnit()
     return getArchiveOverview(database, unit)
@@ -372,14 +386,14 @@ export function registerArchiveIpc(ipcMain: Pick<IpcMain, 'handle'>): void {
         .sort((a, b) => (a.pageNo ?? 999999) - (b.pageNo ?? 999999) || a.fileName.localeCompare(b.fileName, 'zh-CN'))
 
       const { database, unit } = await resolveCurrentArchiveUnit()
-      return importArchiveBatchFiles(database, archiveOriginalsRoot, {
-        unitId: unit.unitId,
-        batchId: cleanBatch,
-        files,
-        actor,
-        deviceId: `desktop-${payrollInstance.id}`,
-        forbiddenRoots: getForbiddenRoots()
+      // 文件名尾号仅决定排序；同日再次导入不会因页号相同误跳过。
+      const result=importArchiveBatchFiles(database, archiveOriginalsRoot, {
+        unitId: unit.unitId,batchId:cleanBatch,files:files.map(f=>({fileName:f.fileName,bytes:f.bytes})),actor,
+        deviceId:`desktop-${payrollInstance.id}`,forbiddenRoots:getForbiddenRoots()
       })
+      enqueueImportedArchiveOcr(database,archiveOriginalsRoot,{unitId:unit.unitId,unitKey:unit.unitKey,actor,
+        forbiddenRoots:getForbiddenRoots(),pages:result.items.filter(i=>i.status==='imported' && i.pageId).map(i=>({pageId:i.pageId!,fileName:i.fileName}))})
+      return result
     }
   )
 
@@ -409,7 +423,6 @@ export function registerArchiveIpc(ipcMain: Pick<IpcMain, 'handle'>): void {
       const actor = resolveSessionActor()
       const { database, unit } = await resolveCurrentArchiveUnit()
       const result = saveArchiveReviewRevision(database, unit.unitId, input, actor)
-      refreshArchiveCopies(database,archiveOriginalsRoot,unit.unitId,getForbiddenRoots(),{pageId:input.pageId})
       return result
     }
   )
@@ -495,6 +508,7 @@ export function registerArchiveIpc(ipcMain: Pick<IpcMain, 'handle'>): void {
       const { unit } = await resolveCurrentArchiveUnit()
       const picked = await dialog.showOpenDialog({
         title: '选择离线工资档案备份包进行恢复',
+        defaultPath: join(getBackupFolder(),'工资档案自动备份'),
         properties: ['openFile'],
         filters: [{ name: '工资档案离线备份包', extensions: [ARCHIVE_BACKUP_EXTENSION] }]
       })
@@ -748,7 +762,6 @@ export function registerArchiveIpc(ipcMain: Pick<IpcMain, 'handle'>): void {
         },
         actor
       )
-      refreshArchiveCopies(database,archiveOriginalsRoot,unit.unitId,getForbiddenRoots(),{pageId:detail.page.pageId})
       invalidateArchiveBridgeReadinessCache()
       return detail
     }
@@ -836,7 +849,6 @@ export function registerArchiveIpc(ipcMain: Pick<IpcMain, 'handle'>): void {
       const actor = resolveSessionActor()
       const { database, unit } = await resolveCurrentArchiveUnit()
       saveArchivePageYearOverride(database, unit.unitId, input, actor)
-      refreshArchiveCopies(database, archiveOriginalsRoot, unit.unitId, getForbiddenRoots(), { pageId: String(input.pageId).trim() })
       invalidateArchiveBridgeReadinessCache()
     }
   )
@@ -857,7 +869,6 @@ export function registerArchiveIpc(ipcMain: Pick<IpcMain, 'handle'>): void {
         },
         actor
       )
-      refreshArchiveCopies(database,archiveOriginalsRoot,unit.unitId,getForbiddenRoots(),{batchId:meta.batchId})
       invalidateArchiveBridgeReadinessCache()
       return meta
     }
@@ -916,7 +927,8 @@ export function registerArchiveIpc(ipcMain: Pick<IpcMain, 'handle'>): void {
           pageId: String(input?.pageId ?? '').trim(),
           jpegBase64: String(input?.jpegBase64 ?? ''),
           width: Number(input?.width ?? 0),
-          height: Number(input?.height ?? 0)
+          height: Number(input?.height ?? 0),
+          expectedRevision: input?.expectedRevision ? String(input.expectedRevision) : undefined
         },
         actor
       )

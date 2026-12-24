@@ -66,6 +66,9 @@ const props = defineProps<{
   databasePath: string
   initialTab?: string
   licenseValid?: boolean
+  canArchiveExport?: boolean
+  canArchiveCollect?: boolean
+  canArchiveReview?: boolean
   resolveBudgetProjectCodes?: (unit?: BudgetProjectCodeTargetUnit) => Promise<BudgetProjectCodeResult>
 }>()
 
@@ -75,6 +78,31 @@ const emit = defineEmits<{
   (event: 'openWorksheet', worksheetName: string): void
 }>()
 
+const archiveRecoveryBusy=ref(false)
+async function restoreArchiveFromSettings(mode:'fresh-directory'|'replace-archive-only'){
+  if(!props.canArchiveExport || archiveRecoveryBusy.value)return
+  try{await ElMessageBox.confirm(mode==='fresh-directory'?'仅在目标档案目录为空时恢复，工资表保持不动。':'将覆盖现有档案索引，工资表保持不动。','恢复工资档案',{type:'warning'})}catch{return}
+  archiveRecoveryBusy.value=true
+  try{
+    const result=await window.salaryApi.payrollArchive.restoreOfflineBackup(mode)
+    if(result.cancelled)return
+    ElMessage.success('已恢复 '+(result.restoredOriginals??0)+' 份工资档案原件')
+    emit('changed')
+  }catch(err){ElMessage.error(err instanceof Error?err.message:String(err))}
+  finally{archiveRecoveryBusy.value=false}
+}
+async function exportArchiveFromSettings(){
+  if(!props.canArchiveExport || archiveRecoveryBusy.value)return
+  archiveRecoveryBusy.value=true
+  try{
+    const result=await window.salaryApi.payrollArchive.exportOfflineBackup()
+    if(!result.cancelled)ElMessage.success('已导出完整工资档案离线备份')
+  }catch(err){ElMessage.error(err instanceof Error?err.message:String(err))}
+  finally{archiveRecoveryBusy.value=false}
+}
+async function openArchiveImportFromSettings(){
+  try{await window.salaryApi.payrollArchive.openWatchFolder()}catch(err){ElMessage.error(String(err))}
+}
 const fullBackups = ref<BackupSummary[]>([])
 const fullBackupsLoading = ref(false)
 const creatingFullBackup = ref(false)
@@ -1154,16 +1182,19 @@ function formatSize(bytes: number): string {
             </el-form-item>
 
             <el-divider content-position="left">工资档案</el-divider>
-            <el-form-item label="自动上传服务中台">
+            <el-form-item v-if="props.canArchiveReview" label="自动同步服务中台">
               <el-switch
                 :model-value="archiveAutoUploadEnabled"
                 @change="onArchiveAutoUploadSwitchChange"
               />
               <div class="unit-option-hint">
-                默认开启：扫描识别完成后自动上传就绪页到服务中台；关闭后仅在本机保存，不再自动上传（仍可随时手动点「确认发布」上传）。
+                默认开启：识别、匹配、人工修改完成后自动同步；关闭后仅本地保存，重新开启后继续未同步任务。
               </div>
             </el-form-item>
 
+            <el-form-item v-if="props.canArchiveCollect" label="采集目录">
+              <el-button @click="openArchiveImportFromSettings">打开数据导入目录</el-button>
+            </el-form-item>
             <div>
               <el-button
                 type="primary"
@@ -1491,6 +1522,15 @@ function formatSize(bytes: number): string {
         </div>
 
         <div v-if="dataMaintenanceView === 'backup'">
+        <div v-if="props.canArchiveExport" class="settings-section">
+          <h4>工资档案 · 高级恢复</h4>
+          <p>原件与档案索引由程序自动备份，默认保留最近三代完整备份；网络查验图不替代原件备份。自动包位于数据目录 backups/工资档案自动备份。</p>
+          <div class="backup-actions">
+            <el-button :loading="archiveRecoveryBusy" @click="exportArchiveFromSettings">导出独立离线包</el-button>
+            <el-button :loading="archiveRecoveryBusy" @click="restoreArchiveFromSettings('fresh-directory')">换机恢复</el-button>
+            <el-button type="warning" plain :loading="archiveRecoveryBusy" @click="restoreArchiveFromSettings('replace-archive-only')">仅恢复工资档案</el-button>
+          </div>
+        </div>
         <div class="settings-section">
           <h4>全量备份</h4>
           <p>包含：业务数据库、发票图片/附件、数据导入、工资数据、数据输出。保留：本机授权、备份库、登录缓存。</p>
