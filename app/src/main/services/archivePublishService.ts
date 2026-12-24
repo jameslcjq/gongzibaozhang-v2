@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { checkArchiveArithmetic } from '../../shared/archiveArithmetic'
 import { writeFileSync } from 'node:fs'
 import type { Database } from 'better-sqlite3'
 import type {
@@ -16,7 +17,7 @@ import type {
   ArchiveUnitInfo
 } from '../../shared/archiveTypes'
 import { getUniqueDataOutputPath } from '../config/paths'
-import { getArchiveBatchMetadata, getArchivePageYearOverride, listArchiveBatchPages } from './archiveService'
+import { getArchiveBatchMetadata, getArchivePageBusinessYear, listArchiveBatchPages } from './archiveService'
 import { buildSchoolTeacherIndex, getEnrichedArchivePageDetail } from './archiveAutoMatchService'
 import { readArchiveOriginal } from './archiveStorage'
 
@@ -156,6 +157,7 @@ const ISSUE_KIND_ORDER: Record<ArchiveBatchIssueKind, number> = {
   duplicate_name: 0,
   suspected_void: 1,
   unknown_layout: 2,
+  arithmetic_mismatch: 2,
   unprocessed_page: 3,
   unmatched: 4
 }
@@ -197,9 +199,16 @@ export function getArchiveBatchPublishState(
 
     const detail = getEnrichedArchivePageDetail(db, unitId, page.pageId, unitKey, teachers)
     const latestRunId = detail.runs[detail.runs.length - 1]?.runId ?? ''
+    if(detail.layoutMeta?.templateVerified===false){
+      unknownLayoutRowCount++;issues.push({kind:'unknown_layout',pageId:page.pageId,pageNo:page.pageNo,name:'整页版式',changeSummary:'',note:'标题已识别，但列名及列结构未充分验证，请核对原件后重新识别'})
+    }
     for (const row of detail.rows) {
       if (latestRunId && row.runId !== latestRunId) continue
       if (row.matchStatus === 'ready') {
+        if(detail.layoutMeta?.templateVerified===true&&checkArchiveArithmetic(row.latestRevision?.reviewedCells??row.rawCells,detail.layoutMeta.headings).conflict){
+          issues.push({kind:'arithmetic_mismatch',pageId:page.pageId,pageNo:page.pageNo,rowId:row.rowId,runId:row.runId,rowIndex:row.rowIndex,name:row.structured?.name||'金额异常',changeSummary:'',note:'工资小计、增资或补发算式不一致；核对原件后修正明细。'})
+          continue
+        }
         readyRowCount += 1
       } else if (row.matchStatus === 'duplicate_name') {
         duplicateRowCount += 1
@@ -463,6 +472,8 @@ export function buildArchiveBatchPublishPayload(
 
   for (const page of batchPages) {
     const detail = getEnrichedArchivePageDetail(db, unit.unitId, page.pageId, unit.unitKey, teachers)
+    if(getArchivePageBusinessYear(db,unit.unitId,page.pageId)===0||detail.layoutMeta?.templateVerified===false||
+      (detail.layoutMeta?.templateVerified===true&&detail.rows.some(r=>r.runId===detail.runs.at(-1)?.runId&&r.matchStatus==='ready'&&checkArchiveArithmetic(r.latestRevision?.reviewedCells??r.rawCells,detail.layoutMeta!.headings).conflict)))continue
     const layout = computePageWhitelistMaskLayout(detail)
     const latestRunId = detail.runs[detail.runs.length - 1]?.runId ?? ''
 
@@ -488,7 +499,7 @@ export function buildArchiveBatchPublishPayload(
 
     if (readyItemsForPage.length === 0) continue
 
-    const pageYear = getArchivePageYearOverride(db, unit.unitId, page.pageId)
+    const pageYear = getArchivePageBusinessYear(db, unit.unitId, page.pageId)
     const payloadPage: ArchivePublishPayloadPage = {
       ...(pageYear !== undefined ? { archiveYear: pageYear } : {}),
       pageId: page.pageId,

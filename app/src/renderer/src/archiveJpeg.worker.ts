@@ -1,7 +1,7 @@
 // One job per worker. No network reads, filesystem access or persistent cache.
-type Input = { dataUrl: string; turn: 0 | 1 | 2 | 3; maxBytes: number }
+type Input = { dataUrl: string; turn: 0 | 1 | 2 | 3; maxBytes: number; angle?: number }
 
-async function encode({dataUrl, turn, maxBytes}: Input) {
+async function encode({dataUrl, turn, maxBytes, angle = 0}: Input) {
   const prefix = /^data:(image\/(?:png|jpeg));base64,/.exec(dataUrl)
   if (!prefix) throw new Error('原件图像格式无效')
   const raw = atob(dataUrl.slice(prefix[0].length))
@@ -22,7 +22,7 @@ async function encode({dataUrl, turn, maxBytes}: Input) {
       ctx.fillStyle = '#ffffff'
       ctx.fillRect(0, 0, width, height)
       ctx.translate(width / 2, height / 2)
-      ctx.rotate(turn * Math.PI / 2)
+      ctx.rotate(turn * Math.PI / 2 - angle * Math.PI / 180)
       const w = swap ? height : width
       const h = swap ? width : height
       ctx.drawImage(image, -w / 2, -h / 2, w, h)

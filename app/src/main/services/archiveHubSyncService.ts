@@ -16,7 +16,8 @@ import type {
 import { assertDevelopmentExternalAction, isIsolatedDevelopment } from '../config/developmentIsolation'
 import { dataRoot } from '../config/paths'
 import { buildSchoolTeacherIndex, getEnrichedArchivePageDetail } from './archiveAutoMatchService'
-import { getArchiveBatchMetadata, getArchivePageYearOverride, listArchiveBatches, listArchiveBatchPages } from './archiveService'
+import { checkArchiveArithmetic } from '../../shared/archiveArithmetic'
+import { getArchiveBatchMetadata, getArchivePageBusinessYear, listArchiveBatches, listArchiveBatchPages } from './archiveService'
 
 import { getHardwareIdentity } from './hardwareFingerprint'
 import { getSavedLicenseKey } from './licenseService'
@@ -1086,15 +1087,16 @@ export function archiveHubContentRevision(db: Database, unitId: string, detail: 
   return createHash('sha256').update(JSON.stringify({
     page: detail.page, runs: detail.runs, rows: detail.rows, layout: detail.layoutMeta,
     orientationReview: detail.orientationReview, title: meta.title, year: meta.archiveYear,
-    changeType: meta.changeType, yearOverride: getArchivePageYearOverride(db, unitId, detail.page.pageId)
+    changeType: meta.changeType, yearOverride: getArchivePageBusinessYear(db, unitId, detail.page.pageId)
   })).digest('hex')
 }
 
 function isAutomaticPageReady(detail:ArchivePageDetail):boolean {
-  if(!detail.page.runCount || detail.orientationReview || !detail.layoutMeta?.bands.length) return false
+  if(!detail.page.runCount || detail.orientationReview || !detail.layoutMeta?.bands.length || detail.layoutMeta.templateVerified===false) return false
   return !detail.rows.some(r=>r.runId===detail.runs.at(-1)?.runId &&
     (['duplicate_name','suspected_void','unmatched'].includes(r.matchStatus??'') ||
-      (r.kind==='unknown' && !r.voided && r.matchStatus!=='local_only')))
+      (r.kind==='unknown' && !r.voided && r.matchStatus!=='local_only') ||
+      (detail.layoutMeta?.templateVerified===true && r.matchStatus==='ready' && checkArchiveArithmetic(r.latestRevision?.reviewedCells??r.rawCells,detail.layoutMeta.headings).conflict)))
 }
 type AutoTarget={pageId:string;batchId:string;revision:string}
 const automaticPlanCache=new WeakMap<Database,Map<string,{token:string;time:number;targets:AutoTarget[]}>>()
@@ -1204,6 +1206,11 @@ async function publishArchivePageToHubLocked(
     }
   }
 
+  if(getArchivePageBusinessYear(db,unitId,input.pageId)===0)throw new Error('归属年份仍待确认，请确认整页年份后发布')
+  if(detail.layoutMeta?.templateVerified===false || (detail.layoutMeta?.templateVerified===true && detail.rows.some(r=>r.runId===detail.runs.at(-1)?.runId&&r.matchStatus==='ready'&&checkArchiveArithmetic(r.latestRevision?.reviewedCells??r.rawCells,detail.layoutMeta!.headings).conflict))){
+    throw new Error('表格版式或金额算式仍待确认，不允许自动或手工发布该页')
+  }
+
   if (!detail.layoutMeta || detail.layoutMeta.bands.length === 0) {
     return {
       pageId: input.pageId,
@@ -1263,8 +1270,8 @@ async function publishArchivePageToHubLocked(
 
   const jpegBytes = decodeJpegBase64(input.jpegBase64)
   const cloudSha256 = createHash('sha256').update(jpegBytes).digest('hex')
-  const titleBase = batchMeta.title || batchMeta.batchId
-  const pageYear = getArchivePageYearOverride(db, unitId, input.pageId)
+  const titleBase = detail.layoutMeta?.document?.title || batchMeta.title || batchMeta.batchId
+  const pageYear = getArchivePageBusinessYear(db, unitId, input.pageId)
   const title = sanitizeSummary(pageYear !== undefined ? '归属' + pageYear + '年 · ' + titleBase :
     titleBase.includes(String(batchMeta.archiveYear)) ? titleBase : `${batchMeta.archiveYear}年 ${titleBase}`
   ) || `${batchMeta.archiveYear}年工资变动花名册`

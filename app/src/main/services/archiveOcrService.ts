@@ -12,7 +12,8 @@ import type {
   ArchiveRowKind
 } from '../../shared/archiveTypes'
 import { ARCHIVE_MAX_ORIGINAL_BYTES, readArchiveOriginal } from './archiveStorage'
-import { recordArchiveOcrRun } from './archiveService'
+import { recordArchiveOcrRun,saveArchiveReviewRevision } from './archiveService'
+import { checkArchiveArithmetic } from '../../shared/archiveArithmetic'
 import { detectSuspectedVoidRowIndices } from './archiveStrikethrough'
 import { ArchiveOcrPersistentWorker } from './archiveOcrPersistentWorker'
 
@@ -21,6 +22,8 @@ export const ARCHIVE_OCR_EXPECTED_ENGINE_SHA256 =
 
 const MAX_STDOUT_BYTES = 2 * 1024 * 1024
 const DEFAULT_OCR_TIMEOUT_MS = 90_000
+
+import type { ArchiveDocumentMetadata } from '../../shared/archiveTypes'
 
 export type ArchiveOcrWorkerPayload = {
   v: 1
@@ -36,6 +39,10 @@ export type ArchiveOcrWorkerPayload = {
   headings: string[]
   rows: string[][]
   warnings: string[]
+  document?: ArchiveDocumentMetadata
+  templateVerified?: boolean
+  suspectedVoidIndices?: number[]
+  mergedNameLinks?: Array<{rowIndex:number;nameRowIndex:number}>
 }
 
 export type ArchiveOcrRuntimeConfig = {
@@ -117,6 +124,24 @@ export function validateArchiveOcrPayload(
     throw new Error('离线 OCR 结果校验失败，已拒绝落库')
   }
 
+  const doc=r.document
+  if(doc!==undefined){
+    if(!doc || typeof doc!=='object' || Array.isArray(doc))throw new Error('档案标题元数据无效')
+    const d=doc as Record<string,unknown>
+    if((d.title!==undefined&&(typeof d.title!=='string'||d.title.length>160))||
+       (d.changeType!==undefined&&!['salary_standard','grade_promotion','probation_regular','post_appointment','other'].includes(String(d.changeType)))||
+       (d.explicitYear!==undefined&&(!Number.isInteger(d.explicitYear)||Number(d.explicitYear)<1990||Number(d.explicitYear)>2099))||
+       (d.pageNumber!==undefined&&(!Number.isInteger(d.pageNumber)||Number(d.pageNumber)<1||Number(d.pageNumber)>999))||
+       (d.pageTotal!==undefined&&(!Number.isInteger(d.pageTotal)||Number(d.pageTotal)<1||Number(d.pageTotal)>999))||
+       (d.pageNumber!==undefined&&d.pageTotal!==undefined&&Number(d.pageNumber)>Number(d.pageTotal))||
+       (d.approvalDate!==undefined&&(typeof d.approvalDate!=='string'||!/^\d{4}-\d{2}-\d{2}$/.test(d.approvalDate)))||
+       (d.backpayEndYm!==undefined&&(typeof d.backpayEndYm!=='string'||!/^\d{4}-(0[1-9]|1[0-2])$/.test(d.backpayEndYm))))throw new Error('档案标题元数据校验失败')
+  }
+  if(r.templateVerified!==undefined&&typeof r.templateVerified!=='boolean')throw new Error('版式校验标志无效')
+  if(r.suspectedVoidIndices!==undefined&&(!Array.isArray(r.suspectedVoidIndices)||
+     !r.suspectedVoidIndices.every(i=>Number.isInteger(i)&&i>=0&&i<(rows as unknown[]).length)))throw new Error('划掉行标志无效')
+  if(r.mergedNameLinks!==undefined&&(!Array.isArray(r.mergedNameLinks)||
+    r.mergedNameLinks.some(l=>!l||!Number.isInteger(l.rowIndex)||!Number.isInteger(l.nameRowIndex)||l.rowIndex<0||l.nameRowIndex<=l.rowIndex||l.nameRowIndex>=(rows as unknown[]).length)))throw new Error('合并姓名行位置无效')
   return r as unknown as ArchiveOcrWorkerPayload
 }
 
@@ -705,8 +730,9 @@ export async function runArchivePageOcr(
     }
     const payload = result.page
     const classified = classifyOcrRows(payload)
-    const suspectedVoidIndices = detectSuspectedVoidRowIndices(original.bytes, {
+    const suspectedVoidIndices = payload.suspectedVoidIndices ?? detectSuspectedVoidRowIndices(original.bytes, {
       turn: payload.turn,
+      angle: payload.angle,
       width: payload.width,
       height: payload.height,
       xs: payload.xs,
@@ -724,6 +750,16 @@ export async function runArchivePageOcr(
         actor
       })
 
+      if(payload.templateVerified===true){
+        for(const [rowIndex,row] of classified.rows.entries()){
+          if(row.kind==='unknown'||suspectedVoidIndices.includes(rowIndex))continue
+          if(/合计|小计|总计|姓名/.test(row.cells.slice(0,3).join('')))continue
+          const result=checkArchiveArithmetic(row.cells,payload.headings)
+          if(!result.correction)continue
+          const corrected=[...row.cells];corrected[result.correction.index]=result.correction.value
+          saveArchiveReviewRevision(db,input.unitId,{pageId:input.pageId,rowId:recorded.rowIds[rowIndex],runId:recorded.runId,reviewedCells:corrected},'OCR双重算式核验')
+        }
+      }
       db.prepare(
         `UPDATE archive_jobs
          SET status = 'succeeded', attempts = ?, payload_json = ?, error_message = NULL, updated_at = CURRENT_TIMESTAMP
@@ -741,7 +777,8 @@ export async function runArchivePageOcr(
           bands: payload.bands,
           headings: payload.headings,
           warnings: payload.warnings,
-          suspectedVoidIndices
+          suspectedVoidIndices,
+          document:payload.document,templateVerified:payload.templateVerified,mergedNameLinks:payload.mergedNameLinks
         }),
         input.unitId,
         jobId

@@ -53,6 +53,8 @@ export type ArchiveUpdatePageYearInput = { pageId: string; archiveYear: number |
 export type ArchiveBatchSummary = {
   /** 人工整页归属年度，不覆盖原始起薪年月。 */
   pageYearOverrides?: Record<string, number>
+  /** 标题明确的业务年或可靠文件证据推断的整页归属，不改变实际起薪年月。 */
+  pageDocumentYears?: Record<string, number>
   businessYears?: number[]
   /** 工资测算仍按实际起薪年度，不能被人工归档分类改变。 */
   payrollYears?: number[]
@@ -110,6 +112,16 @@ export type ArchiveRowBindingItem = {
   reason: string | null
 }
 
+export type ArchiveDocumentMetadata = {
+  title?: string
+  changeType?: ArchiveBatchChangeType
+  explicitYear?: number
+  approvalDate?: string
+  pageNumber?: number
+  pageTotal?: number
+  backpayEndYm?: string
+}
+
 export type ArchivePageOcrLayoutMeta = {
   runId: string
   template: string
@@ -122,6 +134,9 @@ export type ArchivePageOcrLayoutMeta = {
   headings: string[]
   warnings: string[]
   suspectedVoidIndices?: number[]
+  document?: ArchiveDocumentMetadata
+  templateVerified?: boolean
+  mergedNameLinks?: Array<{rowIndex:number;nameRowIndex:number}>
 }
 
 export type ArchiveRowMatchStatus =
@@ -540,6 +555,7 @@ export type ArchiveBatchIssueKind =
   | 'suspected_void'
   | 'unmatched'
   | 'unknown_layout'
+  | 'arithmetic_mismatch'
   | 'unprocessed_page'
 
 export type ArchiveBatchIssueItem = {

@@ -213,7 +213,7 @@ export function queryArchiveRosterTable(
         const alignedHeadings = alignedObj ? alignedObj.headings : headings
         const aligned = alignedObj ? alignedObj.cells : rawCells
         const cal = row.calibration?.salary
-        if (filterYear !== null && rowArchiveYear(cal?.effectiveYm,batch,batch.pageYearOverrides?.[page.pageId]) !== filterYear) continue
+        if (filterYear !== null && rowArchiveYear(cal?.effectiveYm,batch,batch.pageYearOverrides?.[page.pageId]??batch.pageDocumentYears?.[page.pageId]) !== filterYear) continue
         const fields = row.structured?.fields ?? {}
 
         const name = String(row.matchedTeacher?.name || row.structured?.name || '').trim()
@@ -282,7 +282,7 @@ export function queryArchiveRosterTable(
           seq: seq++,
           batchId: batch.batchId,
           batchTitle: batch.title || batch.batchId,
-          archiveYear: rowArchiveYear(cal?.effectiveYm,batch,batch.pageYearOverrides?.[page.pageId]),
+          archiveYear: rowArchiveYear(cal?.effectiveYm,batch,batch.pageYearOverrides?.[page.pageId]??batch.pageDocumentYears?.[page.pageId]),
           changeType: batch.pageTypes?.[page.pageId] || batch.changeType,
           rosterKind: batchKind,
           pageId: page.pageId,
@@ -834,7 +834,7 @@ export function queryArchivePersonRecords(
         records.push({
           batchId: batch.batchId,
           batchTitle: batch.title || batch.batchId,
-          archiveYear: rowArchiveYear(cal?.effectiveYm,batch,batch.pageYearOverrides?.[page.pageId]),
+          archiveYear: rowArchiveYear(cal?.effectiveYm,batch,batch.pageYearOverrides?.[page.pageId]??batch.pageDocumentYears?.[page.pageId]),
           changeType: batch.pageTypes?.[page.pageId] || batch.changeType,
           pageId: page.pageId,
           pageNo: page.pageNo,

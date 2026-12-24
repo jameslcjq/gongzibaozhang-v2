@@ -197,9 +197,10 @@ function findHeadingIndex(headings: readonly string[], pattern: RegExp): number 
 /** 从 OCR 识别单元格与表头中结构化提取姓名、工作时间、人员编号、合计行标记与变动摘要。 */
 export function extractRowStructuredSummary(
   cells: readonly string[],
-  headings: readonly string[] = []
+  headings: readonly string[] = [],
+  verified=false
 ): ArchiveRowStructuredSummary {
-  const aligned = alignRowCellsToHeadings(cells, headings)
+  const aligned = alignRowCellsToHeadings(cells, headings,verified)
   const normHeadings = aligned.headings
   const safeCells = aligned.cells
 
@@ -662,13 +663,20 @@ function findTeacherCandidatesForRow(
   disambiguatedBy: string
 } {
   const normName = normalizeTeacherName(structured.name)
-  if (!normName) return { unique: null, candidates: [], disambiguatedBy: '' }
   const hits = indexByName.get(normName) ?? []
-  if (hits.length === 0) return { unique: null, candidates: [], disambiguatedBy: '' }
-  if (structured.nameCleaned && hits.length === 1 && structured.personnelNo && hits[0].personnelNo &&
+  if(!hits.length){
+    const all=structured.personnelNo?Array.from(new Map(Array.from(indexByName.values()).flat().map(t=>[t.key,t])).values()):[]
+    const exactNo=all.filter(t=>t.personnelNo===structured.personnelNo&&!t.personnelNo.startsWith('AUTO-'))
+    const strong=exactNo.filter(t=>structured.workStartMonth&&t.workStartMonth===structured.workStartMonth)
+    const distanceOne=(a:string,b:string)=>a.length===b.length&&[...a].filter((c,i)=>c!==[...b][i]).length<=1
+    if(strong.length===1&&(!normName||distanceOne(normalizeTeacherName(strong[0].name),normName)))return {unique:strong[0],candidates:strong,disambiguatedBy:'编号及参加工作年月一致'}
+    return { unique:null,candidates:exactNo,disambiguatedBy:'缺少可靠身份依据' }
+  }
+  if (hits.length === 1 && structured.personnelNo && hits[0].personnelNo &&
       !hits[0].personnelNo.startsWith('AUTO-') && hits[0].personnelNo !== structured.personnelNo) {
     return { unique: null, candidates: hits, disambiguatedBy: '人员编号冲突，待确认' }
   }
+  if (hits.length === 1 && structured.workStartMonth && hits[0].workStartMonth && hits[0].workStartMonth!==structured.workStartMonth) return {unique:null,candidates:hits,disambiguatedBy:'参加工作年月冲突，待确认'}
   if (hits.length === 1) return { unique: hits[0], candidates: hits, disambiguatedBy: '唯一姓名命中' }
 
   // 重名二次消歧：优先按人员编号精确命中，其次按参加工作时间(YYYY-MM)精确命中
@@ -759,82 +767,85 @@ type CarryOverIdentity = {
   personnelNo: string
   workStartMonth: string
   boundPersonId: string | null
-  source: 'prev_row' | 'prev_page'
+  source: 'prev_row' | 'prev_page' | 'next_merged'
   sourcePageNo: number
+  serial?: number
 }
 
-/**
- * 向上查找同批次紧邻上一页的最后一条有效人员记录（供本页第一行缺姓名时的跨页续行沿用）。
- * 若上一页尚未识别则停止向上跨越，防止跳页错配。
- */
-function resolvePreviousPageCarryOver(
-  db: Database,
-  unitId: string,
-  batchId: string,
-  currentPageNo: number
-): CarryOverIdentity | null {
-  const prevPages = db
-    .prepare<[string, string, number], { page_id: string; page_no: number }>(
-      `SELECT page_id, page_no FROM archive_pages
-       WHERE unit_id = ? AND batch_id = ? AND page_no < ?
-       ORDER BY page_no DESC
-       LIMIT 3`
-    )
-    .all(unitId, batchId, currentPageNo)
-
-  for (const prevPage of prevPages) {
-    const prevDetail = getArchivePageDetail(db, unitId, prevPage.page_id)
-    const prevLatestRunId = prevDetail.runs[prevDetail.runs.length - 1]?.runId ?? ''
-    const prevRows = prevLatestRunId
-      ? prevDetail.rows.filter((r) => r.runId === prevLatestRunId)
-      : prevDetail.rows
-    if (prevRows.length === 0) {
-      // 紧邻上一页未识别，不可跳过它去拿更早页的姓名
-      return null
-    }
-    const prevHeadings = prevDetail.layoutMeta?.headings ?? []
-    for (let i = prevRows.length - 1; i >= 0; i -= 1) {
-      const row = prevRows[i]
-      if (row.kind === 'unknown' || row.voided) continue
-      const cells = row.latestRevision?.reviewedCells ?? row.rawCells
-      const structured = extractRowStructuredSummary(cells, prevHeadings)
-      if (structured.isSummaryRow) continue
-      if (structured.name) {
-        return {
-          name: structured.name,
-          personnelNo: structured.personnelNo,
-          workStartMonth: structured.workStartMonth,
-          boundPersonId: row.activeBinding?.personId ?? null,
-          source: 'prev_page',
-          sourcePageNo: prevPage.page_no
-        }
-      }
-      if (row.activeBinding?.personId) {
-        const pos = db
-          .prepare<[string, string], { historical_name: string; personnel_no: string }>(
-            `SELECT historical_name, personnel_no FROM archive_positions
-             WHERE unit_id = ? AND person_id = ?
-             ORDER BY first_month DESC LIMIT 1`
-          )
-          .get(unitId, row.activeBinding.personId)
-        if (pos?.historical_name) {
-          return {
-            name: pos.historical_name,
-            personnelNo: pos.personnel_no || '',
-            workStartMonth: '',
-            boundPersonId: row.activeBinding.personId,
-            source: 'prev_page',
-            sourcePageNo: prevPage.page_no
-          }
-        }
-      }
-    }
+function serialForRow(cells:readonly string[],headings:readonly string[]):number|undefined{
+  const aligned=alignRowCellsToHeadings(cells,headings,true)
+  const idx=aligned.headings.findIndex(h=>/^序号$/.test(normalizeHeading(h)))
+  if(idx<0)return undefined
+  const v=String(aligned.cells[idx]??'').trim()
+  return /^\d{1,5}$/.test(v)?Number(v):undefined
+}
+function blankSerial(cells:readonly string[],headings:readonly string[]):boolean{
+  const aligned=alignRowCellsToHeadings(cells,headings,true)
+  const idx=aligned.headings.findIndex(h=>/^序号$/.test(normalizeHeading(h)))
+  return isContinuationSerialCell(aligned.cells[idx>=0?idx:0]??'')
+}
+function samePrintedDocument(prev:ArchivePageDetail,now:ArchivePageDetail):boolean{
+  const a=prev.layoutMeta?.document,b=now.layoutMeta?.document
+  if(!a||!b||!a.title||!b.title||a.title.replace(/\s/g,'')!==b.title.replace(/\s/g,'')||
+      !a.changeType||a.changeType!==b.changeType||
+      !a.pageTotal||a.pageTotal!==b.pageTotal||a.pageNumber===undefined||b.pageNumber!==a.pageNumber+1)return false
+  if(a.approvalDate&&b.approvalDate)return a.approvalDate===b.approvalDate
+  return Boolean(a.explicitYear&&a.explicitYear===b.explicitYear&&(!a.approvalDate&&!b.approvalDate))
+}
+/** 跨页仅使用同一套已验证印刷页码的紧邻前页。缺页/换文件/旧识别无证明时不沿用。 */
+function resolvePreviousPageCarryOver(db:Database,unitId:string,batchId:string,currentPageNo:number,currentDetail:ArchivePageDetail):CarryOverIdentity|null{
+  const prev=db.prepare('SELECT page_id FROM archive_pages WHERE unit_id=? AND batch_id=? AND page_no=?').get(unitId,batchId,currentPageNo-1) as {page_id:string}|undefined
+  if(!prev)return null
+  const d=getArchivePageDetail(db,unitId,prev.page_id)
+  if(!samePrintedDocument(d,currentDetail)||d.layoutMeta?.templateVerified===false||currentDetail.layoutMeta?.templateVerified===false)return null
+  const prevRows=d.rows.filter(r=>r.runId===d.runs.at(-1)?.runId)
+  const headings=d.layoutMeta?.headings??[]
+  const decisions=loadPageRowDecisions(db,unitId,d.page.pageId)
+  let identity:CarryOverIdentity|null=null
+  for(const row of prevRows){
+    const cells=row.latestRevision?.reviewedCells??row.rawCells
+    const st=extractRowStructuredSummary(cells,headings,d.layoutMeta?.templateVerified===true)
+    if(st.isSummaryRow||!hasSubstantiveRowContent(cells))continue
+    if(row.voided||row.kind==='unknown'||decisions[row.rowId]?.localOnly){identity=null;continue}
+    if(st.name){
+      identity={name:st.name,personnelNo:st.personnelNo,workStartMonth:st.workStartMonth,
+        boundPersonId:row.activeBinding?.personId??null,source:'prev_page',sourcePageNo:currentPageNo-1,serial:serialForRow(cells,headings)}
+    }else if(!identity||!canInheritRecord(cells,headings,st,identity,undefined,true))identity=null
   }
-  return null
+  if(!identity||identity.serial===undefined)return null
+  const next=currentDetail.rows.filter(r=>r.runId===currentDetail.runs.at(-1)?.runId&&!r.voided&&r.kind!=='unknown')
+    .find(r=>!extractRowStructuredSummary(r.latestRevision?.reviewedCells??r.rawCells,currentDetail.layoutMeta?.headings??[],true).isSummaryRow && extractRowStructuredSummary(r.latestRevision?.reviewedCells??r.rawCells,currentDetail.layoutMeta?.headings??[],true).name)
+  if(!next)return null
+  const nextSerial=serialForRow(next.latestRevision?.reviewedCells??next.rawCells,currentDetail.layoutMeta?.headings??[])
+  return nextSerial===identity.serial+1?identity:null
 }
-
-function formatInheritanceTag(source: 'prev_row' | 'prev_page', sourcePageNo: number): string {
-  return source === 'prev_page' ? `姓名沿用第${sourcePageNo}页末行` : '姓名沿用上一行'
+function canInheritRecord(cells:readonly string[],headings:readonly string[],s:ArchiveRowStructuredSummary,
+  carry:CarryOverIdentity| null,kind?:ArchiveRowDetail['kind'],checkingPrevious=false):boolean{
+  if(!carry||!hasSubstantiveRowContent(cells)||!hasValidContinuationSalarySignal(cells))return false
+  // Explicit new serial or personnel number always beats the previous row.
+  const serial=serialForRow(cells,headings)
+  if(serial!==undefined&&serial!==carry.serial)return false
+  if(s.personnelNo&&(!carry.personnelNo||s.personnelNo!==carry.personnelNo))return false
+  if(s.workStartMonth&&carry.workStartMonth&&s.workStartMonth!==carry.workStartMonth)return false
+  return blankSerial(cells,headings)||(serial!==undefined&&serial===carry.serial&&Boolean(s.personnelNo))||
+    (kind==='continuation'&&serial===undefined&&!s.personnelNo&&headings.every(h=>/^列\d+$/.test(h))&&blankSerial(cells,headings))
+}
+function linkedMergedIdentity(detail:ArchivePageDetail,row:ArchiveRowDetail,headings:readonly string[],decisions:ReturnType<typeof loadPageRowDecisions>):CarryOverIdentity|null{
+  const link=detail.layoutMeta?.mergedNameLinks?.find(l=>l.rowIndex===row.rowIndex)
+  if(!link||detail.layoutMeta?.templateVerified!==true)return null
+  const next=detail.rows.find(r=>r.runId===row.runId&&r.rowIndex===link.nameRowIndex)
+  if(!next||next.voided||next.kind==='unknown'||decisions[next.rowId]?.localOnly||
+      detail.layoutMeta?.suspectedVoidIndices?.includes(next.rowIndex))return null
+  const cells=next.latestRevision?.reviewedCells??next.rawCells
+  const st=extractRowStructuredSummary(cells,headings,true)
+  const current=extractRowStructuredSummary(row.latestRevision?.reviewedCells??row.rawCells,headings,true)
+  if(!st.name|| (current.personnelNo&&st.personnelNo&&current.personnelNo!==st.personnelNo)||
+      (current.workStartMonth&&st.workStartMonth&&current.workStartMonth!==st.workStartMonth))return null
+  return {name:st.name,personnelNo:current.personnelNo||st.personnelNo,workStartMonth:current.workStartMonth||st.workStartMonth,
+    boundPersonId:next.activeBinding?.personId??null,source:'next_merged',sourcePageNo:detail.page.pageNo,serial:serialForRow(cells,headings)}
+}
+function formatInheritanceTag(source:CarryOverIdentity['source'],sourcePageNo:number):string{
+  return source==='prev_page'?`姓名沿用第${sourcePageNo}页末行（印刷页码已核对）`:source==='next_merged'?'姓名来自下方合并单元格':'姓名沿用上一行'
 }
 
 /** 对指定档案页执行自动人员匹配：支持页内/跨页无姓名续行沿用上一行姓名；唯一命中静默落账，重名/划掉拦截，查无此人发布时自动跳过。 */
@@ -857,7 +868,7 @@ export function autoMatchArchivePageRows(
     db,
     unitId,
     detail.page.batchId,
-    detail.page.pageNo
+    detail.page.pageNo,detail
   )
 
   // 安全闸门：统计本页是否存在至少 1 行自带有效姓名。若整页 0 有效姓名（如倒置/模糊乱码页），严禁跨页套用上一页末人！
@@ -881,13 +892,17 @@ export function autoMatchArchivePageRows(
 
   for (const row of detail.rows) {
     if (latestRunId && row.runId !== latestRunId) continue
-    if (row.kind === 'unknown') continue
+    if (row.kind === 'unknown') {carry=null;continue}
 
     const cells = row.latestRevision?.reviewedCells ?? row.rawCells
-    const rawStructured = extractRowStructuredSummary(cells, headings)
+    const rawStructured = extractRowStructuredSummary(cells, headings,detail.layoutMeta?.templateVerified===true)
     if (rawStructured.isSummaryRow) {
+      if(!isOcrTableHeaderRow(cells))carry=null
       continue
     }
+    const decision=decisions[row.rowId]
+    if(row.voided||decision?.localOnly){carry=null;if(row.voided)voidedCount++;else localOnlyCount++;continue}
+    if(suspectedSet.has(row.rowIndex)&&!decision?.dismissedSuspectedVoid){carry=null;suspectedVoidCount++;continue}
 
     const hasOwnName = Boolean(rawStructured.name)
     let inheritedCarry: CarryOverIdentity | null = null
@@ -899,54 +914,21 @@ export function autoMatchArchivePageRows(
         workStartMonth: rawStructured.workStartMonth,
         boundPersonId: row.activeBinding?.personId ?? null,
         source: 'prev_row',
-        sourcePageNo: detail.page.pageNo
+        sourcePageNo: detail.page.pageNo,serial:serialForRow(cells,headings)
       }
-    } else if (
-      hasSubstantiveRowContent(cells) &&
-      carry &&
-      (carry.source !== 'prev_page' ||
-        (isContinuationSerialCell(cells[0] ?? '') && hasValidContinuationSalarySignal(cells)))
-    ) {
-      inheritedCarry = carry
-      structured = {
-        ...rawStructured,
-        name: carry.name,
-        personnelNo: rawStructured.personnelNo || carry.personnelNo,
-        workStartMonth: rawStructured.workStartMonth || carry.workStartMonth
-      }
+    } else {
+      inheritedCarry=linkedMergedIdentity(detail,row,headings,decisions)??(canInheritRecord(cells,headings,rawStructured,carry,row.kind)?carry:null)
+      if(inheritedCarry)structured={...rawStructured,name:inheritedCarry.name,personnelNo:rawStructured.personnelNo||inheritedCarry.personnelNo,workStartMonth:rawStructured.workStartMonth||inheritedCarry.workStartMonth}
+      else carry=null
     }
 
-    if (row.voided) {
-      voidedCount += 1
-      continue
+    // A blank-name record without independent identity/verified continuation is
+    // an issue, not a silently skipped non-main row.
+    if(!structured.name&&!decision?.manualTeacherKey&&!structured.personnelNo){
+      unmatchedCount++;continue
     }
-    const decision = decisions[row.rowId]
-    if (decision?.localOnly) {
-      localOnlyCount += 1
-      continue
-    }
-
-    // 清理旧版本在整页 0 有效姓名乱码页上产生的跨页误沿用绑定
-    if (!pageHasOwnNamedRow && !hasOwnName && row.activeBinding) {
-      revokeArchiveBinding(
-        db,
-        unitId,
-        { bindingId: row.activeBinding.bindingId, reason: '清理整页无有效姓名的跨页误沿用绑定' },
-        actor
-      )
-      unmatchedCount += 1
-      continue
-    }
-
-    // 既无自有姓名也无法沿用且非主行（如首页纯空白/未知续行）直接跳过
-    if (!structured.name && row.kind === 'continuation') {
-      continue
-    }
-
-    const isSuspectedVoid = suspectedSet.has(row.rowIndex) && !decision?.dismissedSuspectedVoid
-    if (isSuspectedVoid) {
-      suspectedVoidCount += 1
-      continue
+    if(row.activeBinding&&!hasOwnName&&!inheritedCarry&&!decision?.manualTeacherKey){
+      unmatchedCount++;continue
     }
 
     if (row.activeBinding) {
@@ -1051,7 +1033,7 @@ export function getEnrichedArchivePageDetail(
     db,
     unitId,
     detail.page.batchId,
-    detail.page.pageNo
+    detail.page.pageNo,detail
   )
   const latestRunRowsForPage = latestRunId ? detail.rows.filter((r) => r.runId === latestRunId) : detail.rows
   const pageHasOwnNamedRow = latestRunRowsForPage.some((r) => {
@@ -1071,13 +1053,14 @@ export function getEnrichedArchivePageDetail(
     const isLatestRun = !latestRunId || row.runId === latestRunId
     const decision = decisions[row.rowId]
     const cells = row.latestRevision?.reviewedCells ?? row.rawCells
-    const rawStructured = extractRowStructuredSummary(cells, headings)
+    const rawStructured = extractRowStructuredSummary(cells, headings,detail.layoutMeta?.templateVerified===true)
 
     let structured = rawStructured
     let inheritedTag = ''
     let inheritedBoundPersonId: string | null = null
 
-    if (isLatestRun && row.kind !== 'unknown' && !rawStructured.isSummaryRow) {
+    if(isLatestRun&&(row.voided||row.kind==='unknown'||decision?.localOnly||(suspectedSet.has(row.rowIndex)&&!decision?.dismissedSuspectedVoid)))carry=null
+    if (isLatestRun && row.kind !== 'unknown' && !rawStructured.isSummaryRow && !row.voided && !decision?.localOnly && (!suspectedSet.has(row.rowIndex)||decision?.dismissedSuspectedVoid)) {
       if (rawStructured.name) {
         carry = {
           name: rawStructured.name,
@@ -1085,22 +1068,15 @@ export function getEnrichedArchivePageDetail(
           workStartMonth: rawStructured.workStartMonth,
           boundPersonId: row.activeBinding?.personId ?? null,
           source: 'prev_row',
-          sourcePageNo: detail.page.pageNo
+          sourcePageNo: detail.page.pageNo,serial:serialForRow(cells,headings)
         }
-      } else if (
-        hasSubstantiveRowContent(cells) &&
-        carry &&
-        (carry.source !== 'prev_page' ||
-          (isContinuationSerialCell(cells[0] ?? '') && hasValidContinuationSalarySignal(cells)))
-      ) {
-        structured = {
-          ...rawStructured,
-          name: carry.name,
-          personnelNo: rawStructured.personnelNo || carry.personnelNo,
-          workStartMonth: rawStructured.workStartMonth || carry.workStartMonth
-        }
-        inheritedTag = formatInheritanceTag(carry.source, carry.sourcePageNo)
-        inheritedBoundPersonId = carry.boundPersonId
+      } else {
+        const inherited=linkedMergedIdentity(detail,row,headings,decisions)??(canInheritRecord(cells,headings,rawStructured,carry,row.kind)?carry:null)
+        if(inherited){
+          structured={...rawStructured,name:inherited.name,personnelNo:rawStructured.personnelNo||inherited.personnelNo,workStartMonth:rawStructured.workStartMonth||inherited.workStartMonth}
+          inheritedTag=formatInheritanceTag(inherited.source,inherited.sourcePageNo)
+          inheritedBoundPersonId=inherited.boundPersonId
+        }else carry=null
       }
     }
 
@@ -1123,15 +1099,15 @@ export function getEnrichedArchivePageDetail(
           ? '表头行（遮罩隐藏）'
           : '小计/合计行（遮罩隐藏）'
         : '未知版式待核'
-    } else if (row.kind === 'continuation' && !structured.name && !row.activeBinding && !decision?.manualTeacherKey) {
-      matchStatus = 'non_main'
-      matchNote = '续行（无上一行或上一页姓名可沿用）'
     } else if (localOnly) {
       matchStatus = 'local_only'
       matchNote = '已跳过（仅本地留档，不对教师公开）'
     } else if (suspectedVoid && !suspectedVoidDismissed) {
       matchStatus = 'suspected_void'
       matchNote = '检测到疑似手写横线划掉，请确认「标作废」或「保留有效」'
+    } else if (!structured.name && !decision?.manualTeacherKey && (!structured.personnelNo || row.activeBinding)) {
+      matchStatus = 'unmatched'
+      matchNote = '无姓名且缺少可靠的同一人员续行依据，需人工确认'
     } else if (row.activeBinding) {
       matchStatus = 'ready'
       matchedTeacher = resolveTeacherForBoundPerson(db, unitId, row.activeBinding.personId, teachers)
@@ -1215,7 +1191,7 @@ export function getEnrichedArchivePageDetail(
 
     const calibration =
       row.kind !== 'unknown' && !row.voided && !structured.isSummaryRow && headings.length > 0
-        ? calibrateArchiveSalaryRow(cells, headings, { archiveYear: batchMeta.archiveYear })
+        ? calibrateArchiveSalaryRow(cells, headings, { archiveYear: batchMeta.archiveYear,templateVerified:detail.layoutMeta?.templateVerified===true })
         : undefined
 
     return {
@@ -1311,7 +1287,7 @@ export function assignArchiveRowTeacher(
 
   const personId = ensureSilentArchivePersonForTeacher(db, unitId, teacher, actor)
   confirmArchiveBinding(db, unitId, { pageId: input.pageId, rowId: input.rowId, revision, personId }, actor)
-  savePageRowDecision(db, unitId, input.pageId, input.rowId, { localOnly: false, dismissedSuspectedVoid: true }, actor)
+  savePageRowDecision(db, unitId, input.pageId, input.rowId, { localOnly: false, dismissedSuspectedVoid: true,manualTeacherKey:teacher.key }, actor)
 
   // 若原始 OCR 识别姓名与人工指定教师姓名不同，且原识别姓名不在工资库中，记住该 OCR 常见错名映射
   const rawName = normalizeTeacherName(

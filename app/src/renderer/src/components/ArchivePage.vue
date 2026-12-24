@@ -115,7 +115,7 @@ const slicePreview = ref<SlicePreviewState>({
 })
 const pageSliceCache = createArchivePreviewCache<
   string,
-  { preview: ArchiveOriginalPreview; turn: number; fullPageUrl: string }
+  { preview: ArchiveOriginalPreview; turn: number; angle: number; fullPageUrl: string }
 >()
 const archiveJpegCache = createArchiveJpegEncodingCache()
 let archiveScope = 0
@@ -382,7 +382,7 @@ async function openRowSlicePreview(row: SliceSource): Promise<void> {
     if (!current() || cacheRevision !== previewCacheRevision || detail.page.pageId !== row.pageId) return
     if (!detail.page.fileId) throw new Error('该页缺少原件图片文件')
     const turn = detail.layoutMeta?.turn ?? detail.orientationReview?.turn ?? 0
-    const cached = await authorizedImage(row.pageId, detail.page.fileId, turn, layout, current)
+    const cached = await authorizedImage(row.pageId, detail.page.fileId, turn, layout, current, detail.layoutMeta?.angle ?? 0)
     if (!current() || !cached || cacheRevision !== previewCacheRevision) return
     const img = await loadImage(cached.fullPageUrl)
     if (!current() || cacheRevision !== previewCacheRevision) return
@@ -449,7 +449,7 @@ async function selectPersonArchiveRecord(rec: ArchivePersonRecordItem): Promise<
     ])
     if (!current()) return
     const turn = (detail.layoutMeta?.turn ?? 0) as 0 | 1 | 2 | 3
-    const url = await buildOrientedImageDataUrl(preview.dataUrl, turn)
+    const url = await buildOrientedImageDataUrl(preview.dataUrl, turn, detail.layoutMeta?.angle ?? 0)
     if (current()) personPreviewUrl.value = url
   } catch (error) {
     if (current()) ElMessage.warning(error instanceof Error ? error.message : String(error))
@@ -488,7 +488,7 @@ function fmtRosterNum(v: number | null | undefined): string {
   if (v === null || v === undefined || !Number.isFinite(v)) return '--'
   return Number.isInteger(v) ? String(v) : v.toFixed(2)
 }
-const issueFilter = ref<'all' | 'duplicate_name' | 'suspected_void' | 'unmatched' | 'other' | 'year_unconfirmed' | 'sync_failed'>('all')
+const issueFilter = ref<'all' | 'duplicate_name' | 'suspected_void' | 'unmatched' | 'other' | 'year_unconfirmed' | 'sync_failed' | 'arithmetic_mismatch'>('all')
 const issueYear = ref<'all' | number>('all')
 const issueChangeType = ref<'all' | ArchiveBatchChangeType>('all')
 const issueKeyword = ref('')
@@ -515,7 +515,7 @@ const visibleGlobalIssues = computed(()=>allIssueRows.value.filter(i=>{
   if(issueYear.value !== 'all' && !(batch?.pageYears?.[i.pageId] ?? [batch?.archiveYear]).includes(issueYear.value)) return false
   if(issueChangeType.value !== 'all' && (batch?.pageTypes?.[i.pageId] || batch?.changeType)!==issueChangeType.value) return false
   if(issueKeyword.value.trim() && ![i.name,i.pageId,i.note,String(i.pageNo)].some(v=>v.includes(issueKeyword.value.trim()))) return false
-  return issueFilter.value==='all' || (issueFilter.value==='other' ? ['unknown_layout','unprocessed_page'].includes(i.kind) : i.kind===issueFilter.value)
+  return issueFilter.value==='all' || (issueFilter.value==='other' ? ['unknown_layout','unprocessed_page','arithmetic_mismatch'].includes(i.kind) : i.kind===issueFilter.value)
 }))
 const displayGlobalIssues=computed(()=>{
   if(issueGroupMode.value==='issues')return visibleGlobalIssues.value
@@ -525,7 +525,7 @@ const displayGlobalIssues=computed(()=>{
 })
 function issueCountForPage(id:string){return visibleGlobalIssues.value.filter(i=>i.pageId===id).length}
 watch([issueYear,issueChangeType,issueFilter,issueKeyword,issueGroupMode],()=>{issueSelected.value=[]})
-function issueTotal(kind:string) { return allIssueRows.value.filter(i=>kind==='other' ? ['unknown_layout','unprocessed_page'].includes(i.kind) : i.kind===kind).length }
+function issueTotal(kind:string) { return allIssueRows.value.filter(i=>kind==='other' ? ['unknown_layout','unprocessed_page','arithmetic_mismatch'].includes(i.kind) : i.kind===kind).length }
 async function loadGlobalIssues(reuseSelected=false):Promise<void>{
   if(!hasPerm('archive.view')) return
   const req=++globalIssuesRequest, scope=archiveScope
@@ -1075,7 +1075,7 @@ const filteredBatchIssues = computed<ArchiveUiIssue[]>(() => {
   const list = batchIssues.value
   if (issueFilter.value === 'all') return list
   if (issueFilter.value === 'other') {
-    return list.filter((item) => item.kind === 'unknown_layout' || item.kind === 'unprocessed_page')
+    return list.filter((item) => item.kind === 'unknown_layout' || item.kind === 'unprocessed_page' || item.kind==='arithmetic_mismatch')
   }
   return list.filter((item) => item.kind === issueFilter.value)
 })
@@ -1091,6 +1091,7 @@ function issueKindBadge(kind: ArchiveUiIssue['kind']): { label: string; type: 'd
       return { label: '疑似划掉', type: 'warning' }
     case 'unmatched':
       return { label: '查无此人(跳过)', type: 'info' }
+    case 'arithmetic_mismatch':return {label:'金额校验',type:'warning'}
     case 'unknown_layout':
       return { label: '未知版式', type: 'warning' }
     case 'unprocessed_page':
@@ -1180,17 +1181,19 @@ function loadImage(src: string): Promise<HTMLImageElement> {
   })
 }
 
-async function buildOrientedImageDataUrl(dataUrl: string, turn: 0 | 1 | 2 | 3): Promise<string> {
-  if (!turn) return dataUrl
+async function buildOrientedImageDataUrl(dataUrl: string, turn: 0 | 1 | 2 | 3, angle = 0): Promise<string> {
+  if (!turn && !angle) return dataUrl
   const img = await loadImage(dataUrl)
   const canvas = document.createElement('canvas')
   const swap = turn === 1 || turn === 3
   canvas.width = swap ? img.naturalHeight : img.naturalWidth
   canvas.height = swap ? img.naturalWidth : img.naturalHeight
   const ctx = canvas.getContext('2d')
-  if (!ctx) return dataUrl
+  if (!ctx) throw new Error("无法旋正原图")
+  ctx.fillStyle = "#ffffff"
+  ctx.fillRect(0, 0, canvas.width, canvas.height)
   ctx.translate(canvas.width / 2, canvas.height / 2)
-  ctx.rotate((turn * Math.PI) / 2)
+  ctx.rotate((turn * Math.PI) / 2 - angle * Math.PI / 180)
   ctx.drawImage(img, -img.naturalWidth / 2, -img.naturalHeight / 2)
   return canvas.toDataURL('image/jpeg', 0.92)
 }
@@ -1199,7 +1202,8 @@ async function buildOrientedImageDataUrl(dataUrl: string, turn: 0 | 1 | 2 | 3): 
 async function renderOrientedCompressedJpeg(
   dataUrl: string,
   turn: 0 | 1 | 2 | 3,
-  maxBytes: number
+  maxBytes: number,
+  angle = 0
 ): Promise<{ jpegBase64: string; width: number; height: number }> {
   const img = await loadImage(dataUrl)
   const swap = turn === 1 || turn === 3
@@ -1219,7 +1223,7 @@ async function renderOrientedCompressedJpeg(
     ctx.fillRect(0, 0, w, h)
     ctx.save()
     ctx.translate(w / 2, h / 2)
-    ctx.rotate((turn * Math.PI) / 2)
+    ctx.rotate((turn * Math.PI) / 2 - angle * Math.PI / 180)
     const drawW = swap ? h : w
     const drawH = swap ? w : h
     ctx.drawImage(img, -drawW / 2, -drawH / 2, drawW, drawH)
@@ -1573,7 +1577,7 @@ async function pageWithLayout(pageId: string) {
 // Only immutable image bytes and their rotation can be reused. Row geometry and
 // masks always come from the newly authorized detail, never from a previous run.
 async function authorizedImage(pageId: string, fileId: string, turn: 0 | 1 | 2 | 3,
-  layout: ArchivePageWhitelistMaskLayout | null, current: () => boolean) {
+  layout: ArchivePageWhitelistMaskLayout | null, current: () => boolean, angle = 0) {
   const revision = previewCacheRevision
   const known = pageSliceCache.get(pageId)
   const old = known?.preview.fileId === fileId && known.preview.sha256 ? known : undefined
@@ -1585,9 +1589,9 @@ async function authorizedImage(pageId: string, fileId: string, turn: 0 | 1 | 2 |
     response.byteLength === old.preview.byteLength && response.dataUrl === ''
   const preview = same ? old.preview : response
   if (!preview.dataUrl) throw new Error('原件已更新，请重新查看')
-  const fullPageUrl = same && old.turn === turn ? old.fullPageUrl : await buildOrientedImageDataUrl(preview.dataUrl, turn)
+  const fullPageUrl = same && old.turn === turn && old.angle === angle ? old.fullPageUrl : await buildOrientedImageDataUrl(preview.dataUrl, turn, angle)
   if (!current() || !canViewOriginal.value || revision !== previewCacheRevision) return
-  const entry = { preview, turn, fullPageUrl }
+  const entry = { preview, turn, angle, fullPageUrl }
   // OCR geometry can be missing or downscaled. Account for the actual decoded
   // bitmap even on a page with no OCR or mask.
   if (preview.sha256 && typeof Image !== 'undefined') {
@@ -1648,7 +1652,7 @@ async function loadPageDetail(pageId: string): Promise<void> {
 async function loadOriginalImage(fileId: string, turn: 0 | 1 | 2 | 3, request: number, current: () => boolean): Promise<void> {
   originalLoading.value = true
   try {
-    const entry = await authorizedImage(selectedPageId.value, fileId, turn, maskLayout.value, current)
+    const entry = await authorizedImage(selectedPageId.value, fileId, turn, maskLayout.value, current, pageDetail.value?.layoutMeta?.angle ?? 0)
     if (!entry || !current() || !canViewOriginal.value) return
     originalPreview.value = entry.preview
     previewTurn.value = turn
@@ -1676,7 +1680,7 @@ async function rotatePreview(delta: 1 | 3): Promise<void> {
     if (previewMode.value === 'mask') {
       previewMode.value = 'original'
     }
-    const url = await buildOrientedImageDataUrl(image.dataUrl, nextTurn)
+    const url = await buildOrientedImageDataUrl(image.dataUrl, nextTurn, pageDetail.value?.layoutMeta?.angle ?? 0)
     if (scope === archiveScope && request === pageRequest && canViewOriginal.value && originalPreview.value === image) orientedOriginalUrl.value = url
   } catch (error) {
     ElMessage.warning(error instanceof Error ? error.message : String(error))
@@ -2328,7 +2332,7 @@ async function syncCurrentBatchToHub(
           {
             scope: `${scope}:${unitId}`, schoolUid: st.schoolUid,
             fileId: p.fileId, sha256: p.sha256,
-            turn: detail.layoutMeta.turn, maxBytes: st.maxBytes || 1_048_576
+            turn: detail.layoutMeta.turn, angle: detail.layoutMeta.angle, maxBytes: st.maxBytes || 1_048_576
           },
           known => window.salaryApi.payrollArchive.viewOriginal(p.fileId, known),
           renderOrientedCompressedJpeg,
@@ -2422,7 +2426,7 @@ async function runAutomaticArchiveCycle():Promise<void>{
                 const p=detail.page
                 const compressed=await archiveJpegCache.encode({
                   scope:scope+':'+(overview.value?.unit?.unitId??''),schoolUid:status.schoolUid,fileId:p.fileId,
-                  sha256:p.sha256,turn:detail.layoutMeta.turn,maxBytes:status.maxBytes||1048576
+                  sha256:p.sha256,turn:detail.layoutMeta.turn,angle:detail.layoutMeta.angle,maxBytes:status.maxBytes||1048576
                 },known=>api.viewOriginal(p.fileId,known),renderOrientedCompressedJpeg,current)
                 if(!current())break
                 const result=await api.publishPageToHub({batchId:target.batchId,pageId:p.pageId,
@@ -2532,7 +2536,7 @@ async function previewIssue(issue: ArchiveUiIssue): Promise<void> {
 }
 
 function canRenameIssue(issue: ArchiveUiIssue): boolean {
-  return canReview.value && Boolean(issue.rowId && issue.runId) && issue.kind !== 'unknown_layout'
+  return canReview.value && Boolean(issue.rowId && issue.runId) && issue.kind !== 'unknown_layout' && issue.kind!=='arithmetic_mismatch'
 }
 
 function issuePageRecognized(issue: ArchiveUiIssue): boolean {
@@ -3564,7 +3568,7 @@ onBeforeUnmount(() => {
         <el-select v-model="issueYear" size="small" style="width:130px"><el-option label="全部年份" value="all"/><el-option v-for="yr in availableAllYears" :key="yr" :label="yearText(yr)" :value="yr"/></el-select>
         <el-select v-model="issueChangeType" size="small" style="width:150px"><el-option label="全部变动类型" value="all"/><el-option v-for="opt in BATCH_CHANGE_TYPE_OPTIONS.filter(o=>o.value)" :key="opt.value" :label="opt.label" :value="opt.value"/></el-select>
         <el-select v-model="issueFilter" size="small" style="width:145px">
-          <el-option label="全部问题" value="all"/><el-option label="年份待确认" value="year_unconfirmed"/><el-option label="识别异常" value="other"/><el-option label="重名待选" value="duplicate_name"/><el-option label="人员未匹配" value="unmatched"/><el-option label="疑似划掉" value="suspected_void"/><el-option label="同步失败" value="sync_failed"/>
+          <el-option label="全部问题" value="all"/><el-option label="年份待确认" value="year_unconfirmed"/><el-option label="识别异常" value="other"/><el-option label="金额校验" value="arithmetic_mismatch"/><el-option label="重名待选" value="duplicate_name"/><el-option label="人员未匹配" value="unmatched"/><el-option label="疑似划掉" value="suspected_void"/><el-option label="同步失败" value="sync_failed"/>
         </el-select>
         <el-input v-model="issueKeyword" clearable size="small" placeholder="搜索姓名或图片编号" style="width:220px"/>
         <el-radio-group v-model="issueGroupMode" size="small"><el-radio-button value="pages">按图片</el-radio-button><el-radio-button value="issues">按问题</el-radio-button></el-radio-group>
@@ -3629,6 +3633,7 @@ onBeforeUnmount(() => {
             <template #default="{ row }">
               <div class="row-actions" @click.stop>
                 <el-button v-if="row.kind==='sync_failed'" size="small" link @click="retryAfter.delete(row.pageId);scheduleAutomaticArchiveCycle()">重试连接</el-button>
+                <el-button v-if="canReview && row.kind==='arithmetic_mismatch'" link type="primary" @click="editArchiveRecord(row)">修正明细</el-button>
                 <el-button v-if="canRenameIssue(row)" size="small" type="primary" link @click="renameIssue(row)">改名</el-button>
                 <template v-if="canReview && row.kind === 'suspected_void'">
                   <el-button size="small" type="danger" link @click="markIssueVoided(row)">作废</el-button>

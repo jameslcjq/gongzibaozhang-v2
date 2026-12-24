@@ -1844,10 +1844,12 @@ const CANONICAL_ROSTER_HEADING_TEMPLATES: readonly (readonly string[])[] = [
  */
 export function alignRowCellsToHeadings(
   cells: readonly string[],
-  headings: readonly string[]
+  headings: readonly string[],
+  verified=false
 ): { cells: string[]; headings: string[]; shifted: boolean } {
   const safeCells = cells.map((c) => String(c ?? '').trim())
   const safeHeadings = headings.map((h) => String(h ?? '').trim())
+  if(verified)return {cells:safeCells,headings:safeHeadings,shifted:false}
   if (safeHeadings.length < 8 || safeCells.length < 6) {
     return { cells: safeCells, headings: safeHeadings, shifted: false }
   }
@@ -1923,9 +1925,9 @@ export function alignRowCellsToHeadings(
 export function calibrateArchiveSalaryRow(
   cells: readonly string[],
   headings: readonly string[],
-  options: { archiveYear?: number } = {}
+  options: { archiveYear?: number; templateVerified?: boolean } = {}
 ): ArchiveRowCalibrationResult {
-  const aligned = alignRowCellsToHeadings(cells, headings)
+  const aligned = alignRowCellsToHeadings(cells, headings, options.templateVerified)
   const safeHeadings = aligned.headings
   const safeCells = aligned.cells
 

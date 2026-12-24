@@ -1,3 +1,4 @@
+import { exifOrientation } from './archiveService'
 export type GrayscaleImageData = {
   /** 原始图像（未旋正）宽度 */
   width: number
@@ -9,6 +10,7 @@ export type GrayscaleImageData = {
 
 export type StrikethroughDetectionLayout = {
   turn: 0 | 1 | 2 | 3
+  angle?: number
   /** 旋正后的参考宽度 */
   width: number
   /** 旋正后的参考高度 */
@@ -210,9 +212,38 @@ export function detectSuspectedVoidRowIndices(
   }
   const grayImage = decodeGray(bytes)
   if (!grayImage) return [...warningHits].sort((a, b) => a - b)
-  const detections = detectHorizontalStrikethroughFromGray(grayImage, layout)
+  const exif=exifOrientation(bytes)
+  // Older worker runtimes do not report detections. Normalize the same EXIF
+  // rotation and affine deskew as OCR, before applying its 90-degree turn.
+  const normalized=normalizeArchiveGray(grayImage,exif,layout.angle??0)
+  const detections = detectHorizontalStrikethroughFromGray(normalized, layout)
   for (const item of detections) {
     if (item.suspectedVoid) warningHits.add(item.rowIndex)
   }
   return [...warningHits].sort((a, b) => a - b)
+}
+
+
+export function normalizeArchiveGray(image:GrayscaleImageData,exif:number,angle:number):GrayscaleImageData{
+  const {width:w,height:h,gray}=image
+  const swap=exif>=5&&exif<=8
+  const width=swap?h:w,height=swap?w:h
+  const oriented=new Uint8Array(width*height)
+  for(let y=0;y<height;y++)for(let x=0;x<width;x++){
+    let ox=x,oy=y
+    switch(exif){
+      case 2:ox=w-1-x;break;case 3:ox=w-1-x;oy=h-1-y;break;case 4:oy=h-1-y;break
+      case 5:ox=y;oy=x;break;case 6:ox=y;oy=h-1-x;break;case 7:ox=w-1-y;oy=h-1-x;break;case 8:ox=w-1-y;oy=x;break
+    }
+    oriented[y*width+x]=gray[oy*w+ox]??255
+  }
+  if(!Number.isFinite(angle)||Math.abs(angle)<=.025||Math.abs(angle)>3)return {width,height,gray:oriented}
+  const output=new Uint8Array(width*height);output.fill(255)
+  const theta=angle*Math.PI/180,cos=Math.cos(theta),sin=Math.sin(theta),cx=width/2,cy=height/2
+  for(let y=0;y<height;y++)for(let x=0;x<width;x++){
+    const rx=cos*(x-cx)-sin*(y-cy)+cx,ry=sin*(x-cx)+cos*(y-cy)+cy
+    const sx=Math.round(rx),sy=Math.round(ry)
+    if(sx>=0&&sx<width&&sy>=0&&sy<height)output[y*width+x]=oriented[sy*width+sx]
+  }
+  return {width,height,gray:output}
 }

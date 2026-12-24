@@ -139,6 +139,7 @@ if digest != EXPECTED_CORE_SHA256:
 sys.path.insert(0, str(base_dir))
 import core
 import grid_adapter
+import document_meta
 
 
 changes = grid_adapter.attach(core)
@@ -190,6 +191,9 @@ def recognize(data, job, forced_turn):
     if not rows:
         raise ValueError("no text")
 
+    headings = core.headers(len(xs) - 1, xs) if xs else ["文本待核"]
+    warnings = [(note + " " + core.validate(row, xs)).strip() if xs else note for row,note in zip(rows,notes)]
+    document, headings, verified, strike, merged_links = document_meta.analyze_document(core._engine, im, xs, bands, rows, warnings, headings)
     result = dict(
         v=1,
         job=job,
@@ -201,12 +205,13 @@ def recognize(data, job, forced_turn):
         height=im.shape[0],
         xs=list(map(int, xs)),
         bands=[[int(a), int(b)] for a, b in bands],
-        headings=core.headers(len(xs) - 1, xs) if xs else ["文本待核"],
+        headings=headings,
+        document=document,
+        templateVerified=verified,
+        suspectedVoidIndices=strike,
+        mergedNameLinks=merged_links,
         rows=rows,
-        warnings=[
-            (note + " " + core.validate(row, xs)).strip() if xs else note
-            for row, note in zip(rows, notes)
-        ],
+        warnings=warnings,
     )
     return result
 

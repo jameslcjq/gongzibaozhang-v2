@@ -176,7 +176,7 @@ function batchMetaTargetRef(batchId: string): string {
 }
 
 // 批次保留采集来源，年度按最新识别和校对后的明细计算。0 表示待核。
-type PageDates = { batch: string; months: string[]; headings: string[]; detectedType?: ArchiveBatchChangeType }
+type PageDates = { batch: string; months: string[]; actualMonths?: string[]; templateVerified?: boolean; headings: string[]; detectedType?: ArchiveBatchChangeType; document?: ArchivePageOcrLayoutMeta['document'] }
 
 function detectArchiveType(headings: string[], cells: string[]): ArchiveBatchChangeType | undefined {
   if (headings.some(h=>/上年考核|年度考核/.test(h))) return 'grade_promotion'
@@ -220,16 +220,29 @@ function archiveDates(db: Database, unit: string) {
     let page = pages.get(r.page_id)
     if (!page) {
       const layout = parseLayoutJob(layouts.get(r.page_id))
-      page = {batch:r.batch_id, months:[], headings:layout?.runId === r.run_id ? layout.headings : []}
+      page = {batch:r.batch_id, months:[], actualMonths:[], headings:layout?.runId === r.run_id ? layout.headings : [], document:layout?.runId===r.run_id?layout.document:undefined,templateVerified:layout?.runId===r.run_id?layout.templateVerified:undefined}
       pages.set(r.page_id,page)
     }
     const cells = parseJsonStringArray(r.cells)
     if (parseVoidedRevision(cells).voided || /合计|小计|总计|姓名/.test(cells.slice(0,3).join(''))) continue
-    const aligned = alignRowCellsToHeadings(cells,page.headings)
-    page.detectedType ??= detectArchiveType(aligned.headings,aligned.cells)
+    const aligned = alignRowCellsToHeadings(cells,page.headings,page.templateVerified===true)
+    page.detectedType ??= page.document?.changeType || detectArchiveType(aligned.headings,aligned.cells)
     let ym = ''
     for (let i=aligned.headings.length-1; i>=0 && !ym; i--) {
       if (/起薪年月|起薪时间|执行时间|执行年月/.test(aligned.headings[i])) ym = normalizeYmValue(aligned.cells[i])
+    }
+    page.actualMonths?.push(ym)
+    if (!ym && page.document?.backpayEndYm) {
+      // Derive a candidate start month ONLY from printed end-month, verified
+      // month count and delta x months = backpay. Do not alter recognized cells.
+      const find=(re:RegExp)=>aligned.headings.findIndex(h=>re.test(h))
+      const n=Number(aligned.cells[find(/补发月数/)]),delta=Number(aligned.cells[find(/月增资额/)]),amount=Number(aligned.cells[find(/补发金额/)])
+      const end=/^(\d{4})-(\d{2})$/.exec(page.document.backpayEndYm)
+      if(end && Number.isInteger(n) && n>0 && n<=120 && Number.isFinite(delta) && delta!==0 &&
+         Number.isFinite(amount) && Math.round((delta*n-amount)*100)===0){
+        const offset=Number(end[1])*12+Number(end[2])-n
+        ym=Math.floor(offset/12)+'-'+String(offset%12+1).padStart(2,'0')
+      }
     }
     page.months.push(ym)
   }
@@ -242,6 +255,22 @@ export function rowArchiveYear(ym: string | undefined, batch: Pick<ArchiveBatchM
   if (ym && /^\d{4}[-.]\d{2}$/.test(ym)) return Number(ym.slice(0,4))
   if (!batch.yearInferred) return batch.archiveYear
   return batch.batchId.includes('自动采集') ? 0 : Number(batch.batchId.match(/(?:19|20)\d{2}(?=年|[-_]|$)/)?.[0] ?? 0)
+}
+
+/** 只推断业务归属。明确标题年优先；无标题年，只有整页有效起薪证据一致才归一。审批日期绝不替代业务年。 */
+function documentBusinessYear(info:PageDates|undefined):number|undefined{
+  const explicit=info?.document?.explicitYear
+  if(Number.isInteger(explicit)&&explicit!>=1990&&explicit!<=2099)return explicit
+  if(!info?.document?.changeType||!info.months.length||info.months.some(m=>!m))return undefined
+  const years=new Set(info.months.map(m=>Number(m.slice(0,4))))
+  return years.size===1?[...years][0]:undefined
+}
+export function getArchivePageDocumentYear(db:Database,unitId:string,pageId:string):number|undefined{
+  const info=archiveDates(db,unitId).get(pageId)
+  return documentBusinessYear(info)??(info?.document?.changeType?0:undefined)
+}
+export function getArchivePageBusinessYear(db:Database,unitId:string,pageId:string):number|undefined{
+  return getArchivePageYearOverride(db,unitId,pageId)??getArchivePageDocumentYear(db,unitId,pageId)
 }
 
 const PAGE_YEAR_TARGET_PREFIX = 'page-year:'
@@ -284,7 +313,7 @@ export function saveArchivePageYearOverride(db: Database, unitId: string, input:
 
 export function inferArchiveBatchYear(db: Database, unitId: string, batchId: string): number {
   const years = [...archiveDates(db,unitId).values()].filter(p=>p.batch===batchId)
-    .flatMap(p=>p.months.filter(Boolean).map(m=>Number(m.slice(0,4))))
+    .flatMap(p=>(p.actualMonths??p.months).filter(Boolean).map(m=>Number(m.slice(0,4))))
   return years.length ? Math.max(...years) : Number(batchId.match(/(?:19|20)\d{2}/)?.[0] || new Date().getFullYear())
 }
 
@@ -491,19 +520,23 @@ export function listArchiveBatches(db: Database, unitId: string): ArchiveBatchSu
     const pageYears: Record<string, number[]> = {}
     const pageTypes: Record<string, ArchiveBatchChangeType> = {}
     const pageYearOverrides: Record<string, number> = {}
+    const pageDocumentYears: Record<string, number> = {}
     const payrollYears = new Set<number>()
     for (const pageId of info.pageIds) {
       const detected = dates.get(pageId)?.detectedType
       if (detected || meta.changeType) pageTypes[pageId] = detected || meta.changeType as ArchiveBatchChangeType
       const override = parsePageYearOverride(metadata.get(PAGE_YEAR_TARGET_PREFIX + pageId))
       if (override !== undefined) pageYearOverrides[pageId] = override
-      const months = dates.get(pageId)?.months
+      const info=dates.get(pageId)
+      const docYear=documentBusinessYear(info)??(info?.document?.changeType?0:undefined)
+      if(docYear!==undefined)pageDocumentYears[pageId]=docYear
+      const months=info?.actualMonths??info?.months
       for (const month of months?.length ? months : ['']) payrollYears.add(rowArchiveYear(month, meta))
-      pageYears[pageId] = [...new Set((months?.length ? months : ['']).map(m => rowArchiveYear(m,meta,override)))]
+      pageYears[pageId] = [...new Set((months?.length ? months : ['']).map(m => rowArchiveYear(m,meta,override??docYear)))]
     }
     const businessYears = [...new Set(Object.values(pageYears).flat())].sort((a,b)=>b-a)
     results.push({
-      batchId, businessYears, payrollYears: [...payrollYears].sort((a,b)=>b-a), pageYears, pageTypes, pageYearOverrides,
+      batchId, businessYears, payrollYears: [...payrollYears].sort((a,b)=>b-a), pageYears, pageTypes, pageYearOverrides, pageDocumentYears,
       archiveYear: meta.archiveYear,
       changeType: meta.changeType,
       title: meta.title,
@@ -649,6 +682,9 @@ function parseLayoutJob(job?: { payload_json: string }): ArchivePageOcrLayoutMet
         : [],
       headings: parsed.headings.map((h) => String(h ?? '')),
       warnings: Array.isArray(parsed.warnings) ? parsed.warnings.map((w) => String(w ?? '')) : [],
+      document: parsed.document && typeof parsed.document==='object' ? parsed.document as ArchivePageOcrLayoutMeta['document']:undefined,
+      templateVerified:typeof parsed.templateVerified==='boolean'?parsed.templateVerified:undefined,
+      mergedNameLinks:Array.isArray(parsed.mergedNameLinks)?parsed.mergedNameLinks as ArchivePageOcrLayoutMeta['mergedNameLinks']:undefined,
       suspectedVoidIndices: Array.isArray(parsed.suspectedVoidIndices)
         ? parsed.suspectedVoidIndices.filter((n): n is number => Number.isInteger(n) && n >= 0)
         : []
@@ -1455,7 +1491,7 @@ export function getArchivePersonTimeline(db: Database, unitId: string, personId:
 }
 
 // Electron 的 nativeImage 读取原始像素。OCR 在旋转前还会应用相机的 EXIF 方向。
-function exifOrientation(bytes: Buffer): number {
+export function exifOrientation(bytes: Buffer): number {
   if (bytes[0] !== 0xff || bytes[1] !== 0xd8) return 1
   for (let p = 2; p + 4 <= bytes.length && bytes[p] === 0xff;) {
     const marker = bytes[p + 1]

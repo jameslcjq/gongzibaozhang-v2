@@ -593,6 +593,8 @@ describe('阶段 2：工资档案极简自动化流水线（监听入库 / 划�
       page12Id,
       JSON.stringify({
         runId: run12.runId,
+        document: {title:'事业单位2024年工资变动审批表', changeType:'post_appointment', explicitYear:2024, pageNumber:12, pageTotal:20, approvalDate:'2024-07-25'},
+        templateVerified:true,
         template: 'grid-7col',
         turn: 0,
         angle: 0,
@@ -636,6 +638,8 @@ describe('阶段 2：工资档案极简自动化流水线（监听入库 / 划�
       page13Id,
       JSON.stringify({
         runId: run13.runId,
+        document: {title:'事业单位2024年工资变动审批表', changeType:'post_appointment', explicitYear:2024, pageNumber:13, pageTotal:20, approvalDate:'2024-07-25'},
+        templateVerified:true,
         template: 'grid-7col',
         turn: 0,
         angle: 0,
@@ -678,7 +682,7 @@ describe('阶段 2：工资档案极简自动化流水线（监听入库 / 划�
     expect(detail13.rows[0].matchedTeacher?.identityLast4).toBe('2222')
     expect(detail13.rows[0].matchNote).toContain('姓名沿用第12页末行')
     expect(detail13.rows[3].matchStatus).toBe('unmatched')
-    expect(detail13.rows[3].matchNote).toContain('发布时自动跳过')
+    expect(detail13.rows[3].matchNote).toContain('缺少可靠身份依据')
 
     // 点选重名「王芳(尾号8910)」主行，紧随其后的无姓名续行自动联动绑定到同一人！
     const wangFang = detail13.rows[1].duplicateCandidates!.find((c) => c.identityLast4 === '8910')!
@@ -705,9 +709,15 @@ describe('阶段 2：工资档案极简自动化流水线（监听入库 / 划�
     expect(payload.items.some((item) => item.teacherName === '赵已调出')).toBe(false)
     expect(payload.items.filter((item) => item.teacherName === '李雷')).toHaveLength(2)
     expect(payload.items.filter((item) => item.teacherName === '王芳')).toHaveLength(2)
+    db.prepare("UPDATE archive_jobs SET payload_json=json_set(payload_json,'$.document.pageNumber',14) WHERE job_id='ocr-job-p13'").run()
+    expect(getEnrichedArchivePageDetail(db,unit.unitId,page13Id,unit.unitKey).rows[0].matchStatus).toBe('unmatched')
+
   })
 
   it('5. 通用占位表头（列1..列23 / grid-22col）智能识别姓名与工作时间，并过滤 OCR 误吞的表头残影行', () => {
+    db.exec(`UPDATE "在职工资" SET "人员编号"='0080' WHERE "姓名"='张明';
+      UPDATE "在职工资" SET "人员编号"='0081' WHERE "参加工作时间"='2010-09';
+      UPDATE "在职工资" SET "人员编号"='0140' WHERE "姓名"='李雷';`)
     const unit = ensureArchiveUnit(db, 'TEST-SCHOOL-01')
     const imp = importArchiveBatchFiles(db, originalsRoot, {
       unitId: unit.unitId,
@@ -833,23 +843,24 @@ describe('阶段 2：工资档案极简自动化流水线（监听入库 / 划�
     expect(d12.rows[2].matchedTeacher?.identityLast4).toBe('4567') // 按推断出的 2010-09 自动消歧命中！
 
     const s13 = autoMatchArchivePageRows(db, unit.unitId, p13Id, unit.unitKey, '财务甲')
-    expect(s13.readyCount).toBe(2)
-    expect(s13.unmatchedCount).toBe(0)
+    expect(s13.readyCount).toBe(1)
+    expect(s13.unmatchedCount).toBe(1)
 
     const d13 = getEnrichedArchivePageDetail(db, unit.unitId, p13Id, unit.unitKey)
     expect(d13.rows[0].matchStatus).toBe('non_main')
-    expect(d13.rows[1].matchStatus).toBe('ready')
-    expect(d13.rows[1].matchedTeacher?.identityLast4).toBe('4567') // 跳过表头行后准确沿用第 12 页末行王芳！
-    expect(d13.rows[1].matchNote).toContain('姓名沿用第12页末行')
+    expect(d13.rows[1].matchStatus).toBe('unmatched')
+    expect(d13.rows[1].matchedTeacher).toBeFalsy() // 缺少印刷页码和序号，禁止推定跨页续行
+    expect(d13.rows[1].matchNote).toContain('缺少可靠')
     expect(d13.rows[2].matchStatus).toBe('ready')
     expect(d13.rows[2].matchedTeacher?.name).toBe('李雷')
 
     const pubState = getArchiveBatchPublishState(db, unit.unitId, '2024-23列通用表头', unit.unitKey)
-    expect(pubState.readyRowCount).toBe(4)
-    expect(pubState.issues).toEqual([])
+    expect(pubState.readyRowCount).toBe(3)
+    expect(pubState.issues.some(issue=>issue.kind==='unmatched')).toBe(true)
   })
 
   it('6. 整页 0 有效姓名的倒置/乱码页严禁跨页沿用上一页末人', () => {
+    db.exec(`UPDATE "在职工资" SET "人员编号"='0166' WHERE "姓名"='张明';`)
     const unit = ensureArchiveUnit(db, 'TEST-SCHOOL-01')
     const imp = importArchiveBatchFiles(db, originalsRoot, {
       unitId: unit.unitId,
@@ -964,8 +975,8 @@ describe('阶段 2：工资档案极简自动化流水线（监听入库 / 划�
       rotation: 0,
       actor: '财务甲',
       rows: [
-        { kind: 'main', cells: ['1', '0001', '张明', '2010.09', '专技十级', '2024.07', '354'] },
-        { kind: 'main', cells: ['2', '0002', '李雷', '2014.09', '专技九级', '2024.07', '318'] }
+        { kind: 'main', cells: ['1', 'P1001', '张明', '2008.09', '专技十级', '2024.07', '354'] },
+        { kind: 'main', cells: ['2', 'P1004', '李雷', '2014.09', '专技九级', '2024.07', '318'] }
       ]
     })
     db.prepare(
@@ -1043,5 +1054,10 @@ describe('阶段 2：工资档案极简自动化流水线（监听入库 / 划�
     expect(payload.batchTitle).toBe('2024年调整工资标准')
     expect(payload.items).toHaveLength(2)
     expect(payload.items.every((it) => it.effectiveMonth === '2024.07')).toBe(true)
+    db.prepare("UPDATE archive_jobs SET payload_json=json_set(payload_json,'$.document',json(?),'$.templateVerified',json('true')) WHERE job_id='ocr-job-yr-a'").run(JSON.stringify({title:'2025年标准调整审批表',explicitYear:2025,changeType:'salary_standard',approvalDate:'2026-01-05'}))
+    const result=listArchiveBatches(db,unit.unitId).find(b=>b.batchId==='2026-12-15 自动采集')!
+    expect(result.pageDocumentYears[pageA]).toBe(2025)
+    expect(result.payrollYears).toContain(2024)
+
   })
 })
