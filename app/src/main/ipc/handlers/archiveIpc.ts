@@ -56,6 +56,7 @@ import {
   recordArchiveOcrRun,
   revokeArchiveBinding,
   saveArchiveBatchMetadata,
+  saveArchivePageYearOverride,
   saveArchiveReviewRevision
 } from '../../services/archiveService'
 import {
@@ -153,7 +154,8 @@ import type {
   ArchiveSaveRevisionInput,
   ArchiveStageImportFolderResult,
   ArchiveTeacherCandidate,
-  ArchiveUpdateBatchMetaInput
+  ArchiveUpdateBatchMetaInput,
+  ArchiveUpdatePageYearInput
 } from '../../../shared/archiveTypes'
 
 function getForbiddenRoots(): string[] {
@@ -825,6 +827,17 @@ export function registerArchiveIpc(ipcMain: Pick<IpcMain, 'handle'>): void {
       const actor = resolveSessionActor()
       const { database, unit } = await resolveCurrentArchiveUnit()
       return recallArchiveBatch(database, unit.unitId, String(batchId ?? '').trim(), unit.unitKey, actor)
+    }
+  )
+
+  ipcMain.handle(
+    'payroll-archive:update-page-year',
+    async (_event, input: ArchiveUpdatePageYearInput): Promise<void> => {
+      const actor = resolveSessionActor()
+      const { database, unit } = await resolveCurrentArchiveUnit()
+      saveArchivePageYearOverride(database, unit.unitId, input, actor)
+      refreshArchiveCopies(database, archiveOriginalsRoot, unit.unitId, getForbiddenRoots(), { pageId: String(input.pageId).trim() })
+      invalidateArchiveBridgeReadinessCache()
     }
   )
 

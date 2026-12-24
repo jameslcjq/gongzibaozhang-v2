@@ -48,8 +48,14 @@ export type ArchiveUpdateBatchMetaInput = {
   title?: string
 }
 
+export type ArchiveUpdatePageYearInput = { pageId: string; archiveYear: number | null }
+
 export type ArchiveBatchSummary = {
+  /** 人工整页归属年度，不覆盖原始起薪年月。 */
+  pageYearOverrides?: Record<string, number>
   businessYears?: number[]
+  /** 工资测算仍按实际起薪年度，不能被人工归档分类改变。 */
+  payrollYears?: number[]
   pageYears?: Record<string, number[]>
   pageTypes?: Record<string, ArchiveBatchChangeType>
   batchId: string
@@ -585,6 +591,7 @@ export type ArchivePublishPayloadItem = {
 }
 
 export type ArchivePublishPayloadPage = {
+  archiveYear?: number
   pageId: string
   pageNo: number
   sha256: string

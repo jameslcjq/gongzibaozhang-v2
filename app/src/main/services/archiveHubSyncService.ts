@@ -16,7 +16,7 @@ import type {
 import { assertDevelopmentExternalAction, isIsolatedDevelopment } from '../config/developmentIsolation'
 import { dataRoot } from '../config/paths'
 import { buildSchoolTeacherIndex, getEnrichedArchivePageDetail } from './archiveAutoMatchService'
-import { getArchiveBatchMetadata } from './archiveService'
+import { getArchiveBatchMetadata, getArchivePageYearOverride } from './archiveService'
 import { getHardwareIdentity } from './hardwareFingerprint'
 import { getSavedLicenseKey } from './licenseService'
 import { readUnitSettings } from './unitSettings'
@@ -1181,10 +1181,11 @@ async function publishArchivePageToHubLocked(
   const jpegBytes = decodeJpegBase64(input.jpegBase64)
   const cloudSha256 = createHash('sha256').update(jpegBytes).digest('hex')
   const titleBase = batchMeta.title || batchMeta.batchId
-  const title = sanitizeSummary(
+  const pageYear = getArchivePageYearOverride(db, unitId, input.pageId)
+  const title = sanitizeSummary(pageYear !== undefined ? '归属' + pageYear + '年 · ' + titleBase :
     titleBase.includes(String(batchMeta.archiveYear)) ? titleBase : `${batchMeta.archiveYear}年 ${titleBase}`
   ) || `${batchMeta.archiveYear}年工资变动花名册`
-  const effectiveDate = normalizeEffectiveDateForHub(extractPageEffectiveMonth(detail), batchMeta.archiveYear)
+  const effectiveDate = normalizeEffectiveDateForHub(extractPageEffectiveMonth(detail), pageYear ?? batchMeta.archiveYear)
 
   const prevRecord = loadStoredHubPageRecord(db, unitId, input.pageId)
   if (detail.page.batchId !== input.batchId) throw new Error('档案页与批次不一致，请刷新')

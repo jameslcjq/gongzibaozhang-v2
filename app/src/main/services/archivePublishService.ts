@@ -16,7 +16,7 @@ import type {
   ArchiveUnitInfo
 } from '../../shared/archiveTypes'
 import { getUniqueDataOutputPath } from '../config/paths'
-import { getArchiveBatchMetadata, listArchiveBatchPages } from './archiveService'
+import { getArchiveBatchMetadata, getArchivePageYearOverride, listArchiveBatchPages } from './archiveService'
 import { buildSchoolTeacherIndex, getEnrichedArchivePageDetail } from './archiveAutoMatchService'
 import { readArchiveOriginal } from './archiveStorage'
 
@@ -488,7 +488,9 @@ export function buildArchiveBatchPublishPayload(
 
     if (readyItemsForPage.length === 0) continue
 
+    const pageYear = getArchivePageYearOverride(db, unit.unitId, page.pageId)
     const payloadPage: ArchivePublishPayloadPage = {
+      ...(pageYear !== undefined ? { archiveYear: pageYear } : {}),
       pageId: page.pageId,
       pageNo: page.pageNo,
       sha256: page.sha256,

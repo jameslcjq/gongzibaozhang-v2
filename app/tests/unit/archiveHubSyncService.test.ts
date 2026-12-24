@@ -19,6 +19,7 @@ import {
   ensureArchiveUnit,
   importArchiveBatchFiles,
   recordArchiveOcrRun,
+  saveArchivePageYearOverride,
   saveArchiveBatchMetadata
 } from '../../src/main/services/archiveService'
 import { autoMatchArchivePageRows } from '../../src/main/services/archiveAutoMatchService'
@@ -347,7 +348,8 @@ describe('服务中台档案查验图推送与撤回（client/v1 + R2 预签名�
     expect(regRows.find((r) => r.personUid === 'per-zm')?.bands).toHaveLength(2)
     expect(regRows.find((r) => r.personUid === 'per-ll')?.bands).toHaveLength(1)
 
-    // 2) 同图再次发布：直接走 PATCH 零重传
+    // 2) 人工整页归属变更：同图再次发布走 PATCH，真实起薪日期不变。
+    saveArchivePageYearOverride(db, unit.unitId, { pageId, archiveYear: 2023 }, '财务甲')
     const res2 = await publishArchivePageToHub(
       db,
       unit.unitId,
@@ -359,6 +361,9 @@ describe('服务中台档案查验图推送与撤回（client/v1 + R2 预签名�
     expect(res2.action).toBe('updated')
     expect(res2.uploadedImage).toBe(false)
     expect(calls.some((c) => c.method === 'PATCH' && c.url.endsWith('/archive-images/pages/apg-remote-1'))).toBe(true)
+    const patch = calls.find((c) => c.method === 'PATCH' && c.url.endsWith('/archive-images/pages/apg-remote-1'))!
+    expect(patch.body).toMatchObject({ title: '归属2023年 · 2024年调整工资标准', effectiveDate: '2024-07' })
+
 
     // 3) 图片内容变动（如重转重识）：上传新图登记 apg-remote-2 并自动撤回旧页 apg-remote-1
     const change = publishArchivePageToHub(

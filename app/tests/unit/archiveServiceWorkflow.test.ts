@@ -22,7 +22,9 @@ import {
   recordArchiveEvent,
   recordArchiveOcrRun,
   revokeArchiveBinding,
-  saveArchiveReviewRevision
+  saveArchiveReviewRevision,
+  saveArchivePageYearOverride,
+  getArchivePageYearOverride
 } from '../../src/main/services/archiveService'
 
 const Sqlite = createRequire(import.meta.url)('better-sqlite3') as typeof import('better-sqlite3')
@@ -48,6 +50,31 @@ afterEach(() => {
 })
 
 describe('阶段 3 工资档案服务完整业务闭环', () => {
+  it('未知年份按图片单独确认，邻页、原始识别和复核保留，重新识别后归属仍有效', () => {
+    const db = new Sqlite(':memory:')
+    try {
+      ensureArchiveSchema(db)
+      const unit = ensureArchiveUnit(db, 'SYNTH')
+      const imported = importArchiveBatchFiles(db, join(root,'originals'), {
+        unitId: unit.unitId, batchId: '2026-12-24 自动采集', actor: '测试',
+        files: [{ fileName: 'p1.jpg', bytes: JPG_1, pageNo: 1 }, { fileName: 'p2.png', bytes: PNG_3, pageNo: 2 }]
+      })
+      const [p1,p2] = imported.items.map(x=>x.pageId!)
+      for (const pageId of [p1,p2]) recordArchiveOcrRun(db, {unitId:unit.unitId,pageId,engine:'test',template:'test',rotation:0,actor:'测试',rows:[{kind:'main',cells:['1','测试人','100']}]})
+      expect(listArchiveBatches(db,unit.unitId)[0].pageYears).toEqual({[p1]:[0],[p2]:[0]})
+      const prior = getArchivePageDetail(db,unit.unitId,p1)
+      saveArchivePageYearOverride(db,unit.unitId,{pageId:p1,archiveYear:2020},'测试')
+      expect(listArchiveBatches(db,unit.unitId)[0].pageYears).toEqual({[p1]:[2020],[p2]:[0]})
+      expect(getArchivePageDetail(db,unit.unitId,p1)).toEqual(prior)
+      recordArchiveOcrRun(db, {unitId:unit.unitId,pageId:p1,engine:'test',template:'new',rotation:0,actor:'测试',rows:[{kind:'main',cells:['1','测试人','100']}]})
+      expect(getArchivePageYearOverride(db,unit.unitId,p1)).toBe(2020)
+      expect(listArchiveBatches(db,unit.unitId)[0].pageYears?.[p1]).toEqual([2020])
+      saveArchivePageYearOverride(db,unit.unitId,{pageId:p1,archiveYear:null},'测试')
+      expect(listArchiveBatches(db,unit.unitId)[0].pageYears).toEqual({[p1]:[0],[p2]:[0]})
+      expect(db.prepare("SELECT COUNT(*) n FROM archive_activity WHERE action='update_page_year'").get()).toEqual({n:2})
+    } finally { db.close() }
+  })
+
   it('批量采集检缺页去重、未知版式防误绑定、复核保留原值、撤销重绑、资格聘任分开且不碰工资表', () => {
     const originalsRoot = join(root, 'originals')
     const db = new Sqlite(join(root, 'salary.sqlite'))

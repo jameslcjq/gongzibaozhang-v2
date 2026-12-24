@@ -16,7 +16,7 @@ import type {
 import { ROSTER_TYPE_LABELS } from '../../shared/salaryRosterParser'
 import type { BackpayActivePerson } from '../../shared/salaryAdjustmentBackpay'
 import { compareYm, isValidYm } from '../../shared/salaryAdjustmentBackpay'
-import { archiveDataVersion, rowArchiveYear, getArchiveBatchMetadata, listArchiveBatches, listArchiveBatchPages } from './archiveService'
+import { archiveDataVersion, rowArchiveYear, getArchivePageYearOverride, getArchiveBatchMetadata, listArchiveBatches, listArchiveBatchPages } from './archiveService'
 import { buildSchoolTeacherReadContext, getEnrichedArchivePageDetail } from './archiveAutoMatchService'
 import { getArchiveWatcherStatus } from './archiveImportWatcher'
 
@@ -82,6 +82,7 @@ export function extractArchiveBatchForPayroll(
 
   const teacherContext = recognizedPages.length ? buildSchoolTeacherReadContext(db, unitKey) : null
   for (const page of recognizedPages) {
+    const pageYear = getArchivePageYearOverride(db, unitId, page.pageId)
     const detail = getEnrichedArchivePageDetail(db, unitId, page.pageId, unitKey, teacherContext?.teachers, teacherContext?.byName, meta)
     const latestRunId = detail.runs[detail.runs.length - 1]?.runId ?? ''
     const headings = detail.layoutMeta?.headings ?? []
@@ -105,6 +106,11 @@ export function extractArchiveBatchForPayroll(
         continue
       }
       if (options?.filterYear && rowArchiveYear(cal?.salary.effectiveYm,meta) !== options.filterYear) continue
+      // 归属年度不能代替真实起薪月份，工资测算继续使用原本业务年度。
+      if (pageYear !== undefined && !cal?.salary.effectiveYm) {
+        warnings.push('第 ' + page.pageNo + ' 页归属年度已确认，但实际起薪年月缺失，暂缓带入')
+        continue
+      }
 
       if (cal && cal.status === 'mismatch' && cal.issues.length > 0) {
         issues.push({
@@ -642,7 +648,7 @@ export function getArchivePayrollYearReadiness(
   }
 
   const batches = listArchiveBatches(db, unitId).filter(
-    (b) => (b.businessYears ?? [b.archiveYear]).includes(targetYear) && b.recognizedPageCount > 0 && b.publishStatus !== 'recalled'
+    (b) => (b.payrollYears ?? b.businessYears ?? [b.archiveYear]).includes(targetYear) && b.recognizedPageCount > 0 && b.publishStatus !== 'recalled'
   )
   const summaries: ArchiveBatchPayrollSummary[] = []
   for (const b of batches) {

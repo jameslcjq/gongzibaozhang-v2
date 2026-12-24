@@ -60,6 +60,14 @@ const archiveViewMode = ref<'roster' | 'pages'>('roster')
 const rosterYear = ref<'all' | number>('all')
 const rosterChangeType = ref<'all' | ArchiveBatchChangeType>('all')
 const rosterBatchId = ref('')
+const rosterBatchFilterVisible = ref(false)
+function toggleRosterBatchFilter(): void {
+  rosterBatchFilterVisible.value = !rosterBatchFilterVisible.value
+  if (!rosterBatchFilterVisible.value) {
+    rosterBatchId.value = ''
+    void loadRosterTable()
+  }
+}
 const rosterKeyword = ref('')
 const rosterLoading = ref(false)
 const rosterExporting = ref(false)
@@ -498,6 +506,11 @@ const selectedYearFilter = ref<'all' | number>('all')
 const selectedBatchId = ref('')
 const completedExpanded = ref(false)
 const archiveRuntimeNotices = ref<ExcelImportLog[]>([])
+const pageYearDialogVisible = ref(false)
+const pageYearSaving = ref(false)
+const pageYearForm = ref<{ pageId: string; batchId: string; year: number | undefined; scope: number }>(
+  { pageId: '', batchId: '', year: undefined, scope: 0 }
+)
 const batchMetaDialogVisible = ref(false)
 const batchMetaSaving = ref(false)
 const batchMetaForm = ref<{
@@ -657,6 +670,41 @@ function pushArchiveRuntimeWarning(fileName: string, message: string): void {
 
 function clearArchiveRuntimeWarning(fileName: string): void {
   archiveRuntimeNotices.value = archiveRuntimeNotices.value.filter((item) => item.fileName !== fileName)
+}
+
+function openPageYearDialog(pageId: string, batchId: string): void {
+  if (!canReview.value || !pageId || pageYearSaving.value) return
+  const batch = batches.value.find(b => b.batchId === batchId)
+  if (!batch) return
+  const years = batch.pageYears?.[pageId] ?? []
+  pageYearForm.value = { pageId, batchId, year: batch.pageYearOverrides?.[pageId] ??
+    (years.length === 1 && years[0] ? years[0] : undefined), scope: archiveScope }
+  pageYearDialogVisible.value = true
+}
+
+async function savePageYear(reset = false): Promise<void> {
+  const target = { ...pageYearForm.value }
+  if (!canReview.value || !target.pageId || target.scope !== archiveScope || pageYearSaving.value) return
+  if (!reset && (!Number.isInteger(target.year) || target.year! < 1990 || target.year! > 2099)) {
+    ElMessage.warning('请选择 1990 至 2099 之间的归属年份')
+    return
+  }
+  pageYearSaving.value = true
+  try {
+    await window.salaryApi.payrollArchive.updatePageYear({ pageId: target.pageId, archiveYear: reset ? null : target.year! })
+    if (target.scope !== archiveScope || !canReview.value) return
+    if (target.batchId === selectedBatchId.value) markEditedIfPublished()
+    pageYearDialogVisible.value = false
+    // 旧年份筛选不再阻挡刚调整的页面；连续明细继续保持原查询，提示新归属。
+    if (target.batchId === selectedBatchId.value) selectedYearFilter.value = 'all'
+    ElMessage.success(reset ? '已恢复自动归属' : '整张图片及人员档案已归属 ' + target.year + ' 年')
+    await refreshAll()
+    if (target.batchId === selectedBatchId.value) markEditedIfPublished()
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : String(error))
+  } finally {
+    pageYearSaving.value = false
+  }
 }
 
 function openBatchMetaDialog(): void {
@@ -1174,6 +1222,8 @@ function clearArchiveSensitiveState(): void {
   slicePreview.value = { visible: false, loading: false, showFullPage: false, error: '', sliceUrl: '', fullPageUrl: '',
     batchId: '', batchTitle: '', pageId: '', pageNo: 0, rowId: '', name: '', personCode: '', effectiveYm: '', monthlyDelta: null }
   fixDialogVisible.value = false
+  pageYearDialogVisible.value = false
+  pageYearForm.value = { pageId: "", batchId: "", year: undefined, scope: archiveScope }
   fixTargetRow.value = null
   fixPageId.value = ''
   fixCells.value = []
@@ -1557,6 +1607,18 @@ async function handleFileDrop(event: DragEvent): Promise<void> {
   }
 }
 
+async function confirmPageOcr(): Promise<void> {
+  const pageId = selectedPageId.value
+  const scope = archiveScope
+  if (!pageId || ocrRunning.value || !canCollect.value) return
+  if (currentRunRows.value.length) {
+    try {
+      await ElMessageBox.confirm('重新识别会生成新的识别版本，旧识别及复核记录保留，但新版人员匹配需重新核对；人工确认的归属年份不变。是否继续？', '重新识别本页', { type: 'warning' })
+    } catch { return }
+  }
+  if (scope === archiveScope && pageId === selectedPageId.value && canCollect.value) await runPageOcrNow()
+}
+
 async function runPageOcrNow(explicitTurn?: 0 | 1 | 2 | 3): Promise<void> {
   if (!selectedPageId.value) return
   const targetPageId = selectedPageId.value
@@ -1630,6 +1692,7 @@ async function autoMatchCurrentPage(): Promise<void> {
     ElMessage.success(
       `匹配完成：就绪 ${sum.readyCount} 行，重名待选 ${sum.duplicateCount} 行，疑似划掉 ${sum.suspectedVoidCount} 行，未匹配 ${sum.unmatchedCount} 行`
     )
+    markEditedIfPublished()
     await loadBatch(selectedBatchId.value)
   } catch (error) {
     ElMessage.error(error instanceof Error ? error.message : String(error))
@@ -1660,6 +1723,7 @@ async function autoMatchEntireBatch(): Promise<void> {
       totalSuspected += sum.suspectedVoidCount
       totalUnmatched += sum.unmatchedCount
     }
+    markEditedIfPublished()
     ElMessage.success(
       `整批 ${targets.length} 页按页序重配完成：就绪 ${totalReady} 行，重名待选 ${totalDuplicate} 行，疑似划掉 ${totalSuspected} 行，查无此人(跳过) ${totalUnmatched} 行`
     )
@@ -2626,7 +2690,7 @@ onBeforeUnmount(() => {
             {{ batchChangeTypeLabel(batchPublishState.changeType, true) }}
           </el-tag>
           <el-button v-if="canReview" size="small" text type="primary" @click="openBatchMetaDialog">
-            编辑
+            批次信息
           </el-button>
           <el-tag :type="publishStatusMeta.type" size="small">{{ publishStatusMeta.label }}</el-tag>
           <el-tag v-if="batchDirtySincePublish" type="warning" size="small">已修改 · 待更新</el-tag>
@@ -2767,7 +2831,7 @@ onBeforeUnmount(() => {
                   :class="{ active: p.pageId === selectedPageId }"
                   @click="loadPageDetail(p.pageId)"
                 >
-                  <span class="item-main">第 {{ p.pageNo }} 页</span>
+                  <span class="item-main">第 {{ p.pageNo }} 页 · {{ (currentBatchSummary?.pageYears?.[p.pageId] ?? [0]).map(yearText).join("、") }}</span>
                   <span class="item-sub">{{ p.needsOrientationReview ? '待人工处理' : p.runCount > 0 ? `${p.boundRowCount}/${p.rowCount}` : '待识' }}</span>
                 </div>
               </div>
@@ -2844,24 +2908,6 @@ onBeforeUnmount(() => {
               </el-checkbox>
             </div>
             <div class="toolbar-btns">
-              <el-button
-                v-if="canCollect && selectedPageId"
-                size="small"
-                text
-                :loading="ocrRunning"
-                :disabled="!ocrStatus?.available"
-                @click="runPageOcrNow()"
-              >
-                重识本页
-              </el-button>
-              <el-button
-                v-if="canReview && selectedPageId && currentRunRows.length > 0"
-                size="small"
-                text
-                @click="autoMatchCurrentPage"
-              >
-                重配本页
-              </el-button>
               <el-button
                 v-if="canReview && suggestedNameFixRowsOnPage.length > 0"
                 size="small"
@@ -3033,6 +3079,22 @@ onBeforeUnmount(() => {
             </div>
           </div>
 
+          <div class="preview-actions page-review-toolbar" v-if="selectedPageId">
+              <el-button v-if="canReview" size="small" type="primary" plain
+                :loading="pageYearSaving" @click="openPageYearDialog(selectedPageId, selectedBatchId)">
+                归属年份：{{ (currentBatchSummary?.pageYears?.[selectedPageId] ?? [0]).map(yearText).join('、') }}
+                {{ currentBatchSummary?.pageYearOverrides?.[selectedPageId] ? '（人工）' : '' }}
+              </el-button>
+              <el-button v-if="canCollect" size="small" text :loading="ocrRunning"
+                :disabled="!ocrStatus?.available" @click="confirmPageOcr">
+                重新识别
+              </el-button>
+              <el-button v-if="canReview && currentRunRows.length" size="small" text
+                :disabled="ocrRunning" @click="autoMatchCurrentPage">
+                重新匹配人员
+              </el-button>
+            </div>
+
           <div v-if="pageDetail?.orientationReview" class="rotate-pending-bar">
             <span>{{ pageDetail.orientationReview.message }}。请旋转至正向后点击「按当前方向重识」。</span>
             <details v-if="canViewOriginal && pageDetail.orientationReview.rows.length">
@@ -3135,11 +3197,15 @@ onBeforeUnmount(() => {
               :value="opt.value"
             />
           </el-select>
+          <el-button size="small" text @click="toggleRosterBatchFilter">
+            {{ rosterBatchFilterVisible ? '收起批次筛选' : '按导入批次筛选' }}
+          </el-button>
           <el-select
+            v-if="rosterBatchFilterVisible"
             v-model="rosterBatchId"
             size="small"
             clearable
-            placeholder="全部匹配批次"
+            placeholder="全部导入批次"
             style="width: 220px"
             @change="loadRosterTable"
           >
@@ -3229,7 +3295,7 @@ onBeforeUnmount(() => {
         <el-table-column label="补发金额" width="76" align="right">
           <template #default="{ row }">{{ fmtRosterNum(row.backpayAmount) }}</template>
         </el-table-column>
-        <el-table-column label="操作" width="116" align="center" fixed="right">
+        <el-table-column label="操作" width="168" align="center" fixed="right">
           <template #default="{ row }">
             <el-button
               size="small"
@@ -3245,6 +3311,10 @@ onBeforeUnmount(() => {
               @click.stop="jumpToArchiveRow((row as ArchiveRosterRowItem).batchId, (row as ArchiveRosterRowItem).pageId, (row as ArchiveRosterRowItem).rowId)"
             >
               原页
+            </el-button>
+            <el-button v-if="canReview" size="small" link type="primary"
+              @click.stop="openPageYearDialog((row as ArchiveRosterRowItem).pageId, (row as ArchiveRosterRowItem).batchId)">
+              改年份
             </el-button>
           </template>
         </el-table-column>
@@ -3614,6 +3684,8 @@ onBeforeUnmount(() => {
             >
               查历年档案
             </el-button>
+            <el-button v-if="slicePreview.issue" size="small" type="primary" link
+              @click="jumpToArchiveRow(slicePreview.batchId, slicePreview.pageId, slicePreview.rowId)">到原页处理</el-button>
             <el-button size="small" link @click="closeSlicePreview">关闭</el-button>
           </div>
         </div>
@@ -3676,8 +3748,23 @@ onBeforeUnmount(() => {
       </div>
     </el-dialog>
 
+    <!-- 单张原图的归属年度独立于起薪年月与采集批次。 -->
+    <el-dialog v-model="pageYearDialogVisible" title="修改整张图片归属年份" width="440px" :close-on-click-modal="!pageYearSaving">
+      <el-form label-width="90px" size="small">
+        <el-form-item label="归属年份">
+          <el-input-number v-model="pageYearForm.year" :min="1990" :max="2099" :step="1" controls-position="right" />
+        </el-form-item>
+        <p>只修改该图片及整页人员档案的归属年份，不修改起薪年月、工资数据、OCR 原值或人员绑定。</p>
+      </el-form>
+      <template #footer>
+        <el-button :disabled="pageYearSaving" @click="pageYearDialogVisible = false">取消</el-button>
+        <el-button :loading="pageYearSaving" @click="savePageYear(true)">恢复自动归属</el-button>
+        <el-button type="primary" :loading="pageYearSaving" @click="savePageYear()">确认整页归属</el-button>
+      </template>
+    </el-dialog>
+
     <!-- 编辑批次年度与标题弹窗 -->
-    <el-dialog v-model="batchMetaDialogVisible" title="编辑批次年度与名称" width="440px">
+    <el-dialog v-model="batchMetaDialogVisible" title="导入批次信息（仅作兜底）" width="440px">
       <el-form label-width="84px" size="small">
         <el-form-item label="所属年度">
           <el-input-number
@@ -3688,10 +3775,10 @@ onBeforeUnmount(() => {
             controls-position="right"
             style="width: 150px"
           />
-          <span class="meta-hint">按调资所属年度归类（非扫描日期）</span>
+          <span class="meta-hint">仅为未识别年度的旧批次提供兜底；单页归属优先</span>
         </el-form-item>
-        <el-form-item label="变动类别">
-          <el-select v-model="batchMetaForm.changeType" style="width: 100%" placeholder="可选">
+        <el-form-item label="兜底类别">
+          <el-select v-model="batchMetaForm.changeType" style="width: 100%" placeholder="仅在该页无法识别类别时使用">
             <el-option
               v-for="opt in BATCH_CHANGE_TYPE_OPTIONS"
               :key="opt.value || 'none'"
@@ -4433,6 +4520,10 @@ onBeforeUnmount(() => {
 .cell-note.is-calibration-warn {
   color: #c2410c;
   font-weight: 500;
+}
+.page-review-toolbar {
+  margin-bottom: 6px;
+  padding: 4px 0;
 }
 .preview-actions {
   display: inline-flex;

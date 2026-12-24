@@ -87,6 +87,7 @@ export const IPC_CHANNEL_POLICIES: Record<string, IpcChannelPolicy> = {
   "payroll-archive:batch-publish-state": {"module":"archive","action":"payroll-archive:batch-publish-state","permission":"archive.view","sensitiveLevel":"sensitive"},
   "payroll-archive:publish-batch": {"module":"archive","action":"payroll-archive:publish-batch","permission":"archive.review","audit":true,"sensitiveLevel":"restricted"},
   "payroll-archive:recall-batch": {"module":"archive","action":"payroll-archive:recall-batch","permission":"archive.review","audit":true,"sensitiveLevel":"restricted"},
+  "payroll-archive:update-page-year": {"module":"archive","action":"payroll-archive:update-page-year","permission":"archive.review","audit":true,"sensitiveLevel":"sensitive"},
   "payroll-archive:update-batch-meta": {"module":"archive","action":"payroll-archive:update-batch-meta","permission":"archive.review","audit":true,"sensitiveLevel":"sensitive"},
   "payroll-archive:hub:status": {"module":"archive","action":"payroll-archive:hub:status","permission":"archive.view","sensitiveLevel":"internal"},
   "payroll-archive:hub:connect-license": {"module":"archive","action":"payroll-archive:hub:connect-license","permission":"archive.review","audit":true,"sensitiveLevel":"restricted"},

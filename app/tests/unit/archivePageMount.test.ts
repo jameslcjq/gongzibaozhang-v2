@@ -337,6 +337,53 @@ describe('ArchivePage.vue 挂载防白屏回归', () => {
     } finally {finish();app.unmount()}
   })
 
+  it('正常原页入口显示归属年份、重识和重配，保存整页归属只更新当前图片', async () => {
+    let assigned: number | null = null
+    const update = vi.fn(async (input: {pageId:string;archiveYear:number|null}) => { assigned = input.archiveYear })
+    const batch = () => ({ batchId: 'batch', archiveYear: 2026, pageCount: 2, recognizedPageCount: 1,
+      businessYears: [assigned ?? 0], pageYears:{p1:[assigned ?? 0],p2:[0]}, pageYearOverrides: assigned === null ? {} : {p1:assigned} })
+    const api = {
+      getOverview: vi.fn(async () => ({ unit: { unitId: 'u1' }, stats: {} })),
+      listBatches: vi.fn(async () => [batch()]), getWatcherStatus: vi.fn(async () => ({ processingCount: 0, recentLogs: [] })),
+      getOcrStatus: vi.fn(async () => ({ available: true })), listTeachers: vi.fn(async () => []),
+      getHubStatus: vi.fn(async () => null), getRosterTable: vi.fn(async () => null),
+      listPages: vi.fn(async () => [{pageId:'p1',pageNo:1,runCount:1},{pageId:'p2',pageNo:2,runCount:0}]),
+      getBatchPublishState: vi.fn(async () => ({batchId:'batch',status:'draft',issues:[]})),
+      getPageDetail: vi.fn(async (id:string) => ({page:{pageId:id,fileId:'file-'+id},runs:[{runId:'run1'}],layoutMeta:null,
+        rows:[{rowId:'r1',runId:'run1',rowIndex:0,kind:'main',rawCells:['1','测试人'],structured:{name:'测试人'}}]})),
+      getMaskLayout: vi.fn(async () => null), viewOriginal: vi.fn(), updatePageYear: update
+    }
+    vi.stubGlobal('window',{salaryApi:{payrollArchive:api},localStorage:{getItem:()=>null},setInterval:()=>1,clearInterval:vi.fn()})
+    const root = makeNode('root')
+    const app = renderer.createApp(compileArchivePage(), {active:true, permissions:['archive.view','archive.review','archive.collect']})
+    app.component('el-dialog', { setup(_, {attrs,slots}) { return () => attrs.modelValue ? Vue.h('section',[slots.default?.(),slots.footer?.()]) : null } })
+    app.component('el-table-column',{render:()=>null}); app.component('el-dropdown',{render:()=>null})
+    app.config.warnHandler=()=>{}
+    const click = async (label:string) => {
+      const node=findNode(root,n=>!!n.props.onClick && collectText(n).trim().startsWith(label))
+      expect(node,label).toBeDefined()
+      await (node!.props.onClick as ()=>Promise<void>)()
+      await Vue.nextTick()
+    }
+    app.mount(root)
+    try {
+      await vi.waitFor(()=>expect(api.getBatchPublishState).toHaveBeenCalled())
+      expect(collectText(root)).toContain('按导入批次筛选')
+      const group=findNode(root,n=>!!n.props['onUpdate:modelValue']&&collectText(n).includes('逐页原图核对'))!
+      ;(group.props['onUpdate:modelValue'] as (v:string)=>void)('pages')
+      await vi.waitFor(()=>expect(collectText(root)).toContain('归属年份：年份待确认'))
+      expect(collectText(root)).toContain('重新识别')
+      expect(collectText(root)).toContain('重新匹配人员')
+      await click('归属年份：')
+      const input=findNode(root,n=>n.type==='el-input-number'&&n.props.min===1990&&!!n.props['onUpdate:modelValue'])!
+      expect(input).toBeDefined()
+      ;(input.props['onUpdate:modelValue'] as (val:number)=>void)(2021)
+      await click('确认整页归属')
+      expect(update).toHaveBeenCalledWith({pageId:'p1',archiveYear:2021})
+      await vi.waitFor(()=>expect(collectText(root)).toContain('归属年份：2021年'))
+    } finally {app.unmount()}
+  })
+
   it('快速翻页时迟到的前一页图片不能覆盖当前页', async () => {
     let finishFirst!: (value: unknown) => void
     const first = new Promise(resolve => { finishFirst = resolve })

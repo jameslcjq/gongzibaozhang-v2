@@ -34,7 +34,8 @@ import type {
   ArchiveSalaryCandidatePerson,
   ArchiveSaveRevisionInput,
   ArchiveUnitInfo,
-  ArchiveUpdateBatchMetaInput
+  ArchiveUpdateBatchMetaInput,
+  ArchiveUpdatePageYearInput
 } from '../../shared/archiveTypes'
 import {
   ARCHIVE_CACHE_DIR_NAME,
@@ -236,10 +237,49 @@ function archiveDates(db: Database, unit: string) {
   return pages
 }
 
-export function rowArchiveYear(ym: string | undefined, batch: Pick<ArchiveBatchMetadata,'yearInferred'|'archiveYear'|'batchId'>) {
+export function rowArchiveYear(ym: string | undefined, batch: Pick<ArchiveBatchMetadata,'yearInferred'|'archiveYear'|'batchId'>, pageYear?: number) {
+  if (pageYear !== undefined) return pageYear
   if (ym && /^\d{4}[-.]\d{2}$/.test(ym)) return Number(ym.slice(0,4))
   if (!batch.yearInferred) return batch.archiveYear
   return batch.batchId.includes('自动采集') ? 0 : Number(batch.batchId.match(/(?:19|20)\d{2}(?=年|[-_]|$)/)?.[0] ?? 0)
+}
+
+const PAGE_YEAR_TARGET_PREFIX = 'page-year:'
+
+function parsePageYearOverride(row: Pick<LatestJob, 'payload_json'> | undefined): number | undefined {
+  if (!row) return undefined
+  try {
+    const year = JSON.parse(row.payload_json).archiveYear
+    return Number.isInteger(year) && year >= 1990 && year <= 2099 ? year : undefined
+  } catch { return undefined }
+}
+
+export function getArchivePageYearOverride(db: Database, unitId: string, pageId: string): number | undefined {
+  const row = db.prepare<[string, string], Pick<LatestJob, 'payload_json'>>(
+    "SELECT payload_json FROM archive_jobs WHERE unit_id=? AND job_kind='batch_import' AND target_ref=? ORDER BY rowid DESC LIMIT 1"
+  ).get(unitId, PAGE_YEAR_TARGET_PREFIX + pageId)
+  return parsePageYearOverride(row)
+}
+
+/** 保存人工归属，不改图片、OCR、起薪年月或人员绑定；null 恢复自动归属。 */
+export function saveArchivePageYearOverride(db: Database, unitId: string, input: ArchiveUpdatePageYearInput, actor: string): void {
+  const cleanActor = requireActor(actor)
+  const pageId = String(input?.pageId ?? '').trim()
+  const year = input?.archiveYear
+  if (!pageId || (year !== null && (typeof year !== 'number' || !Number.isInteger(year) || year < 1990 || year > 2099))) {
+    throw new Error('请输入 1990 至 2099 之间的有效归属年度，或恢复自动归属')
+  }
+  db.transaction(() => {
+    const page = db.prepare('SELECT batch_id FROM archive_pages WHERE unit_id=? AND page_id=?').get(unitId, pageId) as {batch_id:string} | undefined
+    if (!page) throw new Error('未找到指定档案图片')
+    const previous = getArchivePageYearOverride(db, unitId, pageId)
+    if ((previous ?? null) === year) return
+    db.prepare(
+      "INSERT INTO archive_jobs(unit_id,job_id,job_kind,status,target_ref,engine_version,payload_json,attempts,created_by) VALUES(?,?,'batch_import','succeeded',?,'page-year-v1',?,1,?)"
+    ).run(unitId, randomUUID(), PAGE_YEAR_TARGET_PREFIX + pageId, JSON.stringify({ archiveYear: year }), cleanActor)
+    recordActivity(db, unitId, 'update_page_year', cleanActor, 'page', pageId, page.batch_id,
+      { before: previous ?? null, archiveYear: year })
+  })()
 }
 
 export function inferArchiveBatchYear(db: Database, unitId: string, batchId: string): number {
@@ -450,15 +490,20 @@ export function listArchiveBatches(db: Database, unitId: string): ArchiveBatchSu
     }
     const pageYears: Record<string, number[]> = {}
     const pageTypes: Record<string, ArchiveBatchChangeType> = {}
+    const pageYearOverrides: Record<string, number> = {}
+    const payrollYears = new Set<number>()
     for (const pageId of info.pageIds) {
       const detected = dates.get(pageId)?.detectedType
-      if (meta.changeType || detected) pageTypes[pageId] = meta.changeType || detected!
+      if (detected || meta.changeType) pageTypes[pageId] = detected || meta.changeType as ArchiveBatchChangeType
+      const override = parsePageYearOverride(metadata.get(PAGE_YEAR_TARGET_PREFIX + pageId))
+      if (override !== undefined) pageYearOverrides[pageId] = override
       const months = dates.get(pageId)?.months
-      pageYears[pageId] = [...new Set((months?.length ? months : ['']).map(m => rowArchiveYear(m,meta)))]
+      for (const month of months?.length ? months : ['']) payrollYears.add(rowArchiveYear(month, meta))
+      pageYears[pageId] = [...new Set((months?.length ? months : ['']).map(m => rowArchiveYear(m,meta,override)))]
     }
     const businessYears = [...new Set(Object.values(pageYears).flat())].sort((a,b)=>b-a)
     results.push({
-      batchId, businessYears, pageYears, pageTypes,
+      batchId, businessYears, payrollYears: [...payrollYears].sort((a,b)=>b-a), pageYears, pageTypes, pageYearOverrides,
       archiveYear: meta.archiveYear,
       changeType: meta.changeType,
       title: meta.title,
@@ -1453,11 +1498,11 @@ export function orientArchiveBitmap(bitmap: Buffer, width: number, height: numbe
   return { bitmap: Buffer.from(out.buffer), width: rotation % 2 ? height : width, height: rotation % 2 ? width : height }
 }
 
-export function archivePhotoGroup(months: string[], type: ArchiveBatchChangeType | '', title: string, fallbackYear = 0) {
+export function archivePhotoGroup(months: string[], type: ArchiveBatchChangeType | '', title: string, fallbackYear = 0, pageYear?: number) {
   const dates = [...new Set(months.filter(m => /^(19|20)\d{2}-(0[1-9]|1[0-2])$/.test(m)))].sort()
   const years = new Set(dates.map(m => Number(m.slice(0,4))))
   if (fallbackYear && (!months.length || months.includes(''))) years.add(fallbackYear)
-  const year = years.size > 1 ? '跨年度' : !years.size || (!fallbackYear && months.includes('')) ? '年份待确认' : [...years][0]+'年'
+  const year = pageYear !== undefined ? pageYear + '年' : years.size > 1 ? '跨年度' : !years.size || (!fallbackYear && months.includes('')) ? '年份待确认' : [...years][0]+'年'
   const kind = type || (/定级|见习|转正/.test(title) ? 'probation_regular' : /调标|工资标准/.test(title) ? 'salary_standard' :
     /晋级|晋薪|晋升薪级/.test(title) ? 'grade_promotion' : /职称|聘任|岗位/.test(title) ? 'post_appointment' : 'other')
   const label = {grade_promotion:'每年一次正常晋级',salary_standard:'工资标准调整',probation_regular:'新进人员定级',
@@ -1471,7 +1516,8 @@ function classifiedPhoto(db: Database, root: string, unit: string, page: string,
     {batch_id:string;page_no:number}
   const meta = getArchiveBatchMetadata(db,unit,row.batch_id)
   const info = archiveDates(db,unit).get(page)
-  const group = archivePhotoGroup(info?.months ?? [],meta.changeType || info?.detectedType || '',meta.title,rowArchiveYear('',meta))
+  const override = getArchivePageYearOverride(db,unit,page)
+  const group = archivePhotoGroup(info?.months ?? [],info?.detectedType || meta.changeType || '',meta.title,rowArchiveYear('',meta),override)
   const base = validateArchiveStorageRoot(join(dirname(root),basename(root).replace('工资档案原件','工资档案图片')),forbidden)
   const dir = validateArchiveStorageRoot(join(base,failed ? '识别失败' : group.year,group.label),forbidden)
   const name = [failed ? '待核' : group.period,group.label,String(row.page_no).padStart(3,'0'),page].join('_')+'.jpg'

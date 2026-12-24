@@ -32,7 +32,12 @@ import {
   recordOriginalView,
   importArchiveBatchFiles,
   recordArchiveOcrRun,
-  saveArchiveBatchMetadata
+  saveArchiveBatchMetadata,
+  saveArchivePageYearOverride,
+  getArchivePageYearOverride,
+  listArchiveBatches,
+  getArchivePageDetail,
+  archivePhotoGroup
 } from '../../src/main/services/archiveService'
 import { autoMatchArchivePageRows, fixArchiveRowAndRematch } from '../../src/main/services/archiveAutoMatchService'
 import {
@@ -46,6 +51,7 @@ import {
   sweepLegacyArchiveImportFolder,
   writeDroppedFilesIntoImportFolder
 } from '../../src/main/services/archiveImportWatcher'
+import { queryArchiveRosterTable, queryArchivePersonRecords } from '../../src/main/services/archiveRosterExportService'
 import type { BackpayActivePerson } from '../../src/shared/salaryAdjustmentBackpay'
 
 const VALID_PNG = Buffer.from(
@@ -196,6 +202,29 @@ describe('工资档案 → 年度调资 / 绩效工资桥接与标准表自动�
     expect(firstExtract.summary.issues[0].name).toBe('李雷')
     expect(firstExtract.roster.approvalCheck.passed).toBe(false)
     expect(firstExtract.roster.filePath).toBe('archive-batch:2024-adjust-batch')
+
+    // 单页人工归属优先于识别年度。起薪年月、原始行、人员绑定均不变。
+    const originalDetail = getArchivePageDetail(db as never, unitId, pageId)
+    saveArchivePageYearOverride(db as never, unitId, { pageId, archiveYear: 2023 }, '测试经办')
+    expect(getArchivePageYearOverride(db as never, unitId, pageId)).toBe(2023)
+    expect(listArchiveBatches(db as never, unitId)[0].pageYears?.[pageId]).toEqual([2023])
+    const moved = queryArchiveRosterTable(db as never, unitId, unitKey, '测试单位', { year: 2023 })
+    expect(moved.rows).toHaveLength(2)
+    expect(moved.rows.map(row => row.archiveYear)).toEqual([2023, 2023])
+    expect(moved.rows.map(row => row.effectiveYm)).toEqual(['2024.07', '2024.07'])
+    expect(queryArchiveRosterTable(db as never, unitId, unitKey, '测试单位', { year: 2024 }).rows).toHaveLength(0)
+    expect(queryArchivePersonRecords(db as never, unitId, unitKey, '张明').records[0].archiveYear).toBe(2023)
+    expect(getArchivePageDetail(db as never, unitId, pageId)).toEqual(originalDetail)
+    expect(archivePhotoGroup(['2024-07'], 'salary_standard', '测试', 2024, 2023).year).toBe('2023年')
+    expect(extractArchiveBatchForPayroll(db as never, unitId, unitKey, '2024-adjust-batch', { filterYear: 2023 }).roster.entries).toHaveLength(0)
+    expect(getArchivePayrollYearReadiness(db as never, unitId, unitKey, 2024).totalEntryCount).toBe(1)
+    expect(listArchiveBatches(db as never, unitId)[0].payrollYears).toEqual([2024])
+    expect(() => saveArchivePageYearOverride(db as never, unitId, { pageId, archiveYear: 20800 }, '测试经办')).toThrow()
+    expect(() => saveArchivePageYearOverride(db as never, 'bad-unit', { pageId, archiveYear: 2025 }, '测试经办')).toThrow()
+    saveArchivePageYearOverride(db as never, unitId, { pageId, archiveYear: null }, '测试经办')
+    expect(getArchivePageYearOverride(db as never, unitId, pageId)).toBeUndefined()
+    expect(listArchiveBatches(db as never, unitId)[0].pageYears?.[pageId]).toEqual([2024])
+
 
     // 显式选择「忽略剩余差异」时，才允许异常行放行参与计算
     const ignoredExtract = extractArchiveBatchForPayroll(db as never, unitId, unitKey, '2024-adjust-batch', {
