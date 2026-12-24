@@ -125,6 +125,39 @@ describe('阶段 2：工资档案极简自动化流水线（监听入库 / 划�
     `)
   })
 
+  it('未验版式可信原始行保留，推测的姓名/编号不能自动绑定',()=>{
+    const unit=ensureArchiveUnit(db,'TEST-SCHOOL-01'),batchId='orientation-unverified'
+    const pageId=importArchiveBatchFiles(db,originalsRoot,{unitId:unit.unitId,batchId,actor:'测试',files:[{fileName:'a.png',bytes:VALID_PNG}]}).items[0].pageId!
+    const cells=['1','P1001','张明','男','2008.09','12年','1800','900','2024.07']
+    const run=recordArchiveOcrRun(db,{unitId:unit.unitId,pageId,actor:'测试',engine:'test',template:'unverified-9col',rotation:0,rows:[{kind:'main',cells}]})
+    db.prepare("INSERT INTO archive_jobs(unit_id,job_id,job_kind,status,target_ref,engine_version,payload_json,attempts,created_by) VALUES(?, 'unknown-identity', 'ocr', 'succeeded', ?, 'test', ?, 1, '测试')")
+      .run(unit.unitId,pageId,JSON.stringify({runId:run.runId,template:'unverified-9col',width:900,height:600,bands:[[100,140]],xs:[0,100,200,300,400,500,600,700,800,900],headings:cells.map((_,i)=>'列'+(i+1)),templateVerified:false}))
+    const matched=autoMatchArchivePageRows(db,unit.unitId,pageId,unit.unitKey,'测试')
+    expect(matched.readyCount).toBe(0);expect(matched.unmatchedCount).toBe(1)
+    const detail=getEnrichedArchivePageDetail(db,unit.unitId,pageId,unit.unitKey)
+    expect(detail.rows[0].rawCells).toEqual(cells)
+    expect(detail.rows[0].activeBinding).toBeFalsy()
+    expect(detail.layoutMeta?.templateVerified).toBe(false)
+    expect(getArchiveBatchPublishState(db,unit.unitId,batchId,unit.unitKey).issues.some(i=>i.kind==='unknown_layout')).toBe(true)
+    expect(buildArchiveBatchPublishPayload(db,originalsRoot,unit,batchId).items).toHaveLength(0)
+  })
+
+  it('未验工资版式只允许独立印刷姓名+编号/工作时间直接匹配，续行严禁继承',()=>{
+    const unit=ensureArchiveUnit(db,'TEST-SCHOOL-01'),batchId='orientation-explicit-identity'
+    const pageId=importArchiveBatchFiles(db,originalsRoot,{unitId:unit.unitId,batchId,actor:'测试',files:[{fileName:'b.png',bytes:VALID_PNG}]}).items[0].pageId!
+    const rows=[{kind:'main' as const,cells:['1','P1001','张明','男','2008.09','12年','1800','900','2024.07']},{kind:'continuation' as const,cells:['','','','','','','1900','1000','2024.08']}]
+    const run=recordArchiveOcrRun(db,{unitId:unit.unitId,pageId,actor:'测试',engine:'test',template:'unverified-9col',rotation:0,rows})
+    db.prepare("INSERT INTO archive_jobs(unit_id,job_id,job_kind,status,target_ref,engine_version,payload_json,attempts,created_by) VALUES(?, 'explicit-identity', 'ocr', 'succeeded', ?, 'test', ?, 1, '测试')")
+      .run(unit.unitId,pageId,JSON.stringify({runId:run.runId,template:'unverified-9col',width:900,height:600,bands:[[100,140],[140,180]],xs:[0,100,200,300,400,500,600,700,800,900],headings:['序号','人员编号','姓名','性别','工作时间','列6','列7','列8','起薪年月'],templateVerified:false}))
+    const matched=autoMatchArchivePageRows(db,unit.unitId,pageId,unit.unitKey,'测试')
+    expect(matched.readyCount).toBe(1);expect(matched.unmatchedCount).toBe(1)
+    const detail=getEnrichedArchivePageDetail(db,unit.unitId,pageId,unit.unitKey)
+    expect(detail.rows[0].activeBinding).toBeTruthy()
+    expect(detail.rows[1].activeBinding).toBeFalsy();expect(detail.rows[1].matchStatus).toBe('unmatched')
+    expect(detail.rows[1].structured?.name).toBe('')
+    expect(buildArchiveBatchPublishPayload(db,originalsRoot,unit,batchId).items).toHaveLength(0)
+  })
+
   it('递归扫描同名图片，跳过系统目录、非图片和临时文件', () => {
     for (const name of ['甲','乙/第一组','已导入','导入失败','待确认','下载待识别','预算导出','.cache']) {
       const path = join(watchDir,name)

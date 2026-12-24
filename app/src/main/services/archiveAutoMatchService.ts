@@ -854,6 +854,31 @@ function formatInheritanceTag(source:CarryOverIdentity['source'],sourcePageNo:nu
 }
 
 /** 对指定档案页执行自动人员匹配：支持页内/跨页无姓名续行沿用上一行姓名；唯一命中静默落账，重名/划掉拦截，查无此人发布时自动跳过。 */
+/** In an incomplete salary layout, only a directly printed and corroborated
+ * identity can be bound. Guessed identity positions are never matching evidence. */
+function explicitUnverifiedIdentityMatch(
+  cells:readonly string[],headings:readonly string[],structured:ArchiveRowStructuredSummary,
+  indexByName:Map<string,ArchiveTeacherCandidate[]>
+):ReturnType<typeof findTeacherCandidatesForRow>{
+  const uniqueIndex=(pattern:RegExp)=>{
+    const ids=headings.map((h,i)=>pattern.test(String(h).replace(/\s+/g,''))?i:-1).filter(i=>i>=0)
+    return ids.length===1?ids[0]:-1
+  }
+  const ni=uniqueIndex(/^姓名$/),pi=uniqueIndex(/^(?:人员编号|个人编号|工号)$/),wi=uniqueIndex(/^(?:参加工作时间|工作时间|入职时间)$/)
+  const rawName=ni>=0?String(cells[ni]??''):''
+  if(ni<0||!looksLikePersonNameCell(rawName))return {unique:null,candidates:[],disambiguatedBy:'表头待核，未确认姓名栏；保留原识别行，不自动归属'}
+  const name=cleanArchiveName(rawName)
+  const personnelNo=pi>=0?cleanArchiveNumber(cells[pi]??''):''
+  const workStartMonth=wi>=0?normalizeWorkStartMonth(cells[wi]??''):''
+  const explicit={...structured,name,personnelNo,workStartMonth}
+  const match=findTeacherCandidatesForRow(explicit,indexByName)
+  const teacher=match.unique
+  if(teacher&&normalizeTeacherName(teacher.name)===normalizeTeacherName(name)&&
+      ((personnelNo&&teacher.personnelNo&&!teacher.personnelNo.startsWith('AUTO-')&&teacher.personnelNo===personnelNo)||
+       (workStartMonth&&teacher.workStartMonth&&teacher.workStartMonth===workStartMonth)))return match
+  return {unique:null,candidates:match.candidates,disambiguatedBy:'版式待核，姓名及印刷编号或工作年月缺少同人可靠佐证，未自动归属'}
+}
+
 export function autoMatchArchivePageRows(
   db: Database,
   unitId: string,
@@ -909,6 +934,24 @@ export function autoMatchArchivePageRows(
     if(row.voided||decision?.localOnly){carry=null;if(row.voided)voidedCount++;else localOnlyCount++;continue}
     if(suspectedSet.has(row.rowIndex)&&!decision?.dismissedSuspectedVoid){carry=null;suspectedVoidCount++;continue}
 
+    if(detail.layoutMeta?.templateVerified===false){
+      carry=null
+      if(row.activeBinding){readyCount++;continue}
+      if(row.kind==='continuation'){
+        if(decision?.manualTeacherKey&&teachers.some(t=>t.key===decision.manualTeacherKey))readyCount++
+        else unmatchedCount++
+        continue
+      }
+      const match=explicitUnverifiedIdentityMatch(cells,headings,rawStructured,indexByName)
+      if(match.unique){
+        const personId=ensureSilentArchivePersonForTeacher(db,unitId,match.unique,actor)
+        const revision=row.latestRevision?.revision??saveArchiveReviewRevision(db,unitId,{pageId,rowId:row.rowId,runId:row.runId,reviewedCells:cells},actor).revision
+        confirmArchiveBinding(db,unitId,{pageId,rowId:row.rowId,revision,personId},actor)
+        readyCount++
+      }else if(match.candidates.length>=2)duplicateCount++
+      else unmatchedCount++
+      continue
+    }
     const hasOwnName = Boolean(rawStructured.name)
     let inheritedCarry: CarryOverIdentity | null = null
     let structured = rawStructured
@@ -1066,7 +1109,7 @@ export function getEnrichedArchivePageDetail(
     let inheritedBoundPersonId: string | null = null
 
     if(isLatestRun&&(row.voided||row.kind==='unknown'||decision?.localOnly||(suspectedSet.has(row.rowIndex)&&!decision?.dismissedSuspectedVoid)))carry=null
-    if (isLatestRun && row.kind !== 'unknown' && !rawStructured.isSummaryRow && !row.voided && !decision?.localOnly && (!suspectedSet.has(row.rowIndex)||decision?.dismissedSuspectedVoid)) {
+    if (detail.layoutMeta?.templateVerified!==false && isLatestRun && row.kind !== 'unknown' && !rawStructured.isSummaryRow && !row.voided && !decision?.localOnly && (!suspectedSet.has(row.rowIndex)||decision?.dismissedSuspectedVoid)) {
       if (rawStructured.name) {
         carry = {
           name: rawStructured.name,
@@ -1111,7 +1154,17 @@ export function getEnrichedArchivePageDetail(
     } else if (suspectedVoid && !suspectedVoidDismissed) {
       matchStatus = 'suspected_void'
       matchNote = '检测到疑似手写横线划掉，请确认「标作废」或「保留有效」'
-    } else if (!structured.name && !decision?.manualTeacherKey && (!structured.personnelNo || row.activeBinding)) {
+    } else if(detail.layoutMeta?.templateVerified===false&&!row.activeBinding){
+      const manual=decision?.manualTeacherKey?teachers.find(t=>t.key===decision.manualTeacherKey):undefined
+      if(manual){matchStatus='ready';matchedTeacher=manual;matchNote='人工确认人员（版式仍待核，不发布）'}
+      else if(row.kind==='continuation'){matchStatus='unmatched';matchNote='表头待核，续行不自动继承人员'}
+      else{
+        const match=explicitUnverifiedIdentityMatch(cells,headings,rawStructured,indexByName)
+        matchStatus=match.candidates.length>=2?'duplicate_name':'unmatched'
+        duplicateCandidates=match.unique?[match.unique]:match.candidates
+        matchNote=match.unique?'姓名及独立印刷身份依据一致，待自动确认；版式仍待核':match.disambiguatedBy
+      }
+    } else if (detail.layoutMeta?.templateVerified!==false&&!structured.name && !decision?.manualTeacherKey && (!structured.personnelNo || row.activeBinding)) {
       matchStatus = 'unmatched'
       matchNote = '无姓名且缺少可靠的同一人员续行依据，需人工确认'
     } else if (row.activeBinding) {
@@ -1182,7 +1235,7 @@ export function getEnrichedArchivePageDetail(
     }
 
     let suggestedNameCorrection: ArchiveRowDetail['suggestedNameCorrection'] = null
-    if (matchStatus === 'unmatched' && structured.name && duplicateCandidates.length === 0) {
+    if (detail.layoutMeta?.templateVerified!==false && matchStatus === 'unmatched' && structured.name && duplicateCandidates.length === 0) {
       const candidate = nameCorrectionMap[normalizeTeacherName(structured.name)]
       if (candidate && candidate.targetName !== normalizeTeacherName(structured.name)) {
         const targetExists =

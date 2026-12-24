@@ -6,7 +6,7 @@ import {fileURLToPath} from 'node:url'
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'..','..')
 await build({
   entryPoints:[resolve(root,'scripts/archive-lab/acceptance-isolated.ts')],
-  outfile:resolve(root,'.tmp/isolated-archive-acceptance-2.7.18-final.cjs'),
+  outfile:resolve(root,'.tmp/isolated-archive-acceptance-2.7.19-retry.cjs'),
   bundle:true,platform:'node',format:'cjs',external:['better-sqlite3','electron'],
   plugins:[{name:'isolated-no-application-paths',setup(b){
     b.onResolve({filter:/^\.\.\/config\/paths$/},()=>({path:'paths',namespace:'isolated'}))

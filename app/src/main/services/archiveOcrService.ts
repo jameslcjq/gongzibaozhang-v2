@@ -299,13 +299,12 @@ export function classifyOcrRows(payload: ArchiveOcrWorkerPayload): {
   const hasGrid = payload.xs.length >= 2
   const isTextFallback = !hasGrid || (colCount === 1 && payload.headings[0].includes('待核'))
   const hasUnknownTemplateWarning = payload.warnings.some((w) => /未知版式/.test(w))
-  const isUnknownTemplate = isTextFallback || (hasUnknownTemplateWarning && payload.templateVerified !== true)
-
-  const template = isTextFallback
-    ? 'unknown-text'
-    : isUnknownTemplate
-      ? `unknown-${colCount}col`
-      : `grid-${colCount}col`
+  const semanticUnverified=payload.templateVerified===false||(hasUnknownTemplateWarning&&payload.templateVerified!==true)
+  const evidence=archiveOrientationEvidence(payload)
+  const isUnknownTemplate=isTextFallback||(semanticUnverified&&!evidence.accepted)
+  // A coherent grid can be recorded even when one or more real leaf headings
+  // remain unresolved. The page-level templateVerified=false still blocks publication.
+  const template=isTextFallback?'unknown-text':isUnknownTemplate?`unknown-${colCount}col`:semanticUnverified?`unverified-${colCount}col`:`grid-${colCount}col`
 
   const isEmptyOrDash = (val: string | undefined): boolean => {
     const t = String(val ?? '').trim()
@@ -319,10 +318,13 @@ export function classifyOcrRows(payload: ArchiveOcrWorkerPayload): {
     }
     const warning = payload.warnings[idx] ?? ''
     const firstSubstantive = cells.findIndex((c) => !isEmptyOrDash(c))
-    const nameMissing = nameColIdx >= 0 ? isEmptyOrDash(cells[nameColIdx]) : isEmptyOrDash(cells[1])
-    const looksLikeContinuation =
-      /续行/.test(warning) ||
-      (cells.length >= 3 && isEmptyOrDash(cells[0]) && nameMissing && firstSubstantive >= 2)
+    const reviewNameCol=semanticUnverified?evidence.identityColumn:nameColIdx
+    const nameMissing=reviewNameCol>=0?isEmptyOrDash(cells[reviewNameCol]):false
+    // An inferred position is directional evidence only; it cannot authorize
+    // inheritance or assignment. A visible named row must never be reduced to a continuation.
+    const looksLikeContinuation=semanticUnverified?
+      nameMissing&&(/续行/.test(warning)||(isEmptyOrDash(cells[0])&&firstSubstantive>=2)):
+      /续行/.test(warning)||(cells.length>=3&&isEmptyOrDash(cells[0])&&nameMissing&&firstSubstantive>=2)
     return { kind: looksLikeContinuation ? 'continuation' : 'main', cells }
   })
 
@@ -457,35 +459,101 @@ export function invokeArchiveOcrWorker(
 type Turn = ArchiveOcrWorkerPayload['turn']
 
 /** 表头由引擎按列数生成，不能单靠表头或网格判断方向。 */
-function orientationEvidence(page: ArchiveOcrWorkerPayload): { accepted: boolean; score: number } {
-  const { headings, rows, warnings, xs } = page
-  if (!xs.length || (page.templateVerified !== true && warnings.some((w) => w.includes('未知版式')))) return { accepted: false, score: 0 }
-  const nameIndex = headings.findIndex((h) => h.includes('姓名'))
-  const generic = headings.every((h) => /^列\d+$/.test(h))
-  let usable = 0
-  let names = 0
-  let main = 0
-  for (const [i, row] of rows.entries()) {
-    const cells = row.map((v) => v.replace(/\s+/g, ''))
-    if (/续行/.test(warnings[i]) || cells.slice(0, 3).some((v) => /^(本页)?[小合总]计$/.test(v))) continue
-    // 调标花名册每人可能占两行，续行只有金额或序号，不能按缺失姓名的主行计数。
-    if (generic && !cells.slice(1, 3).some((v) => /[\d\u3400-\u9fff]/.test(v))) continue
-    main++
-    // 部分旧版 22/23 列表没有命名表头。允许人员编号列缺失产生的一列偏移。
-    const indices = generic ? [1, 2] : [nameIndex, nameIndex - 1]
-    const index = indices.find((j) => j >= 0 && j < cells.length && /^[\p{Script=Han}·]{2,12}$/u.test(cleanArchiveName(cells[j])) &&
-      !/^(姓名|性别|学历|工作时间|本科|大专|硕士|高中|中专|岗位工资|薪级工资)$/.test(cleanArchiveName(cells[j])))
-    if (index === undefined) continue
-    names++
-    const amounts = cells.slice(index + 1).filter((v) => /^\d{3,6}(?:\.\d{1,2})?$/.test(v)).length
-    const personnel = /^(男|女)$/.test(cells[index + 1]) ||
-      cells.slice(index + 1).some((v) => /^(专技|管理|工勤|见习|试用|\d{1,2}级|(?:19|20)\d{2}[./-]\d{1,2})/.test(v))
-    if (headings.length >= 10 ? personnel && amounts >= 2 : index === nameIndex && amounts >= 1) usable++
+/** Direction is a property of the independently recognized row content, not salary-template completeness.
+ * Never use a guessed identity column to bind a person. Only printed, independently checked headers
+ * can establish the semantic mapping used by matching, calculations or publication. */
+export function archiveOrientationEvidence(page: ArchiveOcrWorkerPayload): {
+  accepted:boolean; score:number; decisive:boolean; identityColumn:number; headerAgreement:boolean
+} {
+  const {headings,rows,warnings,xs}=page
+  const rejected={accepted:false,score:0,decisive:false,identityColumn:-1,headerAgreement:false}
+  if(xs.length<2||!rows.length||headings.length!==xs.length-1||rows.some(r=>r.length!==headings.length))return rejected
+  if(xs.at(-1)!<=xs[0]||page.width<=0||(xs.at(-1)!-xs[0])<page.width*.35)return rejected
+  const normalize=(v:string)=>String(v??'').replace(/\s+/g,'').trim()
+  const hs=headings.map(normalize)
+  const namedIndices=hs.map((h,i)=>h==='姓名'?i:-1).filter(i=>i>=0)
+  const printedName=namedIndices.length===1?namedIndices[0]:-1
+  const printedIdentity=hs.some(h=>/^(?:序号|人员编号|个人编号|工号|性别|工作时间|参加工作时间|入职时间)$/.test(h))
+  const documentAnchor=Boolean(page.document?.title&&page.document?.changeType)
+  const span=xs.at(-1)!-xs[0]
+  const candidateIndices=hs.map((_,i)=>i).filter(i=>i===printedName||headings.length>=10&&
+    (xs[i]+xs[i+1]-2*xs[0])/(2*span)<.45)
+  const isName=(v:string)=>{
+    const n=cleanArchiveName(v)
+    return /^[\p{Script=Han}·]{2,12}$/u.test(n)&&
+      !/姓名|性别|序号|人员|编号|工号|参加工作|工作时间|年月|学历|本科|大专|中专|高中|硕士|博士|专科|研究生|技工|事业|管理|职员|专技|专业技术|工勤|试用|见习|考核|合计|小计|工资|薪级|岗位|等级|津贴|补贴|补发|增资|金额|调整|教师|单位|退休|在职|普通|正常|优秀|合格|调动|初中|小学|未知|待核|打印|备注/.test(n)
   }
-  return {
-    accepted: usable > 0 && usable * 2 >= main && (rows.length <= 2 || usable >= 2),
-    score: usable * 1000 + names
+  const isDate=(v:string)=>{
+    const m=/^((?:19|20)\d{2})[.\-/年]?(0?[1-9]|1[0-2])月?$/.exec(v)
+    return Boolean(m)
   }
+  const isAmount=(v:string)=>/^\d{3,6}(?:\.\d{1,2})?$/.test(v)&&!isDate(v)
+  const isIdentifier=(v:string)=>/^[A-Za-z]?\d{1,9}$/.test(v)&&!isDate(v)
+  const isPerson=(v:string)=>/^(?:男|女)$/.test(v)||isDate(v)||/^(?:专技|专业技术|管理|工勤|技术工|职员|见习|试用|\d{1,2}级)/.test(v)
+  const isStrongIdentity=(v:string)=>/^(?:男|女)$/.test(v)||isDate(v)
+  const normalized=rows.map(row=>row.map(normalize))
+  const candidates=candidateIndices.map(index=>{
+    const explicit=index===printedName
+    let usable=0,names=0,main=0,anchors=0,dateOrGender=0,leadingIds=0,robustRows=0
+    const amountColumns=new Map<number,number>()
+    for(const [i,cells] of normalized.entries()){
+      const prefix=cells.slice(0,Math.max(1,index+1))
+      if(cells.every(v=>!v||/^[-—–_]+$/.test(v))||prefix.some(v=>/^(?:本页)?[小合总]计$/.test(v))||
+        (prefix.includes('姓名')&&cells.some(v=>/岗位工资|薪级工资|人员编号/.test(v))))continue
+      const named=isName(cells[index]??'')
+      if(!named&&/续行/.test(warnings[i]??'')&&!prefix.some(v=>isName(v)||isIdentifier(v)))continue
+      main++
+      if(!named)continue
+      names++
+      // Only the identity band and salary content are used. Heading count/sequence
+      // never supplies an identity, and a numeric personnel number is not a salary amount.
+      const leading=cells.slice(0,index).some(isIdentifier)
+      const after=cells.slice(index+1)
+      const strong=after.some(isStrongIdentity)
+      const personnel=after.some(isPerson)
+      const amountIds=after.map((v,j)=>isAmount(v)?j+index+1:-1).filter(j=>j>=0)
+      // A complete single-person roster can be directional evidence without a
+      // printed name heading: ordered sequence+personnel-number, gender, work
+      // month, years, several amounts, and a distinct trailing effective month.
+      // These are independently checked content roles, not fixed column slots.
+      const left=cells.slice(0,index)
+      const twoIdentifiers=left.some((v,si)=>/^\d{1,4}$/.test(v)&&left.slice(si+1).some(x=>/^[A-Za-z]?\d{3,9}$/.test(x)&&!isDate(x)))
+      const early=amountIds.length?cells.slice(index+1,amountIds[0]):after
+      const trailingMonth=amountIds.length>=4&&cells.slice(amountIds[2]+1).some(isDate)
+      const robust=twoIdentifiers&&early.some(v=>/^(?:男|女)$/.test(v))&&early.some(isDate)&&
+        early.some(v=>/^\d{1,2}(?:\.\d+)?年$/.test(v))&&amountIds.length>=4&&trailingMonth
+      if(robust)robustRows++
+      if(leading)leadingIds++
+      if(strong)dateOrGender++
+      if(leading||strong)anchors++
+      const short=hs.length<10
+      const shortReliable=short&&explicit&&page.templateVerified!==false&&!(warnings[i]??'').includes('未知版式')&&amountIds.length>=1
+      const reliable=short?shortReliable:amountIds.length>=2&&personnel&&(explicit?(leading||strong):(leading&&strong))
+      if(!reliable)continue
+      usable++
+      for(const col of amountIds)amountColumns.set(col,(amountColumns.get(col)??0)+1)
+    }
+    const minRows=rows.length<=2?1:2
+    const repeatedAmounts=[...amountColumns.values()].filter(n=>n>=Math.min(2,Math.max(1,usable))).length
+    const short=hs.length<10
+    const accepted=usable>=minRows&&usable*2>=Math.max(1,main)&&
+      (short||repeatedAmounts>=2)&&
+      (explicit||(main>=2&&usable>=2&&leadingIds>=usable&&dateOrGender>=usable)||(main===1&&usable===1&&robustRows===1))
+    // Independently verified printed title/identity plus strongly coherent row evidence
+    // can end the search early. Weak but valid orientation candidates are compared.
+    const decisive=accepted&&(short&&explicit||page.templateVerified===true&&explicit||robustRows>=minRows&&robustRows*4>=main*3||
+      usable>=2&&usable*4>=main*3&&anchors>=usable&&
+      (explicit&&printedIdentity&&documentAnchor||!explicit&&documentAnchor&&leadingIds>=usable&&dateOrGender>=usable&&usable>=3))
+    const score=usable*1000+names*30+Math.min(usable,anchors)*20+(explicit?50:0)+(documentAnchor?30:0)+Math.min(6,repeatedAmounts)*5
+    return {accepted,score,decisive,identityColumn:index,headerAgreement:explicit,usable,main}
+  }).sort((a,b)=>Number(b.accepted)-Number(a.accepted)||b.score-a.score)
+  const best=candidates[0]
+  if(!best)return rejected
+  // A second plausible identity column with comparable coherent evidence is not
+  // an identity inference; retain manual review unless the actual printed name column supports it.
+  const competing=candidates.find(c=>c.identityColumn!==best.identityColumn&&c.accepted&&c.score>=best.score*.8)
+  if(competing&&!best.headerAgreement)return {...best,accepted:false,decisive:false}
+  return best
 }
 
 export async function recognizeArchiveOrientation(
@@ -493,30 +561,39 @@ export async function recognizeArchiveOrientation(
   forcedTurn?: Turn,
   signal?: AbortSignal
 ) {
-  const turns: readonly Turn[] = forcedTurn === undefined ? [0, 1, 2, 3] : [forcedTurn]
+  const turns: readonly Turn[] = forcedTurn === undefined ? [0,1,2,3] : [forcedTurn]
   let best: ArchiveOcrWorkerPayload | undefined
-  let bestScore = -1
-  let lastError = ''
-  for (const turn of turns) {
-    if (signal?.aborted) throw new Error('离线 OCR 识别已取消')
-    try {
-      const page = await recognize(turn)
-      if (signal?.aborted) throw new Error('离线 OCR 识别已取消')
-      if (page.turn !== turn) throw new Error('识别引擎返回的方向与指定方向不一致')
-      const { accepted, score } = orientationEvidence(page)
-      if (accepted) return { accepted: true as const, page }
-      if (score > bestScore) {
-        best = page
-        bestScore = score
-      }
-    } catch (error) {
-      if (signal?.aborted) throw new Error('离线 OCR 识别已取消')
-      lastError = error instanceof Error ? error.message : String(error)
+  let bestScore=-1
+  let lastError=''
+  const accepted:Array<{page:ArchiveOcrWorkerPayload;score:number;decisive:boolean}>=[]
+  for(const turn of turns){
+    if(signal?.aborted)throw new Error('离线 OCR 识别已取消')
+    try{
+      let page=await recognize(turn)
+      if(signal?.aborted)throw new Error('离线 OCR 识别已取消')
+      if(page.turn!==turn)throw new Error('识别引擎返回的方向与指定方向不一致')
+      const evidence=archiveOrientationEvidence(page)
+      // A trustworthy orientation is not evidence that the salary columns are verified.
+      if((page.templateVerified===true&&!evidence.headerAgreement)||(page.templateVerified!==true&&page.warnings.some(w=>w.includes('未知版式'))))page={...page,templateVerified:false,mergedNameLinks:[]}
+      if(evidence.score>bestScore){best=page;bestScore=evidence.score}
+      if(!evidence.accepted)continue
+      if(forcedTurn!==undefined)return {accepted:true as const,page}
+      // Strong independent evidence may stop the costly OCR search only if no other
+      // acceptable direction has already been observed; weaker candidates require comparison.
+      if(evidence.decisive&&accepted.length===0)return {accepted:true as const,page}
+      accepted.push({page,score:evidence.score,decisive:evidence.decisive})
+    }catch(error){
+      if(signal?.aborted)throw new Error('离线 OCR 识别已取消')
+      lastError=error instanceof Error?error.message:String(error)
     }
   }
-  const prefix = forcedTurn === undefined ? '四个方向均未可靠识别' : '指定方向未可靠识别'
-  const message = prefix + '，待人工处理' + (best || !lastError ? '' : '（' + lastError + '）')
-  return { accepted: false as const, page: best, message }
+  accepted.sort((a,b)=>b.score-a.score)
+  if(accepted.length){
+    if(accepted.length===1||accepted[1].score<accepted[0].score*.8)return {accepted:true as const,page:accepted[0].page}
+    return {accepted:false as const,page:accepted[0].page,message:'多个方向存在相近的可靠行证据，待人工确认原件方向'}
+  }
+  const prefix=forcedTurn===undefined?'四个方向均未可靠识别':'指定方向未可靠识别'
+  return {accepted:false as const,page:best,message:prefix+'，待人工核验'+(best||!lastError?'':'：'+lastError)}
 }
 
 export function cancelArchiveOcrJob(jobId: string): boolean {
