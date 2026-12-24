@@ -1,10 +1,11 @@
 import {copyFileSync,existsSync,lstatSync,mkdirSync,realpathSync,writeFileSync,appendFileSync} from 'node:fs'
 import {resolve,join,relative,isAbsolute} from 'node:path'
 import {createRequire} from 'node:module'
-import {runArchivePageOcr,closeArchiveOcrPersistentWorkers} from '../../src/main/services/archiveOcrService'
+import {runArchivePageOcr,closeArchiveOcrPersistentWorkers,resolveArchiveOcrRuntime} from '../../src/main/services/archiveOcrService'
 import {getEnrichedArchivePageDetail,autoMatchArchivePageRows} from '../../src/main/services/archiveAutoMatchService'
 import {getArchivePageBusinessYear} from '../../src/main/services/archiveService'
 import {checkArchiveArithmetic} from '../../src/shared/archiveArithmetic'
+import {getArchiveBatchPublishState} from '../../src/main/services/archivePublishService'
 
 async function main(){
  const [scratchArg, snapshotArg, originalsArg, workerArg, sqliteArg]=process.argv.slice(2)
@@ -15,6 +16,8 @@ async function main(){
  const snapshot=inside(snapshotArg), originals=inside(originalsArg)
  const worker=realpathSync(workerArg)
  if(!/archive-ocr-worker\.exe$/i.test(worker))throw Error('Expected packaged worker')
+ const runtime=resolveArchiveOcrRuntime({executablePath:worker,runtimeSource:'env'})
+ if(!runtime?.persistentProtocol)throw Error('Packaged worker persistent protocol marker is not valid; refusing one-shot fallback')
  if(existsSync(snapshot+'-wal')||existsSync(snapshot+'-shm'))throw Error('Expected completed SQLite backup snapshot, not live DB')
  const out=join(scratch,'candidate-2.7.18-result')
  if(existsSync(out))throw Error('Result directory already exists; choose a new scratch')
@@ -24,7 +27,7 @@ async function main(){
  const forbidden=['D:\\laojiu\\gzbz']
  const actor='隔离验收'
  const jsonPath=join(out,'summary.json'),log=join(out,'progress.jsonl')
- let report:any={startedAt:new Date().toISOString(),before:null,after:null,success:0,failed:0,protectedHumanPages:0,attempts:[]}
+ let report:any={startedAt:new Date().toISOString(),persistentProtocol:runtime.persistentProtocol,before:null,after:null,success:0,failed:0,protectedHumanPages:0,attempts:[]}
  const units=db.prepare('SELECT unit_id,unit_key FROM archive_units').all() as {unit_id:string;unit_key:string}[]
  const pages=db.prepare('SELECT unit_id,page_id,batch_id,page_no FROM archive_pages ORDER BY unit_id,batch_id,page_no').all() as {unit_id:string;page_id:string;batch_id:string;page_no:number}[]
  const summary=()=>{
@@ -46,6 +49,20 @@ async function main(){
     if(r.latestRevision&&/^OCR(?:标准双向|双重算式)核验/.test(r.latestRevision.reviewer)&&JSON.stringify(r.latestRevision.reviewedCells)!==JSON.stringify(r.rawCells))stats.automaticCorrections++
    }
   }
+  const issueCounts:Record<string,number>={}, issuePages:Record<string,Set<string>>={}
+  const batches=new Map(pages.map(p=>[p.unit_id+'\0'+p.batch_id,p]))
+  for(const p of batches.values()){
+    const u=units.find(u=>u.unit_id===p.unit_id)!
+    const state=getArchiveBatchPublishState(db,p.unit_id,p.batch_id,u.unit_key)
+    for(const issue of state.issues){
+      issueCounts[issue.kind]=(issueCounts[issue.kind]??0)+1
+      ;(issuePages[issue.kind]??=new Set()).add(issue.pageId)
+    }
+  }
+  stats.todoByKind=issueCounts
+  stats.todoAffectedPagesByKind=Object.fromEntries(Object.entries(issuePages).map(([k,v])=>[k,v.size]))
+  stats.todoCount=Object.values(issueCounts).reduce((a,b)=>a+b,0)
+  stats.todoCountIncludingUnconfirmedYear=stats.todoCount+stats.yearUnknown
   return stats
  }
  try{
@@ -62,7 +79,7 @@ async function main(){
     protectedPages.add(p.page_id);report.protectedHumanPages++;continue
    }
    try{
-    await runArchivePageOcr(db,originals,{unitId:p.unit_id,pageId:p.page_id,actor,forbiddenRoots:forbidden,runtimeOverride:{executablePath:worker,runtimeSource:'env'}})
+    await runArchivePageOcr(db,originals,{unitId:p.unit_id,pageId:p.page_id,actor,forbiddenRoots:forbidden,runtimeOverride:runtime})
     autoMatchArchivePageRows(db,p.unit_id,p.page_id,u.unit_key,actor)
     report.success++
     report.attempts.push({pageId:p.page_id,pageNo:p.page_no,status:'succeeded',elapsedMs:Date.now()-t})
