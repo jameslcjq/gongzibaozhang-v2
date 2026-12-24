@@ -113,6 +113,7 @@ export type ArchiveRowBindingItem = {
 }
 
 export type ArchiveDocumentMetadata = {
+  unitName?: string
   title?: string
   changeType?: ArchiveBatchChangeType
   explicitYear?: number
@@ -556,6 +557,8 @@ export type ArchiveBatchIssueKind =
   | 'unmatched'
   | 'unknown_layout'
   | 'arithmetic_mismatch'
+  | 'standard_mismatch'
+  | 'required_missing'
   | 'unprocessed_page'
 
 export type ArchiveBatchIssueItem = {
@@ -761,6 +764,8 @@ export type ArchiveRosterTableQuery = {
 }
 
 export type ArchiveRosterRowItem = {
+  reviewIssueFields?: string[]
+  autoCorrectedFields?: string[]
   seq: number
   batchId: string
   batchTitle: string
@@ -843,6 +848,8 @@ export type ArchiveRosterExportResult = {
 }
 
 export type ArchivePersonRecordItem = {
+  reviewIssueFields?: string[]
+  autoCorrectedFields?: string[]
   batchId: string
   batchTitle: string
   archiveYear: number

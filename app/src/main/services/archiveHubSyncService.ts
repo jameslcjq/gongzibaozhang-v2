@@ -1096,7 +1096,7 @@ function isAutomaticPageReady(detail:ArchivePageDetail):boolean {
   return !detail.rows.some(r=>r.runId===detail.runs.at(-1)?.runId &&
     (['duplicate_name','suspected_void','unmatched'].includes(r.matchStatus??'') ||
       (r.kind==='unknown' && !r.voided && r.matchStatus!=='local_only') ||
-      (detail.layoutMeta?.templateVerified===true && r.matchStatus==='ready' && checkArchiveArithmetic(r.latestRevision?.reviewedCells??r.rawCells,detail.layoutMeta.headings).conflict)))
+      (detail.layoutMeta?.templateVerified===true && r.matchStatus==='ready' && ((r.calibration?.issues.length??0)>0||checkArchiveArithmetic(r.latestRevision?.reviewedCells??r.rawCells,detail.layoutMeta.headings).conflict))))
 }
 type AutoTarget={pageId:string;batchId:string;revision:string}
 const automaticPlanCache=new WeakMap<Database,Map<string,{token:string;time:number;targets:AutoTarget[]}>>()
@@ -1207,7 +1207,7 @@ async function publishArchivePageToHubLocked(
   }
 
   if(getArchivePageBusinessYear(db,unitId,input.pageId)===0)throw new Error('归属年份仍待确认，请确认整页年份后发布')
-  if(detail.layoutMeta?.templateVerified===false || (detail.layoutMeta?.templateVerified===true && detail.rows.some(r=>r.runId===detail.runs.at(-1)?.runId&&r.matchStatus==='ready'&&checkArchiveArithmetic(r.latestRevision?.reviewedCells??r.rawCells,detail.layoutMeta!.headings).conflict))){
+  if(detail.layoutMeta?.templateVerified===false || (detail.layoutMeta?.templateVerified===true && detail.rows.some(r=>r.runId===detail.runs.at(-1)?.runId&&r.matchStatus==='ready'&&((r.calibration?.issues.length??0)>0||checkArchiveArithmetic(r.latestRevision?.reviewedCells??r.rawCells,detail.layoutMeta!.headings).conflict)))){
     throw new Error('表格版式或金额算式仍待确认，不允许自动或手工发布该页')
   }
 

@@ -158,6 +158,8 @@ const ISSUE_KIND_ORDER: Record<ArchiveBatchIssueKind, number> = {
   suspected_void: 1,
   unknown_layout: 2,
   arithmetic_mismatch: 2,
+  standard_mismatch: 2,
+  required_missing: 2,
   unprocessed_page: 3,
   unmatched: 4
 }
@@ -204,6 +206,12 @@ export function getArchiveBatchPublishState(
     }
     for (const row of detail.rows) {
       if (latestRunId && row.runId !== latestRunId) continue
+      const standardIssues=detail.layoutMeta?.templateVerified===true?(row.calibration?.issues??[]).filter(i=>i.kind!=='arithmetic_mismatch'):[]
+      if(standardIssues.length&&['ready','duplicate_name','unmatched'].includes(row.matchStatus??'')){
+        const kind=standardIssues.some(i=>i.kind==='required_missing'||i.kind==='context_missing')?'required_missing':'standard_mismatch'
+        issues.push({kind,pageId:page.pageId,pageNo:page.pageNo,rowId:row.rowId,runId:row.runId,rowIndex:row.rowIndex,name:row.structured?.name||'标准校验',changeSummary:'',note:standardIssues.map(i=>i.message).join('；')})
+        if(row.matchStatus==='ready')continue
+      }
       if (row.matchStatus === 'ready') {
         if(detail.layoutMeta?.templateVerified===true&&checkArchiveArithmetic(row.latestRevision?.reviewedCells??row.rawCells,detail.layoutMeta.headings).conflict){
           issues.push({kind:'arithmetic_mismatch',pageId:page.pageId,pageNo:page.pageNo,rowId:row.rowId,runId:row.runId,rowIndex:row.rowIndex,name:row.structured?.name||'金额异常',changeSummary:'',note:'工资小计、增资或补发算式不一致；核对原件后修正明细。'})
@@ -473,7 +481,7 @@ export function buildArchiveBatchPublishPayload(
   for (const page of batchPages) {
     const detail = getEnrichedArchivePageDetail(db, unit.unitId, page.pageId, unit.unitKey, teachers)
     if(getArchivePageBusinessYear(db,unit.unitId,page.pageId)===0||detail.layoutMeta?.templateVerified===false||
-      (detail.layoutMeta?.templateVerified===true&&detail.rows.some(r=>r.runId===detail.runs.at(-1)?.runId&&r.matchStatus==='ready'&&checkArchiveArithmetic(r.latestRevision?.reviewedCells??r.rawCells,detail.layoutMeta!.headings).conflict)))continue
+      (detail.layoutMeta?.templateVerified===true&&detail.rows.some(r=>r.runId===detail.runs.at(-1)?.runId&&r.matchStatus==='ready'&&((r.calibration?.issues.length??0)>0||checkArchiveArithmetic(r.latestRevision?.reviewedCells??r.rawCells,detail.layoutMeta!.headings).conflict))))continue
     const layout = computePageWhitelistMaskLayout(detail)
     const latestRunId = detail.runs[detail.runs.length - 1]?.runId ?? ''
 

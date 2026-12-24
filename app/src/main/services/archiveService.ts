@@ -269,6 +269,19 @@ export function getArchivePageDocumentYear(db:Database,unitId:string,pageId:stri
   const info=archiveDates(db,unitId).get(pageId)
   return documentBusinessYear(info)??(info?.document?.changeType?0:undefined)
 }
+/** Read only the configured local school identity; never load unrelated payee/bank settings. */
+export function getArchiveUnitStandardName(db:Database,unitId:string,printedName?:string):string{
+  const unit=db.prepare('SELECT unit_key FROM archive_units WHERE unit_id=?').get(unitId) as {unit_key:string}|undefined
+  let configured=''
+  try{
+    const s=db.prepare("SELECT json_extract(value,'$.unitFullName') AS name,json_extract(value,'$.unitImportCode') AS code FROM app_settings WHERE key='unit' AND json_valid(value)").get() as {name?:string;code?:string}|undefined
+    if(s?.name&&(unit?.unit_key===s.name||unit?.unit_key===s.code))configured=s.name
+  }catch{/* Old test/database without configured settings. */}
+  const school=(s:string)=>/高中|高级中学/.test(s)?'general':/小学|初中|初级中学|义务教育|九年一贯/.test(s)?'compulsory':''
+  const local=configured||unit?.unit_key||'', printed=printedName||''
+  if(school(local)&&school(printed)&&school(local)!==school(printed))return ''
+  return school(printed)?printed:local
+}
 export function getArchivePageBusinessYear(db:Database,unitId:string,pageId:string):number|undefined{
   return getArchivePageYearOverride(db,unitId,pageId)??getArchivePageDocumentYear(db,unitId,pageId)
 }

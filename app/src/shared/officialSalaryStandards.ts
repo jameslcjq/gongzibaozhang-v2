@@ -1,3 +1,4 @@
+import { checkArchiveArithmetic } from './archiveArithmetic'
 /**
  * 江苏宿迁/沭阳事业单位官方多版本工资标准库（2018 / 2021 / 2024，含 2025 沿用口径）与 OCR 自动交叉校准引擎。
  *
@@ -1663,6 +1664,7 @@ export type ArchiveRowCalibrationIssue = {
   ocrValue: string
   suggestedValues: number[]
   message: string
+  kind?: 'standard_mismatch' | 'required_missing' | 'context_missing' | 'arithmetic_mismatch'
 }
 
 export type ArchiveRowCalibratedSalary = {
@@ -1692,6 +1694,7 @@ export type ArchiveRowCalibrationResult = {
   checkedRuleCount: number
   issues: ArchiveRowCalibrationIssue[]
   salary: ArchiveRowCalibratedSalary
+  corrections?: StandardCorrection[]
 }
 
 function parseMoneyCell(raw: unknown): number | null {
@@ -1747,185 +1750,137 @@ function nearestSuggested(actual: number, allowed: readonly number[]): number[] 
   return [...allowed].sort((a, b) => Math.abs(a - actual) - Math.abs(b - actual)).slice(0, 3)
 }
 
-function isPostLevelCell(raw: string): boolean {
-  const s = String(raw ?? '').trim()
-  if (!s) return false
-  return /^(?:专技|专业技术|管理|职员|技术工|普通工|工勤|试用|见习|初期)/.test(s)
+/** Never infer physical position from the number of printed columns. Only the independently
+ * validated semantic header may govern automatic corrections and matching. */
+export function alignRowCellsToHeadings(cells:readonly string[],headings:readonly string[],_verified=false):{cells:string[];headings:string[];shifted:boolean}{
+  return {cells:cells.map(c=>String(c??'').trim()),headings:headings.map(h=>String(h??'').trim()),shifted:false}
 }
+type StrictContext = { changeType?: string; unitName?: string; title?: string }
+type StandardCorrection = { index:number; previous:string; value:string; basis:string }
+function strictSalaryChecks(cells: readonly string[], headings: readonly string[], salary: ArchiveRowCalibratedSalary,
+  options: StrictContext): { issues: ArchiveRowCalibrationIssue[]; corrections: StandardCorrection[]; checkedRuleCount:number } {
+  const issues: ArchiveRowCalibrationIssue[] = [], corrections: StandardCorrection[] = []
+  let checkedRuleCount=0
+  const hs=headings.map(normHeading)
+  const idx=(re:RegExp)=>hs.findIndex(h=>re.test(h))
+  const val=(i:number)=>String(cells[i]??'').trim()
+  const money=(i:number)=>i<0?null:parseMoneyCell(val(i))
+  const issue=(i:number,field:string,message:string, kind:ArchiveRowCalibrationIssue['kind']='standard_mismatch',suggestedValues:number[]=[])=>issues.push({field,cellIndex:i<0?null:i,ocrValue:val(i),suggestedValues,message,kind})
+  const month=salary.effectiveYm
+  const unit=options.unitName??''
+  const school=/小学|初中|义务教育|九年一贯/.test(unit)&&!/高中|高级中学/.test(unit)?'compulsory':/高中|高级中学/.test(unit)?'general':''
+  const raise=val(idx(/提高10%|提高百分之十/))
+  const raised=/^(是|√|✓|10%|提高)$/.test(raise)?true:/^(否|×|不提高|0)$/.test(raise)?false:null
+  const standardAdjustment=options.changeType==='salary_standard'||/调整工资标准|工资标准调整/.test(options.title??'')
+  const version=month&&month>='2018-07'?inferStandardVersionByYm(month):null
+  const prior: SalaryStandardVersion|null=version==='2024'?'2021':version==='2021'?'2018':null
+  const transition=standardAdjustment&&(month==='2024-07'||month==='2021-10')
+  // Missing date or unresolved transition cannot be used for an automatic change.
+  const versionFor=(side:string)=>side==='变动前'&&standardAdjustment?(transition?prior:null):version
+  const sharedPost=idx(/^(岗位等级|岗位|聘任岗位)$/)
+  const sharedGrade=idx(/^薪级(?:等级)?$/)
+  const work=idx(/工作年限|工龄/), study=idx(/应计学龄|学龄/)
+  const years=work>=0&&study>=0? [parseWorkingYears(val(work)),parseWorkingYears(val(study))]:[null,null]
+  const exactYears=years[0]!==null&&years[1]!==null?years[0]+years[1]:null
+  const rowContext=val(idx(/人员类别|人员类型/))
+  const amountRole=/岗位工资|职务工资|薪级工资|级别工资|见习工资|试用工资|岗位津贴|义教津贴|生活补贴|义教补贴/
+  const subtotal=(side:string)=>idx(new RegExp('^'+side+'(?:小计|工资合计)$'))
+  // An equation is independent only if every printed constituent is readable, and it actually contains this cell.
+  const equation=(i:number,replacement:number): boolean|null=>{
+    const side=hs[i]?.startsWith('变动前')?'变动前':hs[i]?.startsWith('变动后')?'变动后':''
+    if(!side)return null
+    const total=subtotal(side),parts=hs.map((h,j)=>h.startsWith(side)&&amountRole.test(h)?j:-1).filter(j=>j>=0)
+    if(total<0||!parts.includes(i)||parts.length<2||money(total)===null||hs.some(h=>/^列\d+$/.test(h)))return null
+    let sum=0
+    for(const j of parts){let m=j===i?replacement:money(j);if(m===null){if(/^[-—–]+$/.test(val(j)))m=0;else return null}sum+=Math.round(m*100)}
+    return sum===Math.round(money(total)!*100)
+  }
+  for(const side of ['变动前','变动后']){
+    const v=versionFor(side)
+    const pl=idx(new RegExp('^'+side+'(?:岗位等级|岗位|聘任岗位)$')), gl=idx(new RegExp('^'+side+'薪级(?:等级)?$'))
+    const pi=pl>=0?pl:sharedPost, gi=gl>=0?gl:sharedGrade
+    const pa=idx(new RegExp('^'+side+'(?:岗位工资|职务工资)$')), ga=idx(new RegExp('^'+side+'(?:薪级工资|级别工资)$'))
+    const probation=idx(new RegExp('^'+side+'(?:见习工资|试用工资)$'))
+    if(probation>=0&&(money(probation)??0)>0&&[pa,ga].every(j=>j<0||money(j)===0||/^[-—–]*$/.test(val(j))))continue
+    const post=normalizeOfficialPostLevel(val(pi))
+    const grade=parseOfficialGradeNumber(val(gi))
+    const available=(fixedPost:string)=>{
+      if(!v)return []
+      const std=OFFICIAL_BASIC_SALARY_STANDARDS[v]
+      const tracks:SalaryTrackKey[]=['tech','compulsory','mgmt','staff','worker']
+      return tracks.flatMap(track=>{
+        if(track==='compulsory'&&(school==='general'||raised===false))return []
+        if(track==='tech'&&school==='compulsory')return []
+        if(/工勤|工人/.test(rowContext)&&track!=='worker')return []
+        if(/管理/.test(rowContext)&&track!=='mgmt'&&track!=='staff')return []
+        if(/专技|专业技术/.test(rowContext)&&track!=='tech'&&track!=='compulsory')return []
+        if(fixedPost&&!std[track].posts[fixedPost])return []
+        const raises=track==='compulsory'?[false]:raised===null?[false,true]:[raised]
+        return raises.map(r=>({track, standard:std[track], amount:(n:number)=>r?applyRaiseTenPercent(n):n}))
+      })
+    }
+    const pair=(li:number,mi:number,isGrade:boolean)=>{
+      if(mi<0)return // unprinted optional column is not a missing value
+      if(li<0){issue(mi,hs[mi],'工资列已打印，但等级列无法定位；不能反推修正','context_missing');return}
+      if(!v){issue(mi,hs[mi],'实际起薪年月或调标前后版本不能唯一确定','context_missing');return}
+      const pairs=new Map<string,{level:string;amount:number}>()
+      let contexts=available(isGrade?post:'')
+      // An independently consistent second pair may narrow the context. Conflicting pair
+      // data never narrows the candidate set merely because it is numerically closer.
+      const corroborated=contexts.filter(c=>isGrade?Boolean(post&&money(pa)!==null&&c.standard.posts[post]&&c.amount(c.standard.posts[post])===money(pa)):
+        grade!==null&&money(ga)!==null&&Boolean(c.standard.grades[grade-1])&&c.amount(c.standard.grades[grade-1])===money(ga))
+      if(corroborated.length)contexts=corroborated
+      for(const c of contexts){
+        const rows=isGrade?c.standard.grades.map((n,k)=>[String(k+1),n] as const):Object.entries(c.standard.posts)
+        for(const [level,n] of rows){
+          if(isGrade&&post){const range=c.standard.gradeRanges[post]?.split('-').map(Number);if(range?.length===2&&(Number(level)<range[0]||Number(level)>range[1]))continue}
 
-function isGradeLevelCell(raw: string): boolean {
-  const s = String(raw ?? '').replace(/\s+/g, '').trim()
-  if (!s) return false
-  const m = /^(\d{1,2})级$/.exec(s)
-  if (!m) return false
-  const n = Number(m[1])
-  return n >= 1 && n <= 65
-}
-
-function isYmCell(raw: string): boolean {
-  return Boolean(normalizeYmValue(raw))
-}
-
-function scoreAlignedCells(cells: readonly string[], headings: readonly string[]): number {
-  let score = 0
-  const len = headings.length
-  for (let i = 0; i < len; i += 1) {
-    const h = normHeading(headings[i] ?? '')
-    const v = String(cells[i] ?? '').trim()
-    if (!h || !v || /^[-—–_]+$/.test(v)) continue
-
-    if (/岗位等级|变动[前后].*岗位等级|聘任岗位|^(?:变动[前后])?岗位$/.test(h)) {
-      if (isPostLevelCell(v)) score += 6
-      else if (isGradeLevelCell(v) || isYmCell(v) || parseMoneyCell(v) !== null) score -= 5
-    } else if (/^(?:变动[前后])?薪级$|^薪级等级$/.test(h)) {
-      if (isGradeLevelCell(v)) score += 5
-      else {
-        const num = parseMoneyCell(v)
-        if (num !== null && Number.isInteger(num) && num >= 1 && num <= 65) score += 3
-        else if (num !== null && num >= 100) score -= 5
-        else if (isPostLevelCell(v) || isYmCell(v)) score -= 5
+          const amount=c.amount(n);pairs.set(level+'|'+amount,{level,amount})
+        }
       }
-    } else if (/起薪年月|起薪时间|执行时间|变动时间|工作时间|参加工作/.test(h)) {
-      if (isYmCell(v)) score += 6
-      else if (parseMoneyCell(v) !== null || isPostLevelCell(v) || isGradeLevelCell(v)) score -= 4
-    } else if (/岗位工资|职务工资|薪级工资|级别工资|岗位津贴|义教津贴|生活补贴|义教补贴|小计|工资合计|月增资|增资额/.test(h)) {
-      if (isYmCell(v) || isPostLevelCell(v) || isGradeLevelCell(v)) score -= 5
-      else {
-        const num = parseMoneyCell(v)
-        if (num !== null && num >= 0 && num < 100000) score += 2
+      const observedLevel=isGrade?(grade===null?'':String(grade)):post
+      const observedAmount=money(mi)
+      const forward=[...pairs.values()].filter(p=>p.level===observedLevel), reverse=[...pairs.values()].filter(p=>p.amount===observedAmount)
+      if(forward.some(p=>p.amount===observedAmount)){checkedRuleCount++;return}
+      const candidates=new Map<string,StandardCorrection>()
+      const add=(index:number,value:string,basis:string)=>candidates.set(index+'|'+value,{index,previous:val(index),value,basis})
+      const levelRecognized=forward.length>0,amountRecognized=reverse.length>0
+      const forwardAmounts=[...new Set(forward.map(p=>p.amount))]
+      const reverseLevels=[...new Set(reverse.map(p=>p.level))]
+      const ownLevel=li===pl||li===gl // shared levels cannot be corrected from one side
+      if(levelRecognized&&forwardAmounts.length===1&&(!amountRecognized||equation(mi,forwardAmounts[0])===true)&&equation(mi,forwardAmounts[0])!==false){
+        add(mi,String(forwardAmounts[0]),`${v}适用标准：等级唯一对应金额`)
       }
+      if(amountRecognized&&ownLevel&&reverseLevels.length===1&&(!levelRecognized||equation(mi,observedAmount!)===true)&&equation(mi,observedAmount!)!==false){
+        add(li,isGrade?reverseLevels[0]+'级':reverseLevels[0],`${v}适用标准：金额唯一对应等级`)
+      }
+      checkedRuleCount++
+      if(candidates.size===1)corrections.push([...candidates.values()][0])
+      issue(mi,hs[mi],`等级与金额不一致；合法金额：${forwardAmounts.join('/')||'无法确定'}；合法等级：${reverseLevels.join('/')||'无法确定'}`, !val(mi)||!val(li)?'required_missing':'standard_mismatch',forwardAmounts)
+    }
+    pair(pi,pa,false);pair(gi,ga,true)
+    for(const [re,kind] of [[new RegExp('^'+side+'(?:岗位津贴|义教津贴)$'),'post'],[new RegExp('^'+side+'(?:生活补贴|义教补贴)$'),'living']] as const){
+      const i=idx(re);if(i<0)continue
+      if(!month||month<'2022-01')continue
+      const observed=money(i)
+      if(observed===null){issue(i,hs[i],'已打印津补贴值缺失','required_missing');continue}
+      if(!school||kind==='post'&&(exactYears===null||!post)){issue(i,hs[i],'学校类型、工龄和应计学龄须可靠确认，不能猜测档位','context_missing');continue}
+      const tier=exactYears!>=40?4:exactYears!>=30?3:exactYears!>=20?2:exactYears!>=10?1:0
+      const allowed=kind==='living'?(school==='compulsory'?SHUYANG_COMPULSORY_LIVING_ALLOWANCE:SHUYANG_GENERAL_LIVING_ALLOWANCE):(school==='compulsory'?SHUYANG_COMPULSORY_POST_ALLOWANCE:SHUYANG_GENERAL_POST_ALLOWANCE)[post]?.[tier]
+      if(allowed===undefined)continue
+      checkedRuleCount++
+      if(observed!==allowed){issue(i,hs[i],`标准 ${allowed}，识别 ${observed}`,'standard_mismatch',[allowed]);if(equation(i,allowed)===true)corrections.push({index:i,previous:val(i),value:String(allowed),basis:'明确学校类型及工龄+应计学龄档位，独立小计核验'})}
     }
   }
-  return score
+  // Multiple simultaneous changes could depend on each other. Defer rather than silently solve ambiguous rows.
+  return {issues,corrections:corrections.length===1?corrections:[],checkedRuleCount}
 }
 
-const CANONICAL_ROSTER_HEADING_TEMPLATES: readonly (readonly string[])[] = [
-  // 27 列：职称等级变动花名册（含「教护龄」列，9 + 7 + 7 + 4 = 27）
-  [
-    '序号', '人员编号', '姓名', '性别', '工作时间', '工作年限', '应计学龄', '最高学历', '教护龄',
-    '变动前小计', '变动前岗位', '变动前岗位工资', '变动前薪级', '变动前薪级工资', '变动前义教津贴', '变动前义教补贴',
-    '变动后小计', '变动后岗位', '变动后岗位工资', '变动后薪级', '变动后薪级工资', '变动后义教津贴', '变动后义教补贴',
-    '月增资额', '起薪年月', '补发月数', '补发金额'
-  ],
-  // 27 列：每年一次晋级花名册扩展版（含「教护龄」「提高10%」「岗位」「上年考核」，12 + 6 + 6 + 3 = 27）
-  [
-    '序号', '人员编号', '姓名', '性别', '工作时间', '工作年限', '应计学龄', '最高学历', '教护龄', '提高10%', '岗位', '上年考核',
-    '变动前小计', '变动前岗位工资', '变动前薪级', '变动前薪级工资', '变动前义教津贴', '变动前义教补贴',
-    '变动后小计', '变动后岗位工资', '变动后薪级', '变动后薪级工资', '变动后义教津贴', '变动后义教补贴',
-    '月增资额', '补发月数', '补发金额'
-  ],
-  // 26 列：职称等级变动花名册标准版（无「教护龄」，8 + 7 + 7 + 4 = 26）
-  [
-    '序号', '人员编号', '姓名', '性别', '工作时间', '工作年限', '应计学龄', '最高学历',
-    '变动前小计', '变动前岗位', '变动前岗位工资', '变动前薪级', '变动前薪级工资', '变动前义教津贴', '变动前义教补贴',
-    '变动后小计', '变动后岗位', '变动后岗位工资', '变动后薪级', '变动后薪级工资', '变动后义教津贴', '变动后义教补贴',
-    '月增资额', '起薪年月', '补发月数', '补发金额'
-  ],
-  // 26 列：每年一次晋级花名册标准版（含「岗位」「上年考核」，10 + 6 + 6 + 4 = 26）
-  [
-    '序号', '人员编号', '姓名', '性别', '工作时间', '工作年限', '应计学龄', '最高学历', '岗位', '上年考核',
-    '变动前小计', '变动前岗位工资', '变动前薪级', '变动前薪级工资', '变动前义教津贴', '变动前义教补贴',
-    '变动后小计', '变动后岗位工资', '变动后薪级', '变动后薪级工资', '变动后义教津贴', '变动后义教补贴',
-    '月增资额', '起薪年月', '补发月数', '补发金额'
-  ],
-  // 25 列：职称/定级花名册（无「工作年限」，7 + 7 + 7 + 4 = 25）
-  [
-    '序号', '人员编号', '姓名', '性别', '工作时间', '应计学龄', '最高学历',
-    '变动前小计', '变动前岗位', '变动前岗位工资', '变动前薪级', '变动前薪级工资', '变动前义教津贴', '变动前义教补贴',
-    '变动后小计', '变动后岗位', '变动后岗位工资', '变动后薪级', '变动后薪级工资', '变动后义教津贴', '变动后义教补贴',
-    '月增资额', '起薪年月', '补发月数', '补发金额'
-  ]
-]
 
-/**
- * 基于列内容特征锚点（岗位等级、薪级、起薪年月、金额列）自动检测并纠偏：
- * 1. 同列数不同版式误判（如 27 列「职称变动+教护龄」被 OCR 模板误标为 27 列「每年晋级+提高10%」）；
- * 2. 窄空白列或红章遮挡导致表线少切/多切 1~2 列的整行错位。
- */
-export function alignRowCellsToHeadings(
-  cells: readonly string[],
-  headings: readonly string[],
-  verified=false
-): { cells: string[]; headings: string[]; shifted: boolean } {
-  const safeCells = cells.map((c) => String(c ?? '').trim())
-  const safeHeadings = headings.map((h) => String(h ?? '').trim())
-  if(verified)return {cells:safeCells,headings:safeHeadings,shifted:false}
-  if (safeHeadings.length < 8 || safeCells.length < 6) {
-    return { cells: safeCells, headings: safeHeadings, shifted: false }
-  }
-
-  const baseScore = scoreAlignedCells(safeCells, safeHeadings)
-  let bestScore = baseScore
-  let bestCells = safeCells
-  let bestHeadings = safeHeadings
-
-  // 1. 优先检验同列数（或相差 0 列）的其他标准花名册模板，解决如 27 列职称变动被误判为 27 列年度晋级的问题
-  for (const tpl of CANONICAL_ROSTER_HEADING_TEMPLATES) {
-    if (tpl.length !== safeCells.length) continue
-    const s = scoreAlignedCells(safeCells, tpl)
-    if (s > bestScore) {
-      bestScore = s
-      bestCells = safeCells
-      bestHeadings = [...tpl]
-    }
-  }
-
-  // 2. 检验左侧身份区与右侧工资区分界处的 ±1~2 列错位
-  const splitCandidates = new Set<number>()
-  const eduIdx = safeHeadings.findIndex((h) => /最高学历|学历|教护龄|上年考核|考核/.test(normHeading(h)))
-  const workYearsIdx = safeHeadings.findIndex((h) => /工作年限|工龄|应计学龄/.test(normHeading(h)))
-  const firstSalaryIdx = safeHeadings.findIndex((h) => /小计|变动前|岗位工资|岗位等级|岗位/.test(normHeading(h)))
-  for (const idx of [eduIdx, eduIdx + 1, workYearsIdx, workYearsIdx + 1, firstSalaryIdx, 6, 7, 8, 9]) {
-    if (idx >= 3 && idx <= Math.min(safeCells.length, safeHeadings.length) - 3) {
-      splitCandidates.add(idx)
-    }
-  }
-
-  for (const splitAt of splitCandidates) {
-    for (const removeCount of [1, 2]) {
-      if (splitAt + removeCount >= safeCells.length) continue
-      const removed = safeCells.slice(splitAt, splitAt + removeCount)
-      if (removed.some((c) => isPostLevelCell(c) || isYmCell(c))) continue
-      const candidate = [...safeCells.slice(0, splitAt), ...safeCells.slice(splitAt + removeCount)]
-      const s = scoreAlignedCells(candidate, safeHeadings)
-      if (s > bestScore) {
-        bestScore = s
-        bestCells = candidate
-        bestHeadings = safeHeadings
-      }
-    }
-
-    for (const insertCount of [1, 2]) {
-      const candidate = [
-        ...safeCells.slice(0, splitAt),
-        ...Array<string>(insertCount).fill(''),
-        ...safeCells.slice(splitAt)
-      ]
-      const s = scoreAlignedCells(candidate, safeHeadings)
-      if (s > bestScore) {
-        bestScore = s
-        bestCells = candidate
-        bestHeadings = safeHeadings
-      }
-    }
-  }
-
-  if (bestScore >= baseScore + 6) {
-    return { cells: bestCells, headings: bestHeadings, shifted: true }
-  }
-  return { cells: safeCells, headings: safeHeadings, shifted: false }
-}
-
-/**
- * 对单条 OCR 识别行执行「官方标准表 + 行内算式」双维度自动交叉校准。
- * - 支持多列花名册（调标花名册 / 职称等级变动花名册 / 每年一次晋级花名册 / 工资定级花名册）；
- * - 全部校验项吻合时返回 status = 'ok'（自动放行）；
- * - 任一项与官方标准表或算式不符时返回 status = 'mismatch' 并附带精确标准表建议值供人工一键校准。
- */
 export function calibrateArchiveSalaryRow(
   cells: readonly string[],
   headings: readonly string[],
-  options: { archiveYear?: number; templateVerified?: boolean } = {}
+  options: { archiveYear?: number; templateVerified?: boolean } & StrictContext = {}
 ): ArchiveRowCalibrationResult {
   const aligned = alignRowCellsToHeadings(cells, headings, options.templateVerified)
   const safeHeadings = aligned.headings
@@ -2031,6 +1986,20 @@ export function calibrateArchiveSalaryRow(
       : afterVer === '2021' && effNum >= 202110 && effNum <= 202206
         ? ['2021', '2018']
         : [afterVer]
+
+  if(options.templateVerified===false||safeCells.length!==safeHeadings.length){
+    return {status:'unverifiable',checkedRuleCount:0,salary,issues:[{field:'版式',cellIndex:null,ocrValue:'',suggestedValues:[],kind:'context_missing',message:'表头或单元格对应关系尚未验证，不按物理列数推测'}],corrections:[]}
+  }
+  if(options.templateVerified===true){
+    const result=strictSalaryChecks(safeCells,safeHeadings,salary,options)
+    const arithmetic=checkArchiveArithmetic(safeCells,safeHeadings)
+    result.checkedRuleCount+=arithmetic.checks
+    if(arithmetic.conflict){
+      const index=arithmetic.correction?.index??safeHeadings.findIndex(h=>/小计|月增资|补发金额/.test(h))
+      result.issues.push({field:index>=0?safeHeadings[index]:'工资算式',cellIndex:index>=0?index:null,ocrValue:safeCells[index]??'',suggestedValues:arithmetic.correction?[Number(arithmetic.correction.value)]:[],kind:'arithmetic_mismatch',message:'工资小计、月增资或补发算式不一致，请核对原件'})
+    }
+    return {status:result.issues.length?'mismatch':result.checkedRuleCount?'ok':'unverifiable',salary,...result}
+  }
 
   // 1. 变动前岗位等级 ↔ 变动前岗位工资
   if (salary.beforePostLevel && salary.beforePostSalary !== null && salary.beforePostSalary > 0) {

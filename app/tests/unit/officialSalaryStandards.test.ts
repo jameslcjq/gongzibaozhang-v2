@@ -136,7 +136,7 @@ describe('官方多版本事业单位工资标准与 OCR 自动校准', () => {
     expect(subtotalIssue?.suggestedValues).toEqual([3176])
   })
 
-  it('OCR 因窄空白「教护龄」列多切或漏切导致整行错位 1 列时自动按内容锚点纠偏并通过校验', () => {
+  it('OCR 多切/漏切或同列数不同表头时保留待核，不按物理列数猜测', () => {
     const headings = [
       '序号', '人员编号', '姓名', '性别', '工作时间', '工作年限', '应计学龄', '最高学历',
       '小计', '岗位', '岗位工资', '薪级', '薪级工资', '义教津贴', '义教补贴',
@@ -150,13 +150,9 @@ describe('官方多版本事业单位工资标准与 OCR 自动校准', () => {
       '7451', '专技7级', '3356', '23级', '1980', '1130', '985',
       '475', '2026.01', '0', '-'
     ]
-    const resA = calibrateArchiveSalaryRow(shiftedRightCells, headings, { archiveYear: 2026 })
-    expect(resA.status).toBe('ok')
-    expect(resA.issues).toHaveLength(0)
-    expect(resA.salary.afterPostLevel).toBe('专技7级')
-    expect(resA.salary.afterPostSalary).toBe(3356)
-    expect(resA.salary.monthlyDelta).toBe(475)
-    expect(resA.salary.effectiveYm).toBe('2026-01')
+    const resA = calibrateArchiveSalaryRow(shiftedRightCells, headings, { archiveYear: 2026, templateVerified:false })
+    expect(resA.status).toBe('unverifiable')
+    expect(resA.corrections).toEqual([])
 
     // 场景 B：表头带「教护龄」，但 OCR 漏切该列导致后面所有列左移 1 格
     const headingsWithExtra = [
@@ -171,11 +167,9 @@ describe('官方多版本事业单位工资标准与 OCR 自动校准', () => {
       '7451', '专技7级', '3356', '23级', '1980', '1130', '985',
       '475', '2026.01', '0', '-'
     ]
-    const resB = calibrateArchiveSalaryRow(shiftedLeftCells, headingsWithExtra, { archiveYear: 2026 })
-    expect(resB.status).toBe('ok')
-    expect(resB.issues).toHaveLength(0)
-    expect(resB.salary.afterPostLevel).toBe('专技7级')
-    expect(resB.salary.monthlyDelta).toBe(475)
+    const resB = calibrateArchiveSalaryRow(shiftedLeftCells, headingsWithExtra, { archiveYear: 2026, templateVerified:false })
+    expect(resB.status).toBe('unverifiable')
+    expect(resB.corrections).toEqual([])
 
     // 场景 C（第 39 页真实场景）：27 列「职称变动+教护龄」被 OCR 误标为 27 列「年度晋级扩展版(含提高10%/上年考核)」
     const wrong27ExtendedHeadings = [
@@ -184,15 +178,9 @@ describe('官方多版本事业单位工资标准与 OCR 自动校准', () => {
       '变动后小计', '变动后岗位工资', '变动后薪级', '变动后薪级工资', '变动后义教津贴', '变动后义教补贴',
       '月增资额', '补发月数', '补发金额'
     ]
-    const resC = calibrateArchiveSalaryRow(shiftedRightCells, wrong27ExtendedHeadings, { archiveYear: 2026 })
-    expect(resC.status).toBe('ok')
-    expect(resC.issues).toHaveLength(0)
-    expect(resC.salary.beforePostLevel).toBe('专技8级')
-    expect(resC.salary.beforePostSalary).toBe(2935)
-    expect(resC.salary.afterPostLevel).toBe('专技7级')
-    expect(resC.salary.afterPostSalary).toBe(3356)
-    expect(resC.salary.monthlyDelta).toBe(475)
-    expect(resC.salary.effectiveYm).toBe('2026-01')
+    const resC = calibrateArchiveSalaryRow(shiftedRightCells, wrong27ExtendedHeadings, { archiveYear: 2026, templateVerified:false })
+    expect(resC.status).toBe('unverifiable')
+    expect(resC.corrections).toEqual([])
   })
 
   it('应计学龄含小数（如硕士 6.5年）正确计入套改年限，避免岗位津贴档位误报', () => {

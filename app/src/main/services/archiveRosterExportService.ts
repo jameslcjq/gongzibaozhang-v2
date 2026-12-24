@@ -209,7 +209,7 @@ export function queryArchiveRosterTable(
         if (row.matchStatus === 'non_main' || row.structured?.isSummaryRow) continue
 
         const rawCells = row.latestRevision?.reviewedCells ?? row.rawCells
-        const alignedObj = headings.length > 0 ? alignRowCellsToHeadings(headings, rawCells) : null
+        const alignedObj = headings.length > 0 ? alignRowCellsToHeadings(rawCells, headings) : null
         const alignedHeadings = alignedObj ? alignedObj.headings : headings
         const aligned = alignedObj ? alignedObj.cells : rawCells
         const cal = row.calibration?.salary
@@ -316,6 +316,9 @@ export function queryArchiveRosterTable(
           effectiveYm: formatYmDot(cal?.effectiveYm || ''),
           backpayMonths,
           backpayAmount,
+          reviewIssueFields: [...new Set((row.calibration?.issues??[]).map(i=>i.field))],
+          autoCorrectedFields: row.latestRevision && /^OCR(?:标准双向|双重算式)核验/.test(row.latestRevision.reviewer)
+            ? (detail.layoutMeta?.headings??[]).filter((_,i)=>row.rawCells[i]!==row.latestRevision!.reviewedCells[i]) : [],
           matchStatus: row.matchStatus ?? 'unmatched'
         })
       }
@@ -849,6 +852,9 @@ export function queryArchivePersonRecords(
           afterPostLevel: cal?.afterPostLevel || '',
           monthlyDelta: cal?.monthlyDelta ?? null,
           changeSummary: row.structured?.changeSummary || '',
+          reviewIssueFields: [...new Set((row.calibration?.issues??[]).map(i=>i.field))],
+          autoCorrectedFields: row.latestRevision && /^OCR(?:标准双向|双重算式)核验/.test(row.latestRevision.reviewer)
+            ? (detail.layoutMeta?.headings??[]).filter((_,i)=>row.rawCells[i]!==row.latestRevision!.reviewedCells[i]) : [],
           matchStatus: row.matchStatus ?? 'unmatched'
         })
       }

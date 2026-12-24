@@ -12,7 +12,8 @@ import type {
   ArchiveRowKind
 } from '../../shared/archiveTypes'
 import { ARCHIVE_MAX_ORIGINAL_BYTES, readArchiveOriginal } from './archiveStorage'
-import { recordArchiveOcrRun,saveArchiveReviewRevision } from './archiveService'
+import { recordArchiveOcrRun,saveArchiveReviewRevision,getArchivePageDetail,getArchiveUnitStandardName } from './archiveService'
+import { calibrateArchiveSalaryRow } from '../../shared/officialSalaryStandards'
 import { checkArchiveArithmetic } from '../../shared/archiveArithmetic'
 import { detectSuspectedVoidRowIndices } from './archiveStrikethrough'
 import { ArchiveOcrPersistentWorker } from './archiveOcrPersistentWorker'
@@ -134,6 +135,7 @@ export function validateArchiveOcrPayload(
        (d.pageNumber!==undefined&&(!Number.isInteger(d.pageNumber)||Number(d.pageNumber)<1||Number(d.pageNumber)>999))||
        (d.pageTotal!==undefined&&(!Number.isInteger(d.pageTotal)||Number(d.pageTotal)<1||Number(d.pageTotal)>999))||
        (d.pageNumber!==undefined&&d.pageTotal!==undefined&&Number(d.pageNumber)>Number(d.pageTotal))||
+       (d.unitName!==undefined&&(typeof d.unitName!=='string'||d.unitName.length>100))||
        (d.approvalDate!==undefined&&(typeof d.approvalDate!=='string'||!/^\d{4}-\d{2}-\d{2}$/.test(d.approvalDate)))||
        (d.backpayEndYm!==undefined&&(typeof d.backpayEndYm!=='string'||!/^\d{4}-(0[1-9]|1[0-2])$/.test(d.backpayEndYm))))throw new Error('档案标题元数据校验失败')
   }
@@ -297,7 +299,7 @@ export function classifyOcrRows(payload: ArchiveOcrWorkerPayload): {
   const hasGrid = payload.xs.length >= 2
   const isTextFallback = !hasGrid || (colCount === 1 && payload.headings[0].includes('待核'))
   const hasUnknownTemplateWarning = payload.warnings.some((w) => /未知版式/.test(w))
-  const isUnknownTemplate = isTextFallback || hasUnknownTemplateWarning
+  const isUnknownTemplate = isTextFallback || (hasUnknownTemplateWarning && payload.templateVerified !== true)
 
   const template = isTextFallback
     ? 'unknown-text'
@@ -457,7 +459,7 @@ type Turn = ArchiveOcrWorkerPayload['turn']
 /** 表头由引擎按列数生成，不能单靠表头或网格判断方向。 */
 function orientationEvidence(page: ArchiveOcrWorkerPayload): { accepted: boolean; score: number } {
   const { headings, rows, warnings, xs } = page
-  if (!xs.length || warnings.some((w) => w.includes('未知版式'))) return { accepted: false, score: 0 }
+  if (!xs.length || (page.templateVerified !== true && warnings.some((w) => w.includes('未知版式')))) return { accepted: false, score: 0 }
   const nameIndex = headings.findIndex((h) => h.includes('姓名'))
   const generic = headings.every((h) => /^列\d+$/.test(h))
   let usable = 0
@@ -639,6 +641,31 @@ export async function runArchiveBatchOcr(
 }
 
 /** 对指定已入库档案页执行一次离线 OCR，全程记录 archive_jobs，结果安全落入 archive_runs + archive_rows。 */
+/** A retry may borrow *only* the verified column semantics of an adjacent printed page of the same document.
+ * Never borrow personnel, values, dates or merged-cell links. Preserve the ordinary orientation gate. */
+export function reuseAdjacentVerifiedHeadings(page: ArchiveOcrWorkerPayload, adjacent: NonNullable<ReturnType<typeof getArchivePageDetail>['layoutMeta']>): ArchiveOcrWorkerPayload {
+  if(page.templateVerified===true||adjacent.templateVerified!==true)return page
+  const a=adjacent.document,b=page.document
+  if(!a?.title||!b?.title||a.title.replace(/\s/g,'')!==b.title.replace(/\s/g,'')||
+    !a.changeType||a.changeType!==b.changeType||!a.pageTotal||a.pageTotal!==b.pageTotal||
+    !a.pageNumber||!b.pageNumber||Math.abs(a.pageNumber-b.pageNumber)!==1||
+    !(a.approvalDate&&a.approvalDate===b.approvalDate||!a.approvalDate&&!b.approvalDate&&a.explicitYear&&a.explicitYear===b.explicitYear))return page
+  const h=adjacent.headings,n=h.length
+  if(n<8||page.xs.length!==n+1||adjacent.xs.length!==n+1||page.rows.some(r=>r.length!==n)||h.some(x=>/^列\d+$/.test(x)))return page
+  const rel=(xs:number[],i:number)=>(xs[i]-xs[0])/(xs.at(-1)!-xs[0])
+  if(page.xs.at(-1)!<=page.xs[0]||adjacent.xs.at(-1)!<=adjacent.xs[0]||page.xs.some((_,i)=>Math.abs(rel(page.xs,i)-rel(adjacent.xs,i))>.018))return page
+  // Actual recognized leaf headings must agree. Ignore generic unknown placeholders, never contradictory text.
+  const canon=(x:string)=>x.replace(/\s/g,'').replace(/岗位等级/g,'岗位')
+  if(page.headings.length===n&&page.headings.some((x,i)=>x&&!/^列\d+$/.test(x)&&canon(x)!==canon(h[i])&&!canon(h[i]).endsWith(canon(x))))return page
+  const name=h.findIndex(x=>x==='姓名'), post=h.map((x,i)=>/^(?:变动[前后])?岗位(?:等级)?$/.test(x)?i:-1).filter(i=>i>=0)
+  const amounts=h.map((x,i)=>/岗位工资|薪级工资|见习工资|小计|月增资/.test(x)?i:-1).filter(i=>i>=0)
+  if(name<0||amounts.length<3)return page
+  const valid=page.rows.filter(r=>/^[\p{Script=Han}·]{2,12}$/u.test(cleanArchiveName(r[name]??''))&&
+    !/姓名|合计|小计|总计/.test(r[name])&&amounts.filter(i=>/^\d{2,6}(?:\.\d{1,2})?$/.test(r[i].trim())).length>=3&&
+    (!post.length||post.some(i=>/专技|专业技术|管理|工勤|见习|试用|职员/.test(r[i]))))
+  if(valid.length<2||valid.length*2<page.rows.length)return page
+  return {...page,headings:[...h],templateVerified:true,warnings:page.warnings.map(w=>w.includes('未知版式')?w+'（已用同文档相邻印刷页、网格和本页内容复核表头）':w),mergedNameLinks:[]}
+}
 export async function runArchivePageOcr(
   db: Database,
   originalsRoot: string,
@@ -712,12 +739,22 @@ export async function runArchivePageOcr(
   let attempts = 0
   let review: { turn: Turn; rows: string[][] } | undefined
   try {
+    const current=getArchivePageDetail(db,input.unitId,input.pageId)
+    const manualDecisions=db.prepare("SELECT payload_json FROM archive_jobs WHERE unit_id=? AND target_ref=? ORDER BY rowid DESC LIMIT 1").get(input.unitId,'row-decisions:'+input.pageId) as {payload_json:string}|undefined
+    if(manualDecisions&&Object.entries(JSON.parse(manualDecisions.payload_json).decisions??{}).some(([id,value])=>{
+      const v=value as {manualTeacherKey?:string;localOnly?:boolean;dismissedSuspectedVoid?:boolean}
+      return current.rows.some(r=>r.runId===current.runs.at(-1)?.runId&&r.rowId===id)&&(v.manualTeacherKey||v.localOnly||v.dismissedSuspectedVoid)
+    }))throw new Error('本页已有人工确认决定，保留已确认结果；请在明细中修改')
+    const neighborIds=db.prepare('SELECT page_id FROM archive_pages WHERE unit_id=? AND batch_id=? AND page_no IN (?,?)').all(input.unitId,current.page.batchId,current.page.pageNo-1,current.page.pageNo+1) as {page_id:string}[]
+    const neighbors=neighborIds.map(r=>getArchivePageDetail(db,input.unitId,r.page_id).layoutMeta).filter((m):m is NonNullable<typeof m>=>m?.templateVerified===true)
     const result = await recognizeArchiveOrientation(
-      (turn) => {
+      async (turn) => {
         attempts++
-        return invokeArchiveOcrWorker(original.bytes, {
+        let page=await invokeArchiveOcrWorker(original.bytes, {
           jobId, runtime, forcedTurn: turn, timeoutMs: input.timeoutMs, signal: controller.signal
         })
+        for(const neighbor of neighbors)page=reuseAdjacentVerifiedHeadings(page,neighbor)
+        return page
       },
       input.forcedTurn,
       controller.signal
@@ -729,6 +766,7 @@ export async function runArchivePageOcr(
       throw new Error(result.message)
     }
     const payload = result.page
+    const strictUnitName=getArchiveUnitStandardName(db,input.unitId,payload.document?.unitName)
     const classified = classifyOcrRows(payload)
     const suspectedVoidIndices = payload.suspectedVoidIndices ?? detectSuspectedVoidRowIndices(original.bytes, {
       turn: payload.turn,
@@ -739,6 +777,9 @@ export async function runArchivePageOcr(
       bands: payload.bands,
       warnings: payload.warnings
     })
+    const previous=getArchivePageDetail(db,input.unitId,input.pageId)
+    if(previous.rows.some(r=>r.runId===previous.runs.at(-1)?.runId&&r.latestRevision&&!/^OCR(?:标准双向|双重算式)核验/.test(r.latestRevision.reviewer)&&JSON.stringify(r.latestRevision.reviewedCells)!==JSON.stringify(r.rawCells)))
+      throw new Error('本页已有人工复核，保留已确认结果；请在明细中修正，避免重新识别覆盖人工决策')
     const run = db.transaction(() => {
       const recorded = recordArchiveOcrRun(db, {
         unitId: input.unitId,
@@ -754,10 +795,21 @@ export async function runArchivePageOcr(
         for(const [rowIndex,row] of classified.rows.entries()){
           if(row.kind==='unknown'||suspectedVoidIndices.includes(rowIndex))continue
           if(/合计|小计|总计|姓名/.test(row.cells.slice(0,3).join('')))continue
-          const result=checkArchiveArithmetic(row.cells,payload.headings)
-          if(!result.correction)continue
-          const corrected=[...row.cells];corrected[result.correction.index]=result.correction.value
-          saveArchiveReviewRevision(db,input.unitId,{pageId:input.pageId,rowId:recorded.rowIds[rowIndex],runId:recorded.runId,reviewedCells:corrected},'OCR双重算式核验')
+          const strict=calibrateArchiveSalaryRow(row.cells,payload.headings,{templateVerified:true,changeType:payload.document?.changeType,title:payload.document?.title,unitName:strictUnitName})
+          const correction=strict.corrections?.[0]
+          if(correction){
+            const corrected=[...row.cells];corrected[correction.index]=correction.value
+            const validated=calibrateArchiveSalaryRow(corrected,payload.headings,{templateVerified:true,changeType:payload.document?.changeType,title:payload.document?.title,unitName:strictUnitName})
+            if(validated.issues.length<strict.issues.length&&!checkArchiveArithmetic(corrected,payload.headings).conflict){
+              saveArchiveReviewRevision(db,input.unitId,{pageId:input.pageId,rowId:recorded.rowIds[rowIndex],runId:recorded.runId,reviewedCells:corrected},'OCR标准双向核验：'+correction.basis)
+            }
+          }else if(!strict.issues.some(i=>i.kind==='standard_mismatch'||i.kind==='required_missing')){
+            const result=checkArchiveArithmetic(row.cells,payload.headings)
+            if(!result.correction)continue
+            const corrected=[...row.cells];corrected[result.correction.index]=result.correction.value
+            if(calibrateArchiveSalaryRow(corrected,payload.headings,{templateVerified:true,changeType:payload.document?.changeType,title:payload.document?.title,unitName:strictUnitName}).issues.length<=strict.issues.length)
+              saveArchiveReviewRevision(db,input.unitId,{pageId:input.pageId,rowId:recorded.rowIds[rowIndex],runId:recorded.runId,reviewedCells:corrected},'OCR双重算式核验')
+          }
         }
       }
       db.prepare(

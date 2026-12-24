@@ -364,12 +364,13 @@ function handleDetectedFile(filePath: string, options?: { fromWatcher?: boolean 
   processingPaths.add(key)
   recentlyHandledPaths.set(key, now)
 
+  const sub = relative(archiveImportFolder, dirname(filePath))
+  const detectedBatchId = defaultAutoBatchId() + (sub ? ' · ' + sub : '')
   enqueuePipelineTask(async () => {
     try {
       if (!safeImportPath(filePath, archiveImportFolder)) return
-      const sub = relative(archiveImportFolder, dirname(filePath))
       await processWatchedArchiveImageFile(filePath, {
-        batchId: sub ? defaultAutoBatchId() + ' · ' + sub : undefined
+        batchId: detectedBatchId
       })
     } finally {
       processingPaths.delete(key)

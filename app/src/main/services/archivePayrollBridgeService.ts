@@ -84,6 +84,10 @@ export function extractArchiveBatchForPayroll(
   for (const page of recognizedPages) {
     const pageYear = getArchivePageYearOverride(db, unitId, page.pageId)
     const detail = getEnrichedArchivePageDetail(db, unitId, page.pageId, unitKey, teacherContext?.teachers, teacherContext?.byName, meta)
+    if(detail.layoutMeta?.templateVerified===false){
+      warnings.push('第 '+page.pageNo+' 页表头未确认，暂缓导入工资计算')
+      continue
+    }
     const latestRunId = detail.runs[detail.runs.length - 1]?.runId ?? ''
     const headings = detail.layoutMeta?.headings ?? []
     const rows = latestRunId ? detail.rows.filter((r) => r.runId === latestRunId) : detail.rows

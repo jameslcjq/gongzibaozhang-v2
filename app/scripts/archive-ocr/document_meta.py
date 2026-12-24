@@ -57,6 +57,12 @@ def extract_document(boxes, footer_boxes, width, height):
     kinds=[k for k,p in TYPE_PATTERNS if re.search(p,title)]
     kind=kinds[0] if len(kinds)==1 else ''
     result={}
+    units=set()
+    for x,y,r,b,t,c in boxes:
+        if c<.85 or y>height*.23:continue
+        m=re.search(r'(?:所在)?单位[:：]\s*(.{2,60}?(?:高级中学|高中|初级中学|初中|小学|九年一贯制学校|学校))(?=$|[（(])',t)
+        if m:units.add(m[1])
+    if len(units)==1:result['unitName']=next(iter(units))
     if title and kind:
         result.update(title=title[:160],changeType=kind)
         # Explicit year in the title only. No year from legal reference, stamp or folder.
@@ -99,7 +105,7 @@ def header_label(s):
         (r'最高学历|学历','最高学历'),(r'教护龄|教龄','教护龄'),(r'提高10|提高百分之十','提高10%'),(r'上年考核|年度考核|考核','上年考核'),
         (r'月增资|增资额','月增资额'),(r'起薪年月|执行年月|执行时间','起薪年月'),(r'起薪时间','起薪时间'),
         (r'补发月数|^月数$','补发月数'),(r'补发金额|^金额$','补发金额'),
-        (r'义教津贴|岗位津贴','义教津贴'),(r'义教补贴|生活补贴','义教补贴'),
+        (r'义教津贴','义教津贴'),(r'岗位津贴','岗位津贴'),(r'义教补贴','义教补贴'),(r'生活补贴','生活补贴'),
         (r'见习工资|试用工资','见习工资'),(r'岗位工资|职务工资','岗位工资'),(r'薪级工资|级别工资','薪级工资'),
         (r'岗位等级|岗位职级|^岗位$','岗位等级'),(r'^薪级$|^薪级等级$','薪级'),(r'^小计$|工资合计','小计'),
     ]
@@ -108,32 +114,54 @@ def header_label(s):
     return ''
 
 def printed_headings(boxes, xs, band_top, fallback):
+    """Map actual printed leaf headings and parent bands; column count is not a template."""
     if len(xs)<2:return fallback,False
     n=len(xs)-1
     title_bottom=max((b for x,y,r,b,t,c in boxes if ('花名册' in t or '审批表' in t) and c>=.75),default=0)
     parts=[[] for _ in range(n)]
+    parents=[]
     for x,y,r,b,t,c in boxes:
+        t=norm(t)
         if c<.68 or y<title_bottom or (y+b)/2>=band_top+3:continue
-        if '变动前工资' in t or '变动后工资' in t or '花名册' in t or '审批' in t or '单位' in t or '合计' in t:continue
+        if re.search(r'花名册|审批表|^单位[:：]',t):continue
+        side='变动前' if re.search(r'^(?:变动前|调整前|原)(?:工资|工资标准)?$',t) else '变动后' if re.search(r'^(?:变动后|调整后|新)(?:工资|工资标准)?$',t) else ''
+        if side:
+            parents.append(((x+r)/2,side));continue
         center=(x+r)/2
         for j,(l,rr) in enumerate(zip(xs,xs[1:])):
             if l<=center<=rr and (r-x)<=1.5*(rr-l):
                 parts[j].append((y,x,t));break
     parsed=[header_label(''.join(t for y,x,t in sorted(p))) for p in parts]
-    # Repeated salary blocks must have two separate subtotals and anchors.
-    subtotal=[i for i,t in enumerate(parsed) if t=='小计']
-    if len(subtotal)!=2 or parsed.count('姓名')!=1:return fallback,False
-    a,b=subtotal
-    if b<=a+3 or '月增资额' not in parsed:return fallback,False
     recognized=sum(bool(x) for x in parsed)
-    if recognized < n*.72:return fallback,False
-    delta=parsed.index('月增资额')
-    if not (a<b<delta):return fallback,False
-    for i in range(a,delta):
-        if parsed[i] in ('小计','岗位等级','岗位工资','薪级','薪级工资','见习工资','义教津贴','义教补贴'):
-            parsed[i]=('变动前' if i<b else '变动后')+parsed[i]
-    # Unknown columns remain explicitly unknown instead of forcing a wrong type.
-    return [p or f'列{i+1}' for i,p in enumerate(parsed)], recognized==n
+    out=[p or f'列{i+1}' for i,p in enumerate(parsed)]
+    if parsed.count('姓名')!=1:return out,False
+    salary={'小计','岗位等级','岗位工资','薪级','薪级工资','见习工资','义教津贴','义教补贴','岗位津贴','生活补贴'}
+    repeated=['岗位工资','薪级工资','薪级','岗位等级','小计']
+    # All possible divisions must be consistent with repeated leaves and parent centers.
+    # Identifying a unique semantic mapping is stronger than choosing a physical split.
+    salary_ids=[i for i,v in enumerate(parsed) if v in salary]
+    mappings=set()
+    if salary_ids:
+        start=min(salary_ids)
+        # A single ungrouped post level may be shared before the salary blocks.
+        if parsed[start]=='岗位等级' and parsed.count('岗位等级')==1:start+=1
+        end=max(salary_ids)+1
+        for cut in range(start+1,end):
+            if any(len([i for i,v in enumerate(parsed) if v==role])>2 for role in repeated):continue
+            if any(len(ids)==2 and not(ids[0]<cut<=ids[1]) for role in repeated for ids in [[i for i,v in enumerate(parsed) if v==role]]):continue
+            if any(side=='变动前' and cx>=xs[cut] or side=='变动后' and cx<xs[cut] for cx,side in parents):continue
+            left=[v for v in parsed[start:cut] if v in salary];right=[v for v in parsed[cut:end] if v in salary]
+            if not any(v in left for v in ('岗位工资','薪级工资','见习工资')) or not any(v in right for v in ('岗位工资','薪级工资','见习工资')):continue
+            if len(left)!=len(set(left)) or len(right)!=len(set(right)):continue
+            candidate=tuple(('变动前' if i<cut else '变动后')+v if start<=i<end and v in salary else out[i] for i,v in enumerate(parsed))
+            mappings.add(candidate)
+    if len(mappings)==1:
+        out=list(next(iter(mappings)))
+        return out,recognized==n
+    # One-sided new-hire roster is accepted only by actual printed parent evidence.
+    if parents and all(side=='变动后' for _,side in parents) and all(parsed.count(v)<=1 for v in repeated) and any(v in parsed for v in ('岗位工资','见习工资')):
+        return ['变动后'+v if v in salary else out[i] for i,v in enumerate(parsed)],recognized==n
+    return out,False
 
 def fill_header_gaps(fields,rows):
     fields=list(fields)
@@ -265,9 +293,24 @@ def analyze_document(engine,im,xs,bands,rows,warnings,old_headings):
     footer_boxes=ocr_boxes(engine,im[foot:],y0=foot,max_width=1800)
     doc=extract_document(top_boxes,footer_boxes,w,h)
     fields,verified=printed_headings(top_boxes,xs,first,old_headings) if bands else (old_headings,False)
-    if not verified:
-        fields,verified=fill_header_gaps(fields,rows) if fields!=old_headings else (fields,False)
-    if not verified:
-        candidate,ok=fallback_template(doc.get('changeType',''),len(old_headings),rows,old_headings)
-        if ok:fields,verified=candidate,True
+    # Targeted retry on the actual header at native resolution, confined to the pre-body region.
+    if bands and not verified and doc.get('changeType') and first>30:
+        retry_boxes=ocr_boxes(engine,im[:first],max_width=4400)
+        second,second_verified=printed_headings(retry_boxes,xs,first,old_headings)
+        if second_verified:fields,verified=second,True
+        elif sum(not re.fullmatch(r'列\d+',f) for f in second)>sum(not re.fullmatch(r'列\d+',f) for f in fields):
+            fields=second
+    # Verifying every printed heading is not enough: independently validate representative row types.
+    if verified:
+        name_index=fields.index('姓名') if '姓名' in fields else -1
+        amount_indices=[i for i,f in enumerate(fields) if re.search(r'岗位工资|薪级工资|见习工资|小计|月增资',f)]
+        good=0
+        for row in rows:
+            if len(row)!=len(fields) or name_index<0:continue
+            name=norm(row[name_index])
+            if not re.fullmatch(r'[\u3400-\u9fff·]{2,12}',name) or re.search(r'姓名|合计|小计|总计',name):continue
+            amounts=sum(bool(re.fullmatch(r'\d{2,6}(?:\.\d{1,2})?',norm(row[i]))) for i in amount_indices)
+            if amounts>=2:good+=1
+        verified=bool(doc.get('changeType') and len(amount_indices)>=2 and good>=min(2,len(rows)) and good*2>=max(1,len(rows)-1))
+    # Unknown printed columns and ambiguous group boundaries stay pending. Never verify a fixed-count fallback.
     return doc,fields,verified,detect_strike(im,xs,bands,warnings),merged_name_links(im,xs,bands,rows,fields) if verified else []

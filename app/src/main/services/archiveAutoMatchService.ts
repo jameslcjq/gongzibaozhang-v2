@@ -12,7 +12,7 @@ import type {
 import {
   assertCurrentArchiveRow,
   confirmArchiveBinding,
-  getArchiveBatchMetadata,
+  getArchiveBatchMetadata,getArchiveUnitStandardName,
   getArchivePageDetail,
   revokeArchiveBinding,
   saveArchiveReviewRevision
@@ -677,7 +677,12 @@ function findTeacherCandidatesForRow(
     return { unique: null, candidates: hits, disambiguatedBy: '人员编号冲突，待确认' }
   }
   if (hits.length === 1 && structured.workStartMonth && hits[0].workStartMonth && hits[0].workStartMonth!==structured.workStartMonth) return {unique:null,candidates:hits,disambiguatedBy:'参加工作年月冲突，待确认'}
-  if (hits.length === 1) return { unique: hits[0], candidates: hits, disambiguatedBy: '唯一姓名命中' }
+    if (hits.length === 1){
+    const t=hits[0]
+    if(/历史/.test(t.sourceLabel)&&!(structured.personnelNo&&t.personnelNo===structured.personnelNo)&&!(structured.workStartMonth&&t.workStartMonth===structured.workStartMonth))
+      return {unique:null,candidates:hits,disambiguatedBy:'历史人员须有编号或参加工作年月依据'}
+    return { unique: t, candidates: hits, disambiguatedBy: '唯一姓名命中' }
+  }
 
   // 重名二次消歧：优先按人员编号精确命中，其次按参加工作时间(YYYY-MM)精确命中
   if (structured.personnelNo) {
@@ -1048,6 +1053,7 @@ export function getEnrichedArchivePageDetail(
 
   const batchMeta = preloadedMeta ?? getArchiveBatchMetadata(db, unitId, detail.page.batchId)
   const nameCorrectionMap = loadOcrNameCorrectionMap()
+  const strictUnitName=getArchiveUnitStandardName(db,unitId,detail.layoutMeta?.document?.unitName)
 
   const enrichedRows: ArchiveRowDetail[] = detail.rows.map((row) => {
     const isLatestRun = !latestRunId || row.runId === latestRunId
@@ -1191,7 +1197,7 @@ export function getEnrichedArchivePageDetail(
 
     const calibration =
       row.kind !== 'unknown' && !row.voided && !structured.isSummaryRow && headings.length > 0
-        ? calibrateArchiveSalaryRow(cells, headings, { archiveYear: batchMeta.archiveYear,templateVerified:detail.layoutMeta?.templateVerified===true })
+        ? calibrateArchiveSalaryRow(cells, headings, { archiveYear: batchMeta.archiveYear,templateVerified:detail.layoutMeta?.templateVerified,changeType:detail.layoutMeta?.document?.changeType,title:detail.layoutMeta?.document?.title,unitName:strictUnitName })
         : undefined
 
     return {

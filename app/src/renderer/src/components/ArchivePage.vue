@@ -488,7 +488,7 @@ function fmtRosterNum(v: number | null | undefined): string {
   if (v === null || v === undefined || !Number.isFinite(v)) return '--'
   return Number.isInteger(v) ? String(v) : v.toFixed(2)
 }
-const issueFilter = ref<'all' | 'duplicate_name' | 'suspected_void' | 'unmatched' | 'other' | 'year_unconfirmed' | 'sync_failed' | 'arithmetic_mismatch'>('all')
+const issueFilter = ref<'all' | 'duplicate_name' | 'suspected_void' | 'unmatched' | 'other' | 'year_unconfirmed' | 'sync_failed' | 'arithmetic_mismatch' | 'standard_mismatch' | 'required_missing'>('all')
 const issueYear = ref<'all' | number>('all')
 const issueChangeType = ref<'all' | ArchiveBatchChangeType>('all')
 const issueKeyword = ref('')
@@ -515,7 +515,7 @@ const visibleGlobalIssues = computed(()=>allIssueRows.value.filter(i=>{
   if(issueYear.value !== 'all' && !(batch?.pageYears?.[i.pageId] ?? [batch?.archiveYear]).includes(issueYear.value)) return false
   if(issueChangeType.value !== 'all' && (batch?.pageTypes?.[i.pageId] || batch?.changeType)!==issueChangeType.value) return false
   if(issueKeyword.value.trim() && ![i.name,i.pageId,i.note,String(i.pageNo)].some(v=>v.includes(issueKeyword.value.trim()))) return false
-  return issueFilter.value==='all' || (issueFilter.value==='other' ? ['unknown_layout','unprocessed_page','arithmetic_mismatch'].includes(i.kind) : i.kind===issueFilter.value)
+  return issueFilter.value==='all' || (issueFilter.value==='other' ? ['unknown_layout','unprocessed_page','arithmetic_mismatch','standard_mismatch','required_missing'].includes(i.kind) : i.kind===issueFilter.value)
 }))
 const displayGlobalIssues=computed(()=>{
   if(issueGroupMode.value==='issues')return visibleGlobalIssues.value
@@ -525,7 +525,7 @@ const displayGlobalIssues=computed(()=>{
 })
 function issueCountForPage(id:string){return visibleGlobalIssues.value.filter(i=>i.pageId===id).length}
 watch([issueYear,issueChangeType,issueFilter,issueKeyword,issueGroupMode],()=>{issueSelected.value=[]})
-function issueTotal(kind:string) { return allIssueRows.value.filter(i=>kind==='other' ? ['unknown_layout','unprocessed_page','arithmetic_mismatch'].includes(i.kind) : i.kind===kind).length }
+function issueTotal(kind:string) { return allIssueRows.value.filter(i=>kind==='other' ? ['unknown_layout','unprocessed_page','arithmetic_mismatch','standard_mismatch','required_missing'].includes(i.kind) : i.kind===kind).length }
 async function loadGlobalIssues(reuseSelected=false):Promise<void>{
   if(!hasPerm('archive.view')) return
   const req=++globalIssuesRequest, scope=archiveScope
@@ -1075,7 +1075,7 @@ const filteredBatchIssues = computed<ArchiveUiIssue[]>(() => {
   const list = batchIssues.value
   if (issueFilter.value === 'all') return list
   if (issueFilter.value === 'other') {
-    return list.filter((item) => item.kind === 'unknown_layout' || item.kind === 'unprocessed_page' || item.kind==='arithmetic_mismatch')
+    return list.filter((item) => item.kind === 'unknown_layout' || item.kind === 'unprocessed_page' || ['arithmetic_mismatch','standard_mismatch','required_missing'].includes(item.kind))
   }
   return list.filter((item) => item.kind === issueFilter.value)
 })
@@ -1091,6 +1091,8 @@ function issueKindBadge(kind: ArchiveUiIssue['kind']): { label: string; type: 'd
       return { label: '疑似划掉', type: 'warning' }
     case 'unmatched':
       return { label: '查无此人(跳过)', type: 'info' }
+    case 'standard_mismatch':return {label:'标准不符',type:'warning'}
+    case 'required_missing':return {label:'必填或依据待核',type:'warning'}
     case 'arithmetic_mismatch':return {label:'金额校验',type:'warning'}
     case 'unknown_layout':
       return { label: '未知版式', type: 'warning' }
@@ -2536,7 +2538,7 @@ async function previewIssue(issue: ArchiveUiIssue): Promise<void> {
 }
 
 function canRenameIssue(issue: ArchiveUiIssue): boolean {
-  return canReview.value && Boolean(issue.rowId && issue.runId) && issue.kind !== 'unknown_layout' && issue.kind!=='arithmetic_mismatch'
+  return canReview.value && Boolean(issue.rowId && issue.runId) && issue.kind !== 'unknown_layout' && !['arithmetic_mismatch','standard_mismatch','required_missing'].includes(issue.kind)
 }
 
 function issuePageRecognized(issue: ArchiveUiIssue): boolean {
@@ -2880,8 +2882,17 @@ function selectRow(row: ArchiveRowDetail): void {
   activeRowId.value = row.rowId
 }
 
+function rosterReviewRowClass({row}:{row:ArchiveRosterRowItem}):string{return row.reviewIssueFields?.length?'is-review-pending':''}
+function rosterReviewCellClass({row,column}:{row:ArchiveRosterRowItem;column:{property?:string}}):string{
+  const prop=column.property??''
+  const side=prop.startsWith('before')?'变动前':prop.startsWith('after')?'变动后':''
+  const role=prop.replace(/^(before|after)/,'')
+  const aliases:Record<string,RegExp>={PostLevel:/岗位(?:等级)?$/,PostSalary:/岗位工资|职务工资/,GradeLevel:/薪级(?:等级)?$/,GradeSalary:/薪级工资|级别工资/,Subtotal:/小计|工资合计/,PostAllowance:/岗位津贴|义教津贴/,LivingAllowance:/生活补贴|义教补贴/,monthlyDelta:/月增资|增资额/,effectiveYm:/起薪|执行年月/,backpayAmount:/补发金额/,workingYears:/工龄|工作年限/,schoolingYears:/学龄/}
+  const test=(fields:string[]|undefined)=>Boolean(aliases[role]&&fields?.some(f=>(!side||f.startsWith(side))&&aliases[role].test(f)))
+  return test(row.reviewIssueFields)?'is-review-cell':test(row.autoCorrectedFields)?'is-auto-corrected-cell':''
+}
 function tableRowClassName({ row }: { row: ArchiveRowDetail }): string {
-  return row.rowId === activeRowId.value ? 'is-selected-row' : ''
+  return [row.rowId === activeRowId.value ? 'is-selected-row' : '',row.calibration?.status==='mismatch'?'is-review-pending':''].join(' ')
 }
 
 function onWatcherSwitchChange(val: string | number | boolean): void {
@@ -3130,6 +3141,9 @@ onBeforeUnmount(() => {
                     :class="{ 'is-danger': row.matchStatus === 'duplicate_name' }"
                   >
                     {{ conciseRowNote(row) }}
+                  </div>
+                  <div v-if="row.latestRevision && /^OCR(?:标准双向|双重算式)核验/.test(row.latestRevision.reviewer)" class="cell-note" style="color:#16794b">
+                    已自动修正（保留原识别值）
                   </div>
                   <div
                     v-if="row.calibration?.status === 'mismatch' && row.calibration.issues.length > 0"
@@ -3414,6 +3428,8 @@ onBeforeUnmount(() => {
         size="small"
         :height="rosterTable.rowCount > rosterPageSize ? 'calc(100vh - 290px)' : 'calc(100vh - 255px)'"
         class="roster-table is-clickable-rows"
+        :row-class-name="rosterReviewRowClass""
+        :cell-class-name="rosterReviewCellClass"
         @row-click="(row: ArchiveRosterRowItem) => openRowSlicePreview(row)"
       >
         <el-table-column prop="seq" label="序号" width="54" align="center" fixed />
@@ -3506,13 +3522,15 @@ onBeforeUnmount(() => {
             v-for="rec in personRecords"
             :key="`${rec.pageId}:${rec.rowId}`"
             class="person-record-card"
-            :class="{ active: activePersonRecord?.rowId === rec.rowId && activePersonRecord?.pageId === rec.pageId }"
+            :class="{ active: activePersonRecord?.rowId === rec.rowId && activePersonRecord?.pageId === rec.pageId, 'person-review-pending': Boolean(rec.reviewIssueFields?.length) }"
             @click="selectPersonArchiveRecord(rec)"
           >
             <div class="person-record-head">
               <span class="person-record-year">{{ yearText(rec.archiveYear) }}</span>
               <span class="person-record-title">{{ rec.batchTitle }}</span>
               <span class="person-record-page">第 {{ rec.pageNo }} 页</span>
+              <el-tag v-if="rec.reviewIssueFields?.length" size="small" type="warning" :title="rec.reviewIssueFields.join('、')">待核</el-tag>
+              <el-tag v-if="rec.autoCorrectedFields?.length" size="small" type="success" :title="rec.autoCorrectedFields.join('、')">自动修正</el-tag>
             </div>
             <div class="person-record-meta">
               <strong>{{ rec.name }}</strong>
@@ -3633,7 +3651,7 @@ onBeforeUnmount(() => {
             <template #default="{ row }">
               <div class="row-actions" @click.stop>
                 <el-button v-if="row.kind==='sync_failed'" size="small" link @click="retryAfter.delete(row.pageId);scheduleAutomaticArchiveCycle()">重试连接</el-button>
-                <el-button v-if="canReview && row.kind==='arithmetic_mismatch'" link type="primary" @click="editArchiveRecord(row)">修正明细</el-button>
+                <el-button v-if="canReview && ['arithmetic_mismatch','standard_mismatch','required_missing'].includes(row.kind)" link type="primary" @click="editArchiveRecord(row)">修正明细</el-button>
                 <el-button v-if="canRenameIssue(row)" size="small" type="primary" link @click="renameIssue(row)">改名</el-button>
                 <template v-if="canReview && row.kind === 'suspected_void'">
                   <el-button size="small" type="danger" link @click="markIssueVoided(row)">作废</el-button>
@@ -3883,6 +3901,9 @@ onBeforeUnmount(() => {
         >
           <label>{{ fixHeadings[idx] || `列 ${idx + 1}` }}</label>
           <el-input v-model="fixCells[idx]" size="small" />
+          <div v-if="fixTargetRow?.latestRevision && /^OCR(?:标准双向|双重算式)核验/.test(fixTargetRow.latestRevision.reviewer) && fixTargetRow.rawCells[idx] !== fixTargetRow.latestRevision.reviewedCells[idx]" class="fix-cal-suggest" style="color:#16794b">
+            自动修正：原值 {{ fixTargetRow.rawCells[idx] || '（空）' }}；{{ fixTargetRow.latestRevision.reviewer }}
+          </div>
           <div
             v-if="fixIssueForCell(idx)?.suggestedValues?.length"
             class="fix-cal-suggest"
@@ -3984,6 +4005,7 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+:deep(.is-review-pending td.el-table__cell){background:#fff3e3!important;} :deep(td.is-review-cell){box-shadow:inset 0 0 0 2px #e6a23c!important;} :deep(td.is-auto-corrected-cell){box-shadow:inset 0 0 0 2px #67c23a!important;} .person-review-pending{background:#fff3e3!important;}
 .archive-page {
   position: relative;
   display: flex;
