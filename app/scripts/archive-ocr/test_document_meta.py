@@ -350,23 +350,32 @@ class DetectStrikeTests(unittest.TestCase):
 
 
 class MultiDeviceResolutionTests(unittest.TestCase):
-    def test_ocr_boxes_preserves_native_scaling_on_low_res_and_scales_down_high_res(self):
-        # 1080px low-res strip stays unshrunk (factor=1.0) so native DBNet min-side scaling applies;
-        # 3700px high-res strip scales down to max_width=2200 and maps coordinates back cleanly.
+    def test_ocr_boxes_preserves_native_scaling_and_use_cls(self):
+        # 1080px low-res strip stays unshrunk (factor=1.0), 3700px high-res scales to max_width=2200,
+        # and RapidOCR's native use_cls behavior is never overridden (vertical narrow headers need text_cls).
         low_res = np.full((180, 1080, 3), 255, dtype=np.uint8)
         high_res = np.full((500, 3700, 3), 255, dtype=np.uint8)
         seen_shapes = []
-        def fake_engine(pic):
-            seen_shapes.append(pic.shape[:2])
-            return [([[100, 20], [300, 20], [300, 60], [100, 60]], '姓名', 0.96)], None
-        boxes_low = ocr_boxes(fake_engine, low_res, x0=10, y0=5, max_width=2200)
+        seen_kwargs = []
+
+        class FakeEngine:
+            use_cls = True
+            def __call__(self, pic, **kwargs):
+                seen_shapes.append(pic.shape[:2])
+                seen_kwargs.append(kwargs)
+                return [([[100, 20], [300, 20], [300, 60], [100, 60]], '姓名', 0.96)], None
+
+        engine = FakeEngine()
+        boxes_low = ocr_boxes(engine, low_res, x0=10, y0=5, max_width=2200)
         self.assertEqual(seen_shapes[0][1], 1080)
+        self.assertEqual(seen_kwargs[0], {})
         self.assertAlmostEqual(boxes_low[0][0], 110.0, delta=0.5)
-        boxes_hi = ocr_boxes(fake_engine, high_res, x0=0, y0=0, max_width=2200)
+        boxes_hi = ocr_boxes(engine, high_res, x0=0, y0=0, max_width=2200)
         self.assertEqual(seen_shapes[1][1], 2200)
+        self.assertEqual(seen_kwargs[1], {})
         self.assertAlmostEqual(boxes_hi[0][0], 100.0 * (3700.0 / 2200.0), delta=0.5)
 
-    def test_analyze_document_retries_footer_when_initial_pass_misses_approval_date(self):
+    def test_analyze_document_reads_footer_approval_date_at_native_1800_width(self):
         identity = ['序号', '人员编号', '姓名', '性别', '工作时间', '岗位等级']
         left = ['小计', '岗位工资', '薪级', '薪级工资']
         right = ['小计', '岗位工资', '薪级', '薪级工资']
@@ -394,17 +403,13 @@ class MultiDeviceResolutionTests(unittest.TestCase):
                 for i, p in enumerate(full):
                     out.append(([[(xs[i] + 10) * scale, 90 * scale], [(xs[i] + 90) * scale, 90 * scale], [(xs[i] + 90) * scale, 120 * scale], [(xs[i] + 10) * scale, 120 * scale]], p, 0.95))
                 return out, None
-            if calls['n'] == 2:
-                # First footer pass (max=1600) misses tiny approval date
-                return [], None
-            # Second footer pass (native DBNet scaling, max_width=1800) recovers approval date
             return [([[900 * scale, 40 * scale], [1300 * scale, 40 * scale], [1300 * scale, 70 * scale], [900 * scale, 70 * scale]], '2024年10月15日', 0.95)], None
 
         doc, _, verified, _, _ = analyze_document(fake_engine, im, xs, bands, rows, ['', ''], ['列' + str(i + 1) for i in range(len(full))])
         self.assertTrue(verified)
         self.assertEqual(doc.get('approvalDate'), '2024-10-15')
-        self.assertEqual(calls['n'], 3)
-        self.assertGreater(calls['widths'][2], calls['widths'][1])
+        self.assertEqual(calls['n'], 2)
+        self.assertEqual(calls['widths'][1], 1800)
 
 
 if __name__=='__main__':unittest.main()

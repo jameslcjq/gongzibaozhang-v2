@@ -114,31 +114,8 @@ def _resolve_thread_count():
 def _create_tuned_engine():
     threads = _resolve_thread_count()
     cv.setNumThreads(threads)
-    from onnxruntime import GraphOptimizationLevel, SessionOptions
     from rapidocr_onnxruntime import RapidOCR
-    from rapidocr_onnxruntime.utils.infer_engine import OrtInferSession
-
-    def _tuned_init_sess_opts(config):
-        sess_opt = SessionOptions()
-        sess_opt.log_severity_level = 4
-        sess_opt.enable_cpu_mem_arena = True
-        sess_opt.graph_optimization_level = GraphOptimizationLevel.ORT_ENABLE_ALL
-        cpu_nums = os.cpu_count() or threads
-        intra = config.get("intra_op_num_threads", -1)
-        if intra != -1 and 1 <= intra <= cpu_nums:
-            sess_opt.intra_op_num_threads = intra
-        inter = config.get("inter_op_num_threads", -1)
-        if inter != -1 and 1 <= inter <= cpu_nums:
-            sess_opt.inter_op_num_threads = inter
-        return sess_opt
-
-    orig_init = OrtInferSession._init_sess_opts
-    OrtInferSession._init_sess_opts = staticmethod(_tuned_init_sess_opts)
-    try:
-        engine = RapidOCR(intra_op_num_threads=threads, inter_op_num_threads=1)
-    finally:
-        OrtInferSession._init_sess_opts = orig_init
-    return engine
+    return RapidOCR(intra_op_num_threads=threads, inter_op_num_threads=1)
 
 
 def _ensure_engine(core_mod):
@@ -147,12 +124,10 @@ def _ensure_engine(core_mod):
     return core_mod._engine
 
 
-def _hough_deskew_angle_900(im):
+def _hough_deskew_angle(im):
     h, w = im.shape[:2]
-    scale = min(1.0, 900.0 / max(w, 1))
-    m = cv.resize(im[:, :, 2], (max(1, round(w * scale)), max(1, round(h * scale)))) if scale < 1.0 else im[:, :, 2]
-    min_len = max(120, int(round(m.shape[1] * 0.44)))
-    seg = cv.HoughLinesP(cv.Canny(m, 60, 160), 1, np.pi / 900, 60, minLineLength=min_len, maxLineGap=10)
+    m = cv.resize(im[:, :, 2], (1800, round(h * 1800 / w)))
+    seg = cv.HoughLinesP(cv.Canny(m, 60, 160), 1, np.pi / 1800, 90, minLineLength=850, maxLineGap=15)
     angle = 0.0
     if seg is not None and seg.size:
         x, y, u, v = seg.reshape(-1, 4).T
@@ -163,9 +138,9 @@ def _hough_deskew_angle_900(im):
 
 
 def _deskew_image(im, metadata=None):
-    angle = grid_adapter.estimate_deskew_angle(im, max_angle=3.0)
+    angle = _hough_deskew_angle(im)
     if metadata is not None:
-        metadata["deskew"] = angle if abs(angle) > 0.025 else 0.0
+        metadata["deskew"] = angle
     if abs(angle) > 0.025:
         h, w = im.shape[:2]
         im = cv.warpAffine(im, cv.getRotationMatrix2D((w / 2, h / 2), angle, 1), (w, h), borderValue=(255,) * 3)
@@ -188,12 +163,12 @@ def _decode_and_cache_image(data, sha):
         oriented = ImageOps.exif_transpose(image).convert("RGB")
         oriented.thumbnail((3700, 3700))
         im = cv.cvtColor(np.asarray(oriented), cv.COLOR_RGB2BGR)
-    angle = grid_adapter.estimate_deskew_angle(im, max_angle=3.0)
+    angle = _hough_deskew_angle(im)
     deskewed = _warp_deskew(im, angle)
     _IMAGE_CACHE["sha"] = sha
     _IMAGE_CACHE["im"] = im
     _IMAGE_CACHE["deskewed"] = deskewed
-    _IMAGE_CACHE["angle"] = angle if abs(angle) > 0.025 else 0.0
+    _IMAGE_CACHE["angle"] = angle
     return im, deskewed, _IMAGE_CACHE["angle"]
 
 
@@ -277,15 +252,12 @@ def _parse_at_turn(core_mod, raw_im, deskewed_im, deskew_angle, target_turn, ski
             xs_c, bands_c = candidate[0], candidate[1]
         else:
             xs_c, bands_c = core_mod.grid(pic)
-        # If primary projection-variance deskew + grid failed, looks suboptimal, or the image is
-        # near-square with zero detected tilt (e.g. phone photo with large desk margins),
-        # cross-check with downscaled HoughLinesP deskew + adaptive grid.
-        raw_aspect = raw_im.shape[1] / max(1, raw_im.shape[0])
-        near_square_zero = abs(deskew_angle) <= 0.025 and 0.85 <= raw_aspect <= 1.15
+        # If standard deskew + grid failed or looks suboptimal on a landscape image,
+        # retry with border-immune projection-variance deskew + adaptive grid.
         if pic.shape[1] >= pic.shape[0] and (
-            grid_adapter.is_suspicious_grid(xs_c, bands_c, pic) or len(xs_c) - 1 < 20 or near_square_zero
+            grid_adapter.is_suspicious_grid(xs_c, bands_c, pic) or len(xs_c) - 1 < 20
         ):
-            alt_angle = _hough_deskew_angle_900(raw_im)
+            alt_angle = grid_adapter.estimate_deskew_angle(raw_im, max_angle=3.0)
             if abs(alt_angle - deskew_angle) > 0.20:
                 alt_im = _warp_deskew(raw_im, alt_angle)
                 alt_pic = np.ascontiguousarray(np.rot90(alt_im, -target_turn))
@@ -294,7 +266,7 @@ def _parse_at_turn(core_mod, raw_im, deskewed_im, deskew_angle, target_turn, ski
                     alt_xs, alt_bands = alt_cand[0], alt_cand[1]
                 else:
                     alt_xs, alt_bands = core_mod.grid(alt_pic)
-                if grid_adapter._grid_quality_rank(alt_xs, alt_bands, alt_pic) >= grid_adapter._grid_quality_rank(xs_c, bands_c, pic):
+                if grid_adapter._grid_quality_rank(alt_xs, alt_bands, alt_pic) > grid_adapter._grid_quality_rank(xs_c, bands_c, pic):
                     if metadata is not None:
                         metadata["deskew"] = alt_angle if abs(alt_angle) > 0.025 else 0.0
                     return alt_pic, target_turn, alt_xs, alt_bands

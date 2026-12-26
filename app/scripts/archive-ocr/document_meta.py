@@ -5,7 +5,6 @@ All geometry is measured on the same EXIF-normalized, deskewed, rotated image
 as the table OCR, so native decoder orientation cannot corrupt line checks.
 """
 import re
-from contextlib import contextmanager
 import cv2 as cv
 import numpy as np
 from collections import Counter
@@ -22,45 +21,16 @@ TITLE = re.compile(r'(?:事业单位|机关)?[^，。；:：\d]{0,18}(?:人员|�
 def norm(t):
     return re.sub(r'\s+','',str(t or '')).replace('（','(').replace('）',')')
 
-@contextmanager
-def _det_profile(engine, max_side_len=None, det_limit_type=None, det_limit_side_len=None):
-    text_det = getattr(engine, 'text_det', None)
-    orig_get_pre = getattr(text_det, 'get_preprocess', None) if text_det is not None else None
-    orig_max_side = getattr(engine, 'max_side_len', None)
-    if max_side_len is not None and orig_max_side is not None:
-        engine.max_side_len = int(max_side_len)
-    if orig_get_pre is not None and (det_limit_type is not None or det_limit_side_len is not None):
-        def _custom_get_pre(_max_wh):
-            sample_pre = orig_get_pre(_max_wh)
-            return type(sample_pre)(
-                int(det_limit_side_len if det_limit_side_len is not None else sample_pre.limit_side_len),
-                det_limit_type if det_limit_type is not None else sample_pre.limit_type,
-                sample_pre.mean,
-                sample_pre.std,
-            )
-        text_det.get_preprocess = _custom_get_pre
-    try:
-        yield
-    finally:
-        if orig_max_side is not None:
-            engine.max_side_len = orig_max_side
-        if orig_get_pre is not None:
-            text_det.get_preprocess = orig_get_pre
-
-def ocr_boxes(engine, im, x0=0, y0=0, max_width=2200, det_limit_type=None, det_limit_side_len=None, max_side_len=None):
+def ocr_boxes(engine, im, x0=0, y0=0, max_width=2200):
     if not im.size:return []
-    factor=min(1.0,max_width/im.shape[1])
+    factor=min(1,max_width/im.shape[1])
     pic=cv.resize(im,(max(1,round(im.shape[1]*factor)),max(1,round(im.shape[0]*factor)))) if factor<1 else im
     # Brighten dark phone-photo strips before RapidOCR so faint printed headings read cleanly.
     ch=pic[:,:,2] if pic.ndim==3 else pic
     p85=float(np.percentile(ch,85)) if ch.size else 255.0
     if 30.0<p85<180.0:
         pic=np.clip(pic.astype(np.float32)*(220.0/p85),0,255).astype(np.uint8)
-    with _det_profile(engine, max_side_len=max_side_len, det_limit_type=det_limit_type, det_limit_side_len=det_limit_side_len):
-        if hasattr(engine, 'use_cls'):
-            result,_=engine(pic, use_cls=False)
-        else:
-            result,_=engine(pic)
+    result,_=engine(pic)
     out=[]
     for box,text,conf in (result or []):
         if not text or not np.isfinite(conf):continue
@@ -892,49 +862,25 @@ def analyze_document(engine,im,xs,bands,rows,warnings,old_headings,allow_heavy_r
     h,w=im.shape[:2]
     first=min((a for a,b in bands),default=int(h*.25))
     pitch=max(10,int(np.median([b-a for a,b in bands]))) if bands else max(10,int(h*.035))
-    # Keep a small vertical margin below `first` to protect slightly curved/tilted phone-photo leaf headings
-    # while staying well above row-0 body text center (avoids wasting OCR on table body rows).
-    safe_margin=max(12,int(pitch*.25))
-    if bands and first>=int(h*.12):
-        top=min(h,first+safe_margin)
-    else:
-        top=min(h,max(int(h*.29),first+pitch))
-    # Preserve native DBNet min-side scaling on header strips so densely packed leaf headings
-    # stay cleanly separated across all device resolutions (from 1080p phone/WeChat photos to 3700px scans).
+    # Header top-right and centered title may extend beyond the first detected band;
+    # keep body tokens out of header mapping by the explicit band boundary.
+    top=min(h,max(int(h*.29),first+pitch))
     top_boxes=ocr_boxes(engine,im[:top],max_width=2200)
     end=max((b for a,b in bands),default=int(h*.78))
     foot=max(int(h*.64),min(int(h*.90),end+3))
-    has_top_signal=(not bands) or any(
-        ('花名册' in t or '审批表' in t or '单位' in t or '工资' in t or header_label(t))
-        for *_,t,c in top_boxes if c>=.65
-    )
-    # Footer only scans for standalone approvalDate (no dense adjacent columns): try fast max=1600 first,
-    # and fall back to native DBNet scaling if no approvalDate was detected.
-    footer_boxes=ocr_boxes(engine,im[foot:],y0=foot,max_width=1600,det_limit_type='max',det_limit_side_len=1600) if has_top_signal else []
+    footer_boxes=ocr_boxes(engine,im[foot:],y0=foot,max_width=1800)
     doc=extract_document(top_boxes,footer_boxes,w,h)
-    if has_top_signal and allow_heavy_retry and not doc.get('approvalDate') and im[foot:].size:
-        retry_footer=ocr_boxes(engine,im[foot:],y0=foot,max_width=1800)
-        if retry_footer:
-            footer_boxes=retry_footer
-            retry_doc_f=extract_document(top_boxes,footer_boxes,w,h)
-            if retry_doc_f.get('approvalDate'):
-                doc['approvalDate']=retry_doc_f['approvalDate']
     fields,verified=printed_headings(top_boxes,xs,first,old_headings) if bands else (old_headings,False)
     # Fast path: when title changeType and salary-block split are already resolved on pass 1,
-    # fill unambiguous identity gaps before spending time on retry and per-cell crops.
+    # fill unambiguous identity gaps before spending seconds on 4400px retry and per-cell crops.
     if bands and not verified and doc.get('changeType'):
         filled,all_filled=_try_fill_identity_gaps(fields,rows,doc.get('changeType',''),doc.get('backpayEndYm',''))
         if all_filled:
             fields,verified=filled,True
-    # Targeted retry on the actual header with native DBNet scaling, confined to the pre-body region.
+    # Targeted retry on the actual header at native resolution, confined to the pre-body region.
     if bands and not verified and first>30 and allow_heavy_retry:
         retry_boxes=ocr_boxes(engine,im[:first],max_width=4400)
-        if not footer_boxes and any(
-            ('花名册' in t or '审批表' in t or '单位' in t or '工资' in t or header_label(t))
-            for *_,t,c in retry_boxes if c>=.65
-        ):
-            footer_boxes=ocr_boxes(engine,im[foot:],y0=foot,max_width=1800)
-        if not doc.get('changeType') or not doc.get('approvalDate'):
+        if not doc.get('changeType'):
             retry_doc=extract_document(retry_boxes,footer_boxes,w,h)
             for k,v in retry_doc.items():
                 if k not in doc and v:doc[k]=v
@@ -960,9 +906,9 @@ def analyze_document(engine,im,xs,bands,rows,warnings,old_headings,allow_heavy_r
                 pad=max(2,int((r-l)*.04))
                 tile=im[y0:y1,l+pad:r-pad]
                 if not tile.size:continue
-                scale=max(2.0,min(4.0,160.0/max(1,tile.shape[0])))
+                scale=2
                 enlarged=cv.resize(tile,None,fx=scale,fy=scale,interpolation=cv.INTER_CUBIC)
-                observed=ocr_boxes(engine,enlarged,max_width=640,det_limit_type='max',det_limit_side_len=640)
+                observed=ocr_boxes(engine,enlarged,max_width=1600)
                 tokens=[(y,x,t,c) for x,y,rr,b,t,c in observed if c>=.82]
                 if not tokens:continue
                 label=header_label(''.join(t for y,x,t,c in sorted(tokens)))

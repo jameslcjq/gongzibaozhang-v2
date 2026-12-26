@@ -769,7 +769,6 @@ export async function runArchiveBatchOcr(
   let skippedCount = 0
   let failedCount = 0
   const unverifiedForSecondPass: Array<{ itemIndex: number; pageId: string; pageNo: number; rotation: 0 | 1 | 2 | 3 }> = []
-  let batchHasVerifiedPage = false
 
   try {
     const todoIndices: number[] = []
@@ -822,9 +821,7 @@ export async function runArchiveBatchOcr(
             unknownRowCount: res.unknownRowCount,
             message: `识别 ${res.rowCount} 行（${res.template}）`
           }
-          if (res.template.startsWith('grid-')) {
-            batchHasVerifiedPage = true
-          } else if (res.template.startsWith('unverified-') || res.template.startsWith('unknown-')) {
+          if (res.template.startsWith('unverified-') || res.template.startsWith('unknown-')) {
             const rot = res.rotation
             if (rot === 0 || rot === 1 || rot === 2 || rot === 3) {
               unverifiedForSecondPass.push({ itemIndex: idx, pageId: page.page_id, pageNo: page.page_no, rotation: rot })
@@ -847,23 +844,34 @@ export async function runArchiveBatchOcr(
 
     await Promise.all(Array.from({ length: concurrency }, () => workerLoop()))
 
-    // 双向同批次表头复用：直接基于库内已识别结果与网格元数据回捞表头（零重跑 OCR）。
-    if (!state.cancelled && batchHasVerifiedPage && unverifiedForSecondPass.length > 0) {
-      const verifiedMetas = loadBatchVerifiedPeerMetas(db, input.unitId, batchId)
-      for (const target of unverifiedForSecondPass) {
-        if (state.cancelled) break
-        const applied = tryApplyPeerVerifiedHeadingsInPlace(db, input.unitId, target.pageId, verifiedMetas, input.actor)
-        if (applied && applied.template.startsWith('grid-')) {
-          items[target.itemIndex] = {
-            pageId: target.pageId,
-            pageNo: target.pageNo,
-            status: 'succeeded',
-            template: applied.template,
-            rowCount: applied.rowCount,
-            unknownRowCount: applied.unknownRowCount,
-            message: `识别 ${applied.rowCount} 行（${applied.template}，已复用同批次已验证表头）`
+    // 双向同批次表头复用：按页号顺序迭代直至收敛，消除并发完成顺序对链式表头复用的影响（零重跑 OCR）。
+    if (!state.cancelled && unverifiedForSecondPass.length > 0) {
+      let remaining = [...unverifiedForSecondPass].sort((a, b) => a.pageNo - b.pageNo)
+      for (let pass = 0; pass < 4 && remaining.length > 0 && !state.cancelled; pass++) {
+        const verifiedMetas = loadBatchVerifiedPeerMetas(db, input.unitId, batchId)
+        if (!verifiedMetas.length) break
+        const nextRemaining: typeof remaining = []
+        let upgraded = false
+        for (const target of remaining) {
+          if (state.cancelled) break
+          const applied = tryApplyPeerVerifiedHeadingsInPlace(db, input.unitId, target.pageId, verifiedMetas, input.actor)
+          if (applied && applied.template.startsWith('grid-')) {
+            upgraded = true
+            items[target.itemIndex] = {
+              pageId: target.pageId,
+              pageNo: target.pageNo,
+              status: 'succeeded',
+              template: applied.template,
+              rowCount: applied.rowCount,
+              unknownRowCount: applied.unknownRowCount,
+              message: `识别 ${applied.rowCount} 行（${applied.template}，已复用同批次已验证表头）`
+            }
+          } else {
+            nextRemaining.push(target)
           }
         }
+        if (!upgraded) break
+        remaining = nextRemaining
       }
     }
 
