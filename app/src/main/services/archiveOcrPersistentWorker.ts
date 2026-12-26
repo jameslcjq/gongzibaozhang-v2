@@ -1,15 +1,44 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
+import { cpus, totalmem } from 'node:os'
 
 const MAX_FRAME = 2 * 1024 * 1024
 const IDLE_MS = 10 * 60_000
+const EXTRA_SLOT_IDLE_MS = 2 * 60_000
 const MAX_QUEUE = 4
+const GiB = 1024 * 1024 * 1024
+
+export function resolveArchiveOcrPoolSize(): number {
+  const raw = String(process.env.PAYROLL_ARCHIVE_OCR_WORKERS ?? '').trim()
+  if (/^\d+$/.test(raw)) {
+    const val = Number(raw)
+    if (val >= 1 && val <= 4) return val
+  }
+  const coreCount = Math.max(1, cpus().length)
+  const memBytes = totalmem()
+  if (memBytes < 8 * GiB || coreCount < 4) return 1
+  if (coreCount >= 8 && memBytes >= 12 * GiB) return 3
+  return 2
+}
+
+export function resolveArchiveOcrWorkerThreads(poolSize: number): number {
+  const raw = String(process.env.PAYROLL_ARCHIVE_OCR_THREADS ?? '').trim()
+  if (/^\d+$/.test(raw)) {
+    const val = Number(raw)
+    if (val >= 1 && val <= 8) return val
+  }
+  const coreCount = Math.max(2, cpus().length)
+  const budget = poolSize <= 1 ? Math.min(4, Math.max(2, Math.floor(coreCount / 2))) : Math.min(6, coreCount)
+  return Math.max(2, Math.floor(budget / Math.max(1, poolSize)))
+}
 
 type Request<T> = {
   job: string
   requestId: string
   bytes: Buffer
   turn?: 0 | 1 | 2 | 3
+  skipNoGridFallback?: boolean
+  fastOrientationProbe?: boolean
   timeoutMs: number
   signal?: AbortSignal
   validate: (value: unknown) => T
@@ -33,11 +62,25 @@ export class ArchiveOcrPersistentWorker<T> {
   private queue: Request<T>[] = []
   private idleTimer: ReturnType<typeof setTimeout> | undefined
   private closed = false
+  private readonly idleMs: number
+  private readonly env?: NodeJS.ProcessEnv
 
-  constructor(private command: string, private args: string[], private engine: string) {}
+  constructor(
+    private command: string,
+    private args: string[],
+    private engine: string,
+    options?: { idleMs?: number; env?: NodeJS.ProcessEnv }
+  ) {
+    this.idleMs = options?.idleMs ?? IDLE_MS
+    this.env = options?.env
+  }
+
+  get inFlightCount(): number {
+    return (this.active ? 1 : 0) + this.queue.length
+  }
 
   invoke(input: {
-    job: string; bytes: Buffer; turn?: 0 | 1 | 2 | 3; timeoutMs: number;
+    job: string; bytes: Buffer; turn?: 0 | 1 | 2 | 3; skipNoGridFallback?: boolean; fastOrientationProbe?: boolean; timeoutMs: number;
     signal?: AbortSignal; validate: (value: unknown) => T
   }): Promise<T> {
     if (this.closed) return Promise.reject(new Error('离线 OCR 常驻进程已关闭'))
@@ -79,7 +122,7 @@ export class ArchiveOcrPersistentWorker<T> {
     const next = this.queue.shift()
     if (!next) {
       if (this.child) {
-        this.idleTimer = setTimeout(() => this.dropChild(), IDLE_MS)
+        this.idleTimer = setTimeout(() => this.dropChild(), this.idleMs)
         this.idleTimer.unref()
       }
       return
@@ -92,7 +135,11 @@ export class ArchiveOcrPersistentWorker<T> {
   }
 
   private startChild() {
-    const child = spawn(this.command, this.args, { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] })
+    const child = spawn(this.command, this.args, {
+      windowsHide: true,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      ...(this.env ? { env: this.env } : {})
+    })
     this.child = child
     this.buffer = Buffer.alloc(0)
     this.ready = false
@@ -160,7 +207,15 @@ export class ArchiveOcrPersistentWorker<T> {
     if (!request || !this.child || request.sent) return
     request.sent = true
     try {
-      const message = JSON.stringify({ job: request.job, requestId: request.requestId, turn: request.turn ?? null, image: request.bytes.toString('base64') }) + '\n'
+      const payload: Record<string, unknown> = {
+        job: request.job,
+        requestId: request.requestId,
+        turn: request.turn ?? null,
+        image: request.bytes.toString('base64')
+      }
+      if (request.skipNoGridFallback) payload.skipNoGridFallback = true
+      if (request.fastOrientationProbe) payload.fastOrientationProbe = true
+      const message = JSON.stringify(payload) + '\n'
       this.child.stdin.write(message)
     } catch { this.failChild('离线 OCR 输入传输中断') }
   }
@@ -197,5 +252,77 @@ export class ArchiveOcrPersistentWorker<T> {
       this.cleanup(request)
       request.reject(new Error('离线 OCR 常驻进程已关闭'))
     }
+  }
+}
+
+/**
+ * Bounded pool of independent serial persistent workers.
+ * Only slot 0 stays warm for 10 min; extra slots spawn lazily under concurrency
+ * and recycle after 2 min idle. A failure or cancellation on one slot never
+ * disturbs jobs running on other slots.
+ */
+export class ArchiveOcrPersistentWorkerPool<T> {
+  private slots: ArchiveOcrPersistentWorker<T>[] = []
+  private closed = false
+  private readonly poolSize: number
+  private readonly workerThreads: number
+
+  constructor(
+    private command: string,
+    private args: string[],
+    private engine: string,
+    options?: { poolSize?: number; workerThreads?: number }
+  ) {
+    this.poolSize = Math.max(1, Math.min(4, options?.poolSize ?? resolveArchiveOcrPoolSize()))
+    this.workerThreads = options?.workerThreads ?? resolveArchiveOcrWorkerThreads(this.poolSize)
+  }
+
+  get maxConcurrency(): number {
+    return this.poolSize
+  }
+
+  get activeSlotCount(): number {
+    return this.slots.length
+  }
+
+  invoke(input: {
+    job: string
+    bytes: Buffer
+    turn?: 0 | 1 | 2 | 3
+    skipNoGridFallback?: boolean
+    fastOrientationProbe?: boolean
+    timeoutMs: number
+    signal?: AbortSignal
+    validate: (value: unknown) => T
+  }): Promise<T> {
+    if (this.closed) return Promise.reject(new Error('离线 OCR 常驻进程池已关闭'))
+    if (input.signal?.aborted) return Promise.reject(new Error('离线 OCR 识别已取消'))
+    const totalPending = this.slots.reduce((sum, s) => sum + s.inFlightCount, 0)
+    if (totalPending >= this.poolSize * MAX_QUEUE) {
+      return Promise.reject(new Error('离线 OCR 队列已满，请稍后重试'))
+    }
+
+    let target = this.slots.find((s) => s.inFlightCount === 0)
+    if (!target && this.slots.length < this.poolSize) {
+      const slotIndex = this.slots.length
+      target = new ArchiveOcrPersistentWorker<T>(this.command, this.args, this.engine, {
+        idleMs: slotIndex === 0 ? IDLE_MS : EXTRA_SLOT_IDLE_MS,
+        env: {
+          ...process.env,
+          PAYROLL_ARCHIVE_OCR_THREADS: String(this.workerThreads)
+        }
+      })
+      this.slots.push(target)
+    }
+    if (!target) {
+      target = this.slots.reduce((best, cur) => (cur.inFlightCount < best.inFlightCount ? cur : best))
+    }
+    return target.invoke(input)
+  }
+
+  close() {
+    this.closed = true
+    for (const slot of this.slots) slot.close()
+    this.slots = []
   }
 }

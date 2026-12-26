@@ -74,7 +74,7 @@ function findNode(root: HostNode, match: (n: HostNode) => boolean): HostNode | u
   }
 }
 
-function compileArchivePage(): Component {
+function compileArchivePage(confirm = vi.fn()): Component {
   const filePath = resolve(import.meta.dirname, '../../src/renderer/src/components/ArchivePage.vue')
   const source = readFileSync(filePath, 'utf8')
   const { descriptor } = parse(source, { filename: filePath })
@@ -90,7 +90,7 @@ function compileArchivePage(): Component {
     if (id === 'element-plus') {
       return {
         ElMessage: { error: vi.fn(), warning: vi.fn(), success: vi.fn(), info: vi.fn() },
-        ElMessageBox: { confirm: vi.fn(), alert: vi.fn() }
+        ElMessageBox: { confirm, alert: vi.fn() }
       }
     }
     throw new Error(`Unexpected import in ArchivePage.vue: ${id}`)
@@ -656,7 +656,12 @@ describe('ArchivePage.vue 挂载防白屏回归', () => {
       runId: 'run3',
       note: '未匹配到教师'
     }
-    let remaining = [issueSuggest, issueVoid, issueSkip]
+    const confirm = vi.fn()
+    let remaining = [
+      issueSuggest, issueVoid, issueSkip,
+      { ...issueSkip, kind: 'suspected_void', rowId: 'r4', rowIndex: 1, name: '赵六' },
+      { ...issueSkip, kind: 'suspected_void', rowId: 'r5', rowIndex: 2, name: '钱七' }
+    ]
     const setRowLocalOnly = vi.fn(async ({ rowId }: { pageId: string; rowId: string; localOnly: boolean }) => {
       remaining = remaining.filter((x) => x.rowId !== rowId)
       return { ok: true }
@@ -700,7 +705,7 @@ describe('ArchivePage.vue 挂载防白屏回归', () => {
     })
 
     const root = makeNode('root')
-    const app = renderer.createApp(compileArchivePage(), {
+    const app = renderer.createApp(compileArchivePage(confirm), {
       active: true,
       permissions: ['archive.view', 'archive.review']
     })
@@ -721,13 +726,28 @@ describe('ArchivePage.vue 挂载防白屏回归', () => {
       await vi.waitFor(() => expect(findNode(root, (n) => Boolean(n.props.onSelectionChange))).toBeDefined())
 
       const text = collectText(root)
-      expect(text).toContain('1 全部待核')
-      expect(text).toContain('1 工资核验')
+      expect(text).toContain('3 全部待核')
+      expect(text).toContain('3 工资核验')
       expect(text).toContain('2 人员待核')
       expect(text).toContain('0 弃用档案')
       expect(text).toContain('一键采纳历史错名（1）')
 
-      await click('1 工资核验')
+      await click('3 工资核验')
+      const groupedTable = findNode(root, (n) => Boolean(n.props.onSelectionChange))!
+      const selected = (groupedTable.props.data as Array<{ pageId: string }>).filter(r => r.pageId === 'p3')
+      ;(groupedTable.props.onSelectionChange as (selected: unknown[]) => void)(selected)
+      await Vue.nextTick()
+      confirm.mockRejectedValueOnce('cancel')
+      await click('批量跳过划掉（2）')
+      expect(confirm).toHaveBeenCalledWith(expect.stringContaining('2 条疑似划掉记录'), '批量跳过疑似划掉记录', expect.anything())
+      expect(setRowLocalOnly).not.toHaveBeenCalled()
+      await click('批量跳过划掉（2）')
+      await vi.waitFor(() => expect(collectText(root)).toContain('1 工资核验'))
+      expect(setRowLocalOnly.mock.calls.map(([item]) => item)).toEqual([
+        { pageId: 'p3', rowId: 'r4', localOnly: true },
+        { pageId: 'p3', rowId: 'r5', localOnly: true }
+      ])
+      expect(dismissSuspectedVoid).not.toHaveBeenCalled()
       const blockingTable = findNode(root, (n) => Boolean(n.props.onSelectionChange))!
       expect((blockingTable.props.data as Array<{ rowId: string }>).map((r) => r.rowId)).toEqual(['r2'])
       ;(blockingTable.props.onSelectionChange as (selected: unknown[]) => void)(blockingTable.props.data as unknown[])

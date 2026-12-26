@@ -9,6 +9,7 @@ const electronTests = [
   'tests/unit/archiveStorageAndBackup.test.ts',
   'tests/unit/archiveServiceWorkflow.test.ts',
   'tests/unit/archiveOcrAndHistoryMatch.test.ts',
+  'tests/unit/archiveOcrSpeed.test.ts',
   'tests/unit/archiveAutoPipeline.test.ts',
   'tests/unit/archivePayrollBridge.test.ts',
   'tests/unit/archiveHubSyncService.test.ts',

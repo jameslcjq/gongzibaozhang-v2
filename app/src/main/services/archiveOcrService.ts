@@ -12,11 +12,11 @@ import type {
   ArchiveRowKind
 } from '../../shared/archiveTypes'
 import { ARCHIVE_MAX_ORIGINAL_BYTES, readArchiveOriginal } from './archiveStorage'
-import { recordArchiveOcrRun,saveArchiveReviewRevision,getArchivePageDetail,getArchiveUnitStandardName } from './archiveService'
+import { recordArchiveOcrRun,saveArchiveReviewRevision,getArchivePageDetail,getArchiveUnitStandardName,exifOrientation } from './archiveService'
 import { calibrateArchiveSalaryRow } from '../../shared/officialSalaryStandards'
 import { checkArchiveArithmetic } from '../../shared/archiveArithmetic'
 import { detectSuspectedVoidRowIndices } from './archiveStrikethrough'
-import { ArchiveOcrPersistentWorker } from './archiveOcrPersistentWorker'
+import { ArchiveOcrPersistentWorkerPool, resolveArchiveOcrPoolSize } from './archiveOcrPersistentWorker'
 
 export const ARCHIVE_OCR_EXPECTED_ENGINE_SHA256 =
   '041cda8e4f2c40179aa47b48038473a0aca2d8a76a82afad7c5092ceb72fe083'
@@ -44,6 +44,8 @@ export type ArchiveOcrWorkerPayload = {
   templateVerified?: boolean
   suspectedVoidIndices?: number[]
   mergedNameLinks?: Array<{rowIndex:number;nameRowIndex:number}>
+  skippedNoGrid?: boolean
+  fastRejectedOrientation?: boolean
 }
 
 export type ArchiveOcrRuntimeConfig = {
@@ -57,8 +59,16 @@ export type ArchiveOcrRuntimeConfig = {
   persistentProtocol?: boolean
 }
 
-const activeOcrJobs = new Map<string, { controller: AbortController; child?: ChildProcess }>()
-const activeBatchCancels = new Map<string, { cancelled: boolean; currentJobId?: string }>()
+const activeOcrJobs = new Map<string, {
+  controller: AbortController
+  child?: ChildProcess
+  db: Database
+  unitId: string
+  batchId: string
+  pageId: string
+  headingsReady: Promise<void>
+}>()
+const activeBatchCancels = new Map<string, { cancelled: boolean; currentJobIds: Set<string> }>()
 
 function isStringArray(value: unknown): value is string[] {
   return Array.isArray(value) && value.every((item) => typeof item === 'string' && item.length <= 4096)
@@ -144,6 +154,8 @@ export function validateArchiveOcrPayload(
      !r.suspectedVoidIndices.every(i=>Number.isInteger(i)&&i>=0&&i<(rows as unknown[]).length)))throw new Error('划掉行标志无效')
   if(r.mergedNameLinks!==undefined&&(!Array.isArray(r.mergedNameLinks)||
     r.mergedNameLinks.some(l=>!l||!Number.isInteger(l.rowIndex)||!Number.isInteger(l.nameRowIndex)||l.rowIndex<0||l.nameRowIndex<=l.rowIndex||l.nameRowIndex>=(rows as unknown[]).length)))throw new Error('合并姓名行位置无效')
+  if(r.skippedNoGrid!==undefined&&typeof r.skippedNoGrid!=='boolean')throw new Error('无网格快筛标志无效')
+  if(r.fastRejectedOrientation!==undefined&&typeof r.fastRejectedOrientation!=='boolean')throw new Error('方向快筛标志无效')
   return r as unknown as ArchiveOcrWorkerPayload
 }
 
@@ -167,7 +179,7 @@ function supportsPackagedPersistentProtocol(exe: string): boolean {
   } catch { return false }
 }
 
-const persistentWorkers = new Map<string, ArchiveOcrPersistentWorker<ArchiveOcrWorkerPayload>>()
+const persistentWorkers = new Map<string, ArchiveOcrPersistentWorkerPool<ArchiveOcrWorkerPayload>>()
 
 let sessionEpoch = 0
 export function archiveOcrEpoch() { return sessionEpoch }
@@ -181,15 +193,16 @@ export function closeArchiveOcrPersistentWorkers(): void {
   for (const id of activeOcrJobs.keys()) cancelArchiveOcrJob(id)
 }
 
-function getPersistentWorker(command: string, runtime: ArchiveOcrRuntimeConfig): ArchiveOcrPersistentWorker<ArchiveOcrWorkerPayload> {
+function getPersistentWorker(command: string, runtime: ArchiveOcrRuntimeConfig): ArchiveOcrPersistentWorkerPool<ArchiveOcrWorkerPayload> {
   const args = runtime.executablePath ? ['--serve'] : ['-I', '-B', runtime.workerPath ?? '', '--serve']
   const engine = runtime.expectedEngineSha256 ?? ARCHIVE_OCR_EXPECTED_ENGINE_SHA256
-  const key = JSON.stringify([command, args, engine])
+  const poolSize = resolveArchiveOcrPoolSize()
+  const key = JSON.stringify([command, args, engine, poolSize])
   let worker = persistentWorkers.get(key)
   if (!worker) {
     // Normally there is one configured runtime. An override must not cancel
     // another unit test or an already-running job using the previous runtime.
-    worker = new ArchiveOcrPersistentWorker(command, args, engine)
+    worker = new ArchiveOcrPersistentWorkerPool(command, args, engine, { poolSize })
     persistentWorkers.set(key, worker)
   }
   return worker
@@ -338,6 +351,8 @@ export function invokeArchiveOcrWorker(
     jobId: string
     runtime: ArchiveOcrRuntimeConfig
     forcedTurn?: 0 | 1 | 2 | 3
+    skipNoGridFallback?: boolean
+    fastOrientationProbe?: boolean
     timeoutMs?: number
     signal?: AbortSignal
   }
@@ -361,7 +376,13 @@ export function invokeArchiveOcrWorker(
 
   if (options.runtime.persistentProtocol) {
     return getPersistentWorker(spawnCmd, options.runtime).invoke({
-      job: options.jobId, bytes, turn: options.forcedTurn, timeoutMs, signal: options.signal,
+      job: options.jobId,
+      bytes,
+      turn: options.forcedTurn,
+      skipNoGridFallback: options.skipNoGridFallback,
+      fastOrientationProbe: options.fastOrientationProbe,
+      timeoutMs,
+      signal: options.signal,
       validate: raw => {
         const page = validateArchiveOcrPayload(raw, options.jobId, expectedSha,
           options.runtime.expectedEngineSha256 ?? ARCHIVE_OCR_EXPECTED_ENGINE_SHA256)
@@ -384,7 +405,11 @@ export function invokeArchiveOcrWorker(
       fn()
     }
 
-    const turnArgs = options.forcedTurn !== undefined ? [`--turn=${options.forcedTurn}`] : []
+    const turnArgs = [
+      ...(options.forcedTurn !== undefined ? [`--turn=${options.forcedTurn}`] : []),
+      ...(options.skipNoGridFallback ? ['--skip-no-grid'] : []),
+      ...(options.fastOrientationProbe ? ['--fast-probe'] : [])
+    ]
     const spawnArgs = options.runtime.executablePath
       ? [options.jobId, ...turnArgs]
       : ['-I', '-B', options.runtime.workerPath ?? '', options.jobId, ...turnArgs]
@@ -577,37 +602,104 @@ export function archiveOrientationEvidence(page: ArchiveOcrWorkerPayload): {
   return best
 }
 
+/** 轻量解析 JPEG SOF / PNG IHDR 像素尺寸（无需解码整图，耗时 < 0.1 ms）。 */
+export function readImageDimensions(bytes: Buffer): { width: number; height: number } | null {
+  if (!Buffer.isBuffer(bytes) || bytes.length < 24) return null
+  // PNG IHDR
+  if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
+    if (bytes.toString('ascii', 12, 16) !== 'IHDR') return null
+    const width = bytes.readUInt32BE(16)
+    const height = bytes.readUInt32BE(20)
+    return width > 0 && height > 0 ? { width, height } : null
+  }
+  // JPEG SOF0 / SOF1 / SOF2
+  if (bytes[0] === 0xff && bytes[1] === 0xd8) {
+    let p = 2
+    while (p + 4 <= bytes.length && bytes[p] === 0xff) {
+      while (p < bytes.length && bytes[p] === 0xff) p++
+      if (p >= bytes.length) break
+      const marker = bytes[p++]
+      if (marker === 0xd8 || marker === 0xd9 || (marker >= 0xd0 && marker <= 0xd7)) continue
+      if (p + 2 > bytes.length) break
+      const length = bytes.readUInt16BE(p)
+      if (length < 2 || p + length > bytes.length) break
+      if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2) {
+        if (length >= 7) {
+          const height = bytes.readUInt16BE(p + 3)
+          const width = bytes.readUInt16BE(p + 5)
+          if (width > 0 && height > 0) return { width, height }
+        }
+        break
+      }
+      if (marker === 0xda) break
+      p += length
+    }
+  }
+  return null
+}
+
+/** 按 EXIF 旋正后的宽高比决定方向探测顺序：横图先试 0/2，竖图先试 1/3。 */
+export function getPreferredOcrTurns(bytes: Buffer): readonly Turn[] {
+  const dims = readImageDimensions(bytes)
+  if (!dims) return [0, 1, 2, 3]
+  const exif = exifOrientation(bytes)
+  const swap = exif >= 5 && exif <= 8
+  const w = swap ? dims.height : dims.width
+  const h = swap ? dims.width : dims.height
+  return h > w ? [1, 3, 0, 2] : [0, 2, 1, 3]
+}
+
 export async function recognizeArchiveOrientation(
   recognize: (turn: Turn) => Promise<ArchiveOcrWorkerPayload>,
   forcedTurn?: Turn,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  preferredTurns?: readonly Turn[],
+  retry?: (turn: Turn) => Promise<ArchiveOcrWorkerPayload>
 ) {
-  const turns: readonly Turn[] = forcedTurn === undefined ? [0,1,2,3] : [forcedTurn]
+  const turns: readonly Turn[] = forcedTurn === undefined ? (preferredTurns?.length ? preferredTurns : [0,1,2,3]) : [forcedTurn]
   let best: ArchiveOcrWorkerPayload | undefined
   let bestScore=-1
   let lastError=''
-  const accepted:Array<{page:ArchiveOcrWorkerPayload;score:number;decisive:boolean}>=[]
-  for(const turn of turns){
+  const accepted: Array<{ page: ArchiveOcrWorkerPayload; score: number }> = []
+  const rejected = new Set<Turn>()
+  let firstNoGrid: Turn | undefined
+  // 两轮共用候选集，补跑不能单独决定方向，也不能掩盖首轮的冲突。
+  const evaluate = async (turn: Turn, run: typeof recognize, probing: boolean) => {
     if(signal?.aborted)throw new Error('离线 OCR 识别已取消')
     try{
-      let page=await recognize(turn)
+      let page=await run(turn)
       if(signal?.aborted)throw new Error('离线 OCR 识别已取消')
       if(page.turn!==turn)throw new Error('识别引擎返回的方向与指定方向不一致')
+      if (page.fastRejectedOrientation || page.skippedNoGrid) {
+        if (page.fastRejectedOrientation) rejected.add(turn)
+        else firstNoGrid ??= turn
+        return
+      }
       const evidence=archiveOrientationEvidence(page)
       // A trustworthy orientation is not evidence that the salary columns are verified.
       if((page.templateVerified===true&&!evidence.headerAgreement)||(page.templateVerified!==true&&page.warnings.some(w=>w.includes('未知版式'))))page={...page,templateVerified:false,mergedNameLinks:[]}
       if(evidence.score>bestScore){best=page;bestScore=evidence.score}
-      if(!evidence.accepted)continue
+      if(!evidence.accepted)return
       if(forcedTurn!==undefined)return {accepted:true as const,page}
       // Strong independent evidence may stop the costly OCR search only if no other
       // acceptable direction has already been observed; weaker candidates require comparison.
-      if(evidence.decisive&&accepted.length===0)return {accepted:true as const,page}
-      accepted.push({page,score:evidence.score,decisive:evidence.decisive})
+      if(probing && evidence.decisive && !accepted.length && !rejected.size)return {accepted:true as const,page}
+      accepted.push({ page, score: evidence.score })
     }catch(error){
       if(signal?.aborted)throw new Error('离线 OCR 识别已取消')
       lastError=error instanceof Error?error.message:String(error)
     }
   }
+  for (const turn of turns) {
+    const result = await evaluate(turn, recognize, true)
+    if (result) return result
+  }
+  if (forcedTurn === undefined && retry) {
+    for (const turn of rejected) await evaluate(turn, retry, false)
+    // 全无网格时只做一次全文识别。快筛占位行不能作为人工复核内容。
+    if (!best && firstNoGrid !== undefined) await evaluate(firstNoGrid, retry, false)
+  }
+  if (signal?.aborted) throw new Error('离线 OCR 识别已取消')
   accepted.sort((a,b)=>b.score-a.score)
   if(accepted.length){
     if(accepted.length===1||accepted[1].score<accepted[0].score*.8)return {accepted:true as const,page:accepted[0].page}
@@ -634,11 +726,11 @@ export function cancelArchiveBatchOcr(batchId: string): boolean {
   const entry = activeBatchCancels.get(batchId)
   if (!entry) return false
   entry.cancelled = true
-  if (entry.currentJobId) cancelArchiveOcrJob(entry.currentJobId)
+  for (const jid of [...entry.currentJobIds]) cancelArchiveOcrJob(jid)
   return true
 }
 
-/** 顺序排队对整个批次执行离线 OCR（单进程串行防内存打满，支持随时中止）。 */
+/** 受控并发执行整个批次离线 OCR（多进程并行计算、主线程串行提交 SQLite，支持随时中止）。 */
 export async function runArchiveBatchOcr(
   db: Database,
   originalsRoot: string,
@@ -669,10 +761,10 @@ export async function runArchiveBatchOcr(
     )
     .all(input.unitId, batchId)
 
-  const state: { cancelled: boolean; currentJobId?: string } = { cancelled: false }
+  const state: { cancelled: boolean; currentJobIds: Set<string> } = { cancelled: false, currentJobIds: new Set() }
   activeBatchCancels.set(batchId, state)
 
-  const items: ArchiveBatchOcrPageItem[] = []
+  const items: ArchiveBatchOcrPageItem[] = new Array(pages.length)
   let succeededCount = 0
   let skippedCount = 0
   let failedCount = 0
@@ -680,105 +772,97 @@ export async function runArchiveBatchOcr(
   let batchHasVerifiedPage = false
 
   try {
-    for (const page of pages) {
-      if (state.cancelled) {
-        items.push({ pageId: page.page_id, pageNo: page.page_no, status: 'cancelled', message: '已中止批量识别' })
-        continue
-      }
+    const todoIndices: number[] = []
+    for (let i = 0; i < pages.length; i++) {
+      const page = pages[i]
       if (input.onlyUnprocessed !== false && page.run_count > 0) {
         skippedCount += 1
-        items.push({ pageId: page.page_id, pageNo: page.page_no, status: 'skipped', message: '已有识别记录，已跳过' })
-        continue
-      }
-      try {
-        const res = await runArchivePageOcr(db, originalsRoot, {
-          unitId: input.unitId,
-          pageId: page.page_id,
-          actor: input.actor,
-          timeoutMs: input.timeoutMs,
-          forbiddenRoots: input.forbiddenRoots,
-          runtimeOverride: input.runtimeOverride,
-          onJobCreated: (jid) => {
-            state.currentJobId = jid
-          }
-        })
-        succeededCount += 1
-        const itemIndex = items.length
-        items.push({
-          pageId: page.page_id,
-          pageNo: page.page_no,
-          status: 'succeeded',
-          template: res.template,
-          rowCount: res.rowCount,
-          unknownRowCount: res.unknownRowCount,
-          message: `识别 ${res.rowCount} 行（${res.template}）`
-        })
-        if (res.template.startsWith('grid-')) {
-          batchHasVerifiedPage = true
-        } else if (res.template.startsWith('unverified-') || res.template.startsWith('unknown-')) {
-          const rot = res.rotation
-          if (rot === 0 || rot === 1 || rot === 2 || rot === 3) {
-            unverifiedForSecondPass.push({ itemIndex, pageId: page.page_id, pageNo: page.page_no, rotation: rot })
-          }
-        }
-      } catch (error) {
-        const msg = error instanceof Error ? error.message : String(error)
-        if (state.cancelled || /取消/.test(msg)) {
-          state.cancelled = true
-          items.push({ pageId: page.page_id, pageNo: page.page_no, status: 'cancelled', message: msg })
-        } else {
-          failedCount += 1
-          items.push({ pageId: page.page_id, pageNo: page.page_no, status: 'failed', message: msg })
-        }
-      } finally {
-        state.currentJobId = undefined
+        items[i] = { pageId: page.page_id, pageNo: page.page_no, status: 'skipped', message: '已有识别记录，已跳过' }
+      } else {
+        todoIndices.push(i)
       }
     }
 
-    // 双向同批次表头复用：仅对批内确实存在元数据与网格匹配的已验证 peer 的未验证页，用已确定方向快速复核一次。
-    if (!state.cancelled && batchHasVerifiedPage && unverifiedForSecondPass.length > 0) {
-      const verifiedMetas: Array<NonNullable<ReturnType<typeof getArchivePageDetail>['layoutMeta']>> = []
-      const batchPages = db
-        .prepare<[string, string], { page_id: string }>('SELECT page_id FROM archive_pages WHERE unit_id = ? AND batch_id = ?')
-        .all(input.unitId, batchId)
-      for (const bp of batchPages) {
-        const meta = getArchivePageDetail(db, input.unitId, bp.page_id).layoutMeta
-        if (meta?.templateVerified === true && meta.document?.changeType && meta.xs.length > 1) {
-          verifiedMetas.push(meta)
+    const runtime = resolveArchiveOcrRuntime(input.runtimeOverride)
+    const concurrency = runtime?.persistentProtocol ? Math.min(resolveArchiveOcrPoolSize(), Math.max(1, todoIndices.length)) : 1
+    let cursor = 0
+
+    const workerLoop = async () => {
+      for (;;) {
+        const slot = cursor++
+        if (slot >= todoIndices.length) return
+        const idx = todoIndices[slot]
+        const page = pages[idx]
+        if (state.cancelled) {
+          items[idx] = { pageId: page.page_id, pageNo: page.page_no, status: 'cancelled', message: '已中止批量识别' }
+          continue
         }
-      }
-      for (const target of unverifiedForSecondPass) {
-        if (state.cancelled) break
-        const targetMeta = getArchivePageDetail(db, input.unitId, target.pageId).layoutMeta
-        if (!targetMeta || !verifiedMetas.some((pm) => canPeerMetaVerifyTarget(targetMeta, pm))) continue
+        let jobId: string | undefined
         try {
-          const retried = await runArchivePageOcr(db, originalsRoot, {
+          const res = await runArchivePageOcr(db, originalsRoot, {
             unitId: input.unitId,
-            pageId: target.pageId,
+            pageId: page.page_id,
             actor: input.actor,
-            forcedTurn: target.rotation,
             timeoutMs: input.timeoutMs,
             forbiddenRoots: input.forbiddenRoots,
             runtimeOverride: input.runtimeOverride,
             onJobCreated: (jid) => {
-              state.currentJobId = jid
+              jobId = jid
+              state.currentJobIds.add(jid)
+              input.onJobCreated?.(jid)
             }
           })
-          if (retried.template.startsWith('grid-')) {
-            items[target.itemIndex] = {
-              pageId: target.pageId,
-              pageNo: target.pageNo,
-              status: 'succeeded',
-              template: retried.template,
-              rowCount: retried.rowCount,
-              unknownRowCount: retried.unknownRowCount,
-              message: `识别 ${retried.rowCount} 行（${retried.template}，已复用同批次已验证表头）`
+          succeededCount += 1
+          items[idx] = {
+            pageId: page.page_id,
+            pageNo: page.page_no,
+            status: 'succeeded',
+            template: res.template,
+            rowCount: res.rowCount,
+            unknownRowCount: res.unknownRowCount,
+            message: `识别 ${res.rowCount} 行（${res.template}）`
+          }
+          if (res.template.startsWith('grid-')) {
+            batchHasVerifiedPage = true
+          } else if (res.template.startsWith('unverified-') || res.template.startsWith('unknown-')) {
+            const rot = res.rotation
+            if (rot === 0 || rot === 1 || rot === 2 || rot === 3) {
+              unverifiedForSecondPass.push({ itemIndex: idx, pageId: page.page_id, pageNo: page.page_no, rotation: rot })
             }
           }
-        } catch {
-          // 复核失败不影响首轮已落库结果
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : String(error)
+          if (state.cancelled || /取消/.test(msg)) {
+            state.cancelled = true
+            items[idx] = { pageId: page.page_id, pageNo: page.page_no, status: 'cancelled', message: msg }
+          } else {
+            failedCount += 1
+            items[idx] = { pageId: page.page_id, pageNo: page.page_no, status: 'failed', message: msg }
+          }
         } finally {
-          state.currentJobId = undefined
+          if (jobId) state.currentJobIds.delete(jobId)
+        }
+      }
+    }
+
+    await Promise.all(Array.from({ length: concurrency }, () => workerLoop()))
+
+    // 双向同批次表头复用：直接基于库内已识别结果与网格元数据回捞表头（零重跑 OCR）。
+    if (!state.cancelled && batchHasVerifiedPage && unverifiedForSecondPass.length > 0) {
+      const verifiedMetas = loadBatchVerifiedPeerMetas(db, input.unitId, batchId)
+      for (const target of unverifiedForSecondPass) {
+        if (state.cancelled) break
+        const applied = tryApplyPeerVerifiedHeadingsInPlace(db, input.unitId, target.pageId, verifiedMetas, input.actor)
+        if (applied && applied.template.startsWith('grid-')) {
+          items[target.itemIndex] = {
+            pageId: target.pageId,
+            pageNo: target.pageNo,
+            status: 'succeeded',
+            template: applied.template,
+            rowCount: applied.rowCount,
+            unknownRowCount: applied.unknownRowCount,
+            message: `识别 ${applied.rowCount} 行（${applied.template}，已复用同批次已验证表头）`
+          }
         }
       }
     }
@@ -839,6 +923,7 @@ function applyVerifiedPeerHeadings(
   if(page.templateVerified===true||peer.templateVerified!==true)return page
   const a=peer.document,b=page.document
   if(!a?.title||!a.changeType)return page
+  if (a.unitName && b?.unitName && a.unitName.trim() !== b.unitName.trim()) return page
   const titleA=cleanDocTitle(a.title)
   const titleB=cleanDocTitle(b?.title)
   const croppedTitleMode=!requireAdjacentPageNumber&&!titleB&&!b?.changeType
@@ -911,8 +996,6 @@ export function reuseBatchVerifiedHeadings(page: ArchiveOcrWorkerPayload, peer: 
   return applyVerifiedPeerHeadings(page, peer, false)
 }
 
-const attemptedPeerReverifyKeys = new Set<string>()
-
 function canPeerMetaVerifyTarget(
   targetMeta: NonNullable<ReturnType<typeof getArchivePageDetail>['layoutMeta']>,
   peerMeta: NonNullable<ReturnType<typeof getArchivePageDetail>['layoutMeta']>
@@ -960,10 +1043,262 @@ function canPeerMetaVerifyTarget(
   return true
 }
 
-/** 当自动采集中新页面通过表头验证时，仅回捞同批次中元数据与网格确实匹配、且尚未回捞过的未验证页面（每页最多回捞 1 次，杜绝 O(N^2) 重复 OCR）。 */
+type BatchPeerMeta = { pageId: string; pageNo: number; meta: NonNullable<ReturnType<typeof getArchivePageDetail>['layoutMeta']> }
+
+/** 单条 SQL 批量拉取同批次所有已验证页面的 layoutMeta，消除 O(N^2) getArchivePageDetail 循环查询。 */
+export function loadBatchVerifiedPeerMetas(
+  db: Database,
+  unitId: string,
+  batchId: string,
+  excludePageId?: string
+): BatchPeerMeta[] {
+  const rows = db
+    .prepare<[string, string, string], { page_id: string; page_no: number; payload_json: string; run_id: string }>(
+      `SELECT p.page_id, p.page_no, j.payload_json, r.run_id
+       FROM archive_pages p
+       JOIN archive_jobs j ON j.rowid = (
+         SELECT MAX(t.rowid) FROM archive_jobs t
+         WHERE t.unit_id = p.unit_id AND t.job_kind = 'ocr' AND t.status IN ('succeeded','failed') AND t.target_ref = p.page_id
+       )
+       JOIN archive_runs r ON r.rowid = (
+         SELECT MAX(s.rowid) FROM archive_runs s WHERE s.unit_id = p.unit_id AND s.page_id = p.page_id
+       )
+       WHERE p.unit_id = ? AND p.batch_id = ? AND p.page_id != ? AND j.status = 'succeeded' AND r.engine != 'manual'
+       ORDER BY p.page_no ASC`
+    )
+    .all(unitId, batchId, excludePageId ?? '')
+  const out: BatchPeerMeta[] = []
+  for (const row of rows) {
+    try {
+      const parsed = JSON.parse(row.payload_json) as Record<string, unknown>
+      if (parsed.templateVerified !== true || parsed.runId !== row.run_id) continue
+      const doc = parsed.document && typeof parsed.document === 'object'
+        ? (parsed.document as NonNullable<ReturnType<typeof getArchivePageDetail>['layoutMeta']>['document'])
+        : undefined
+      if (!doc?.changeType || !Array.isArray(parsed.xs) || parsed.xs.length <= 1 || !Array.isArray(parsed.headings)) continue
+      const turnNum = Number(parsed.turn)
+      out.push({
+        pageId: row.page_id,
+        pageNo: row.page_no,
+        meta: {
+          runId: String(parsed.runId ?? ''),
+          template: String(parsed.template ?? ''),
+          turn: (turnNum === 1 || turnNum === 2 || turnNum === 3 ? turnNum : 0) as Turn,
+          angle: Number(parsed.angle) || 0,
+          width: Number(parsed.width) || 0,
+          height: Number(parsed.height) || 0,
+          xs: parsed.xs.map((n) => Number(n)),
+          bands: Array.isArray(parsed.bands)
+            ? parsed.bands.filter((b): b is number[] => Array.isArray(b) && b.length === 2).map((b) => [Number(b[0]), Number(b[1])] as [number, number])
+            : [],
+          headings: parsed.headings.map((h) => String(h ?? '')),
+          warnings: Array.isArray(parsed.warnings) ? parsed.warnings.map((w) => String(w ?? '')) : [],
+          document: doc,
+          templateVerified: true,
+          suspectedVoidIndices: Array.isArray(parsed.suspectedVoidIndices) ? parsed.suspectedVoidIndices.map((n) => Number(n)) : undefined,
+          mergedNameLinks: Array.isArray(parsed.mergedNameLinks)
+            ? (parsed.mergedNameLinks as NonNullable<ReturnType<typeof getArchivePageDetail>['layoutMeta']>['mergedNameLinks'])
+            : undefined
+        }
+      })
+    } catch {
+      // 忽略损坏的历史作业载荷
+    }
+  }
+  return out
+}
+
+function hasProtectedHumanState(db: Database, unitId: string, pageId: string, detail: ReturnType<typeof getArchivePageDetail>): boolean {
+  const latest = detail.runs.at(-1)
+  if (!latest) return false
+  if (latest.engine === 'manual') return true
+  const latestRunId = latest.runId
+  const manualDecisions = db
+    .prepare('SELECT payload_json FROM archive_jobs WHERE unit_id=? AND target_ref=? ORDER BY rowid DESC LIMIT 1')
+    .get(unitId, 'row-decisions:' + pageId) as { payload_json: string } | undefined
+  if (manualDecisions) {
+    try {
+      const decisions = JSON.parse(manualDecisions.payload_json).decisions ?? {}
+      if (Object.entries(decisions).some(([id, value]) => {
+        const v = value as { manualTeacherKey?: string; localOnly?: boolean; dismissedSuspectedVoid?: boolean }
+        return detail.rows.some((r) => r.runId === latestRunId && r.rowId === id) && (v.manualTeacherKey || v.localOnly || v.dismissedSuspectedVoid)
+      })) return true
+    } catch { return true }
+  }
+  return detail.rows.some(row => row.runId === latestRunId && (row.voided || row.revisions.some(revision =>
+    !/^OCR(?:标准双向|双重算式)核验/.test(revision.reviewer) &&
+    JSON.stringify(revision.reviewedCells) !== JSON.stringify(row.rawCells)
+  )))
+}
+
+function reuseVerifiedHeadings(page: ArchiveOcrWorkerPayload, pageNo: number, peers: readonly BatchPeerMeta[]) {
+  if (page.templateVerified === true || page.xs.length < 2) return page
+  const sorted = [...peers].sort((a, b) => Math.abs(a.pageNo - pageNo) - Math.abs(b.pageNo - pageNo))
+  for (const adjacentOnly of [true, false]) {
+    for (const peer of sorted) {
+      if (adjacentOnly && Math.abs(peer.pageNo - pageNo) !== 1) continue
+      const candidate = applyVerifiedPeerHeadings(page, peer.meta, adjacentOnly)
+      if (!candidate.templateVerified) continue
+      const evidence = archiveOrientationEvidence(candidate)
+      if (evidence.accepted && evidence.headerAgreement) return candidate
+    }
+  }
+  return page
+}
+
+/** 零重跑 OCR 的同批次表头回捞：保持 archive_runs / archive_rows 仅追加不可变约束，直接基于库内 rawCells 升级验证结果。 */
+export function tryApplyPeerVerifiedHeadingsInPlace(
+  db: Database,
+  unitId: string,
+  targetPageId: string,
+  peers: readonly BatchPeerMeta[],
+  actor: string
+): ArchivePageOcrResult | null {
+  if (!peers.length || [...activeOcrJobs.values()].some(job =>
+    job.db === db && job.unitId === unitId && job.pageId === targetPageId)) return null
+  const detail = getArchivePageDetail(db, unitId, targetPageId)
+  const meta = detail.layoutMeta
+  const latestRun = detail.runs.at(-1)
+  if (!latestRun || !meta || meta.templateVerified !== false || meta.xs.length <= 1 || detail.orientationReview ||
+      latestRun.engine === 'manual' || meta.runId !== latestRun.runId || meta.turn !== latestRun.rotation) return null
+  if (hasProtectedHumanState(db, unitId, targetPageId, detail)) return null
+  const currentRows = detail.rows.filter((r) => r.runId === latestRun.runId)
+  if (!currentRows.length || currentRows.length !== meta.bands.length || meta.headings.length !== meta.xs.length - 1 ||
+      currentRows.some(row => row.activeBinding || row.rawCells.length !== meta.headings.length)) return null
+  if (!peers.some((p) => canPeerMetaVerifyTarget(meta, p.meta))) return null
+
+  const candidate = reuseVerifiedHeadings({
+    v: 1,
+    job: 'peer-reverify',
+    sha: detail.page.sha256,
+    engine: latestRun.engine,
+    turn: meta.turn,
+    angle: meta.angle,
+    width: meta.width,
+    height: meta.height,
+    xs: meta.xs,
+    bands: meta.bands,
+    headings: meta.headings,
+    rows: currentRows.map((r) => r.rawCells),
+    warnings: meta.warnings.length === currentRows.length ? meta.warnings : currentRows.map(() => ''),
+    document: meta.document,
+    templateVerified: false,
+    suspectedVoidIndices: meta.suspectedVoidIndices,
+    mergedNameLinks: meta.mergedNameLinks
+  }, detail.page.pageNo, peers)
+  if (candidate.templateVerified !== true) return null
+
+  return persistOcrResult(db, unitId, targetPageId, actor, candidate, candidate.suspectedVoidIndices ?? [])
+}
+
+/** 正常识别和同批回捞共享行分类、工资校验、修订及版式写入，均追加独立 run。 */
+function persistOcrResult(
+  db: Database,
+  unitId: string,
+  pageId: string,
+  actor: string,
+  candidate: ArchiveOcrWorkerPayload,
+  suspectedVoidIndices: number[],
+  job?: { jobId: string; attempts: number }
+): ArchivePageOcrResult {
+  const strictUnitName = getArchiveUnitStandardName(db, unitId, candidate.document?.unitName)
+  const classified = classifyOcrRows(candidate)
+  const jobId = job?.jobId ?? randomUUID()
+  const engine = job ? candidate.engine.slice(0, 16) : candidate.engine
+  const run = db.transaction(() => {
+    const recorded = recordArchiveOcrRun(db, {
+      unitId,
+      pageId,
+      engine,
+      template: classified.template,
+      rotation: candidate.turn,
+      rows: classified.rows,
+      actor
+    })
+    if (candidate.templateVerified) {
+      const options = {
+        templateVerified: true,
+        changeType: candidate.document?.changeType,
+        title: candidate.document?.title,
+        approvalDate: candidate.document?.approvalDate,
+        unitName: strictUnitName
+      }
+      const calibrate = (cells: string[]) => calibrateArchiveSalaryRow(cells, candidate.headings, options)
+      for (const [rowIndex, row] of classified.rows.entries()) {
+        if (row.kind === 'unknown' || suspectedVoidIndices.includes(rowIndex)) continue
+        if (/合计|小计|总计|姓名/.test(row.cells.slice(0, 3).join(''))) continue
+        const strict = calibrate(row.cells)
+        const corrections = strict.corrections ?? []
+        const corrected = [...row.cells]
+        let reviewer: string
+        if (corrections.length) {
+          for (const c of corrections) corrected[c.index] = c.value
+          if (calibrate(corrected).issues.length >= strict.issues.length ||
+              checkArchiveArithmetic(corrected, candidate.headings).conflict) continue
+          reviewer = 'OCR标准双向核验：' + corrections.map(c => c.basis).join('；')
+        } else {
+          if (strict.issues.some(i => i.kind === 'standard_mismatch' || i.kind === 'required_missing')) continue
+          const { correction } = checkArchiveArithmetic(row.cells, candidate.headings)
+          if (!correction) continue
+          corrected[correction.index] = correction.value
+          if (calibrate(corrected).issues.length > strict.issues.length) continue
+          reviewer = 'OCR双重算式核验'
+        }
+        saveArchiveReviewRevision(db, unitId, {
+          pageId, rowId: recorded.rowIds[rowIndex], runId: recorded.runId, reviewedCells: corrected
+        }, reviewer)
+      }
+    }
+    const layout = JSON.stringify({
+      runId: recorded.runId,
+      template: classified.template,
+      turn: candidate.turn,
+      angle: candidate.angle,
+      width: candidate.width,
+      height: candidate.height,
+      xs: candidate.xs,
+      bands: candidate.bands,
+      headings: candidate.headings,
+      warnings: candidate.warnings,
+      suspectedVoidIndices,
+      document: candidate.document,
+      templateVerified: candidate.templateVerified,
+      mergedNameLinks: candidate.mergedNameLinks
+    })
+    if (job) {
+      db.prepare(
+        `UPDATE archive_jobs
+         SET status = 'succeeded', attempts = ?, payload_json = ?, error_message = NULL, updated_at = CURRENT_TIMESTAMP
+         WHERE unit_id = ? AND job_id = ?`
+      ).run(job.attempts, layout, unitId, jobId)
+    } else {
+      db.prepare(
+        `INSERT INTO archive_jobs(unit_id, job_id, job_kind, status, target_ref, engine_version, payload_json, attempts, created_by)
+         VALUES(?, ?, 'ocr', 'succeeded', ?, ?, ?, 1, ?)`
+      ).run(unitId, jobId, pageId, engine, layout, actor)
+    }
+    return recorded
+  })()
+
+  return {
+    jobId,
+    runId: run.runId,
+    pageId,
+    template: classified.template,
+    rotation: candidate.turn,
+    deskewAngle: candidate.angle,
+    rowCount: classified.rows.length,
+    mainRowCount: classified.rows.filter((r) => r.kind === 'main').length,
+    continuationRowCount: classified.rows.filter((r) => r.kind === 'continuation').length,
+    unknownRowCount: classified.rows.filter((r) => r.kind === 'unknown').length,
+    warnings: candidate.warnings.filter((w) => w.trim().length > 0)
+  }
+}
+
+/** 当自动采集中新页面通过表头验证时，仅对同批次中元数据与网格确实匹配的未验证页原地复用已验证表头（零重跑 OCR）。 */
 export async function reverifyBatchUnverifiedPagesWithPeer(
   db: Database,
-  originalsRoot: string,
+  _originalsRoot: string,
   input: {
     unitId: string
     sourcePageId: string
@@ -975,41 +1310,36 @@ export async function reverifyBatchUnverifiedPagesWithPeer(
 ): Promise<string[]> {
   const sourceDetail = getArchivePageDetail(db, input.unitId, input.sourcePageId)
   const sourceMeta = sourceDetail.layoutMeta
-  if (sourceMeta?.templateVerified !== true || !sourceMeta.document?.changeType || sourceMeta.xs.length <= 1) {
+  if (sourceMeta?.templateVerified !== true || !sourceMeta.document?.changeType || sourceMeta.xs.length <= 1 ||
+      sourceDetail.orientationReview || sourceMeta.runId !== sourceDetail.runs.at(-1)?.runId ||
+      sourceDetail.runs.at(-1)?.engine === 'manual') {
     return []
   }
-  const peerRows = db
-    .prepare<[string, string, string], { page_id: string }>(
-      'SELECT page_id FROM archive_pages WHERE unit_id = ? AND batch_id = ? AND page_id != ? ORDER BY page_no ASC'
+  const sourcePeer: BatchPeerMeta = { pageId: input.sourcePageId, pageNo: sourceDetail.page.pageNo, meta: sourceMeta }
+  const candidates = db
+    .prepare<[string, string, string], { page_id: string; payload_json: string }>(
+      `SELECT p.page_id, j.payload_json
+       FROM archive_pages p
+       JOIN archive_jobs j ON j.rowid = (
+         SELECT MAX(t.rowid) FROM archive_jobs t
+         WHERE t.unit_id = p.unit_id AND t.job_kind = 'ocr' AND t.status IN ('succeeded','failed') AND t.target_ref = p.page_id
+       )
+       WHERE p.unit_id = ? AND p.batch_id = ? AND p.page_id != ? AND j.status = 'succeeded'
+       ORDER BY p.page_no ASC`
     )
     .all(input.unitId, sourceDetail.page.batchId, input.sourcePageId)
   const verifiedPageIds: string[] = []
-  for (const peer of peerRows) {
-    const detail = getArchivePageDetail(db, input.unitId, peer.page_id)
-    const meta = detail.layoutMeta
-    if (meta?.templateVerified !== false) continue
-    if (!canPeerMetaVerifyTarget(meta, sourceMeta)) continue
-    const dedupKey = `${peer.page_id}|${meta.runId ?? detail.runs.at(-1)?.runId ?? ''}|${sourceMeta.document.title ?? ''}|${sourceMeta.xs.length}`
-    if (attemptedPeerReverifyKeys.has(dedupKey)) continue
-    attemptedPeerReverifyKeys.add(dedupKey)
-    if (attemptedPeerReverifyKeys.size > 2000) attemptedPeerReverifyKeys.clear()
-    const turn = meta.turn
-    if (turn !== 0 && turn !== 1 && turn !== 2 && turn !== 3) continue
+  for (const row of candidates) {
     try {
-      const retried = await runArchivePageOcr(db, originalsRoot, {
-        unitId: input.unitId,
-        pageId: peer.page_id,
-        actor: input.actor,
-        forcedTurn: turn,
-        timeoutMs: input.timeoutMs,
-        forbiddenRoots: input.forbiddenRoots,
-        runtimeOverride: input.runtimeOverride
-      })
-      if (retried.template.startsWith('grid-')) {
-        verifiedPageIds.push(peer.page_id)
+      // 同标题、同列数可能对应不同审批日期。按本次来源校验，成功后的新 run 已天然去重。
+      const parsed = JSON.parse(row.payload_json) as BatchPeerMeta['meta']
+      if (parsed.templateVerified !== false || !canPeerMetaVerifyTarget(parsed, sourceMeta)) continue
+      const applied = tryApplyPeerVerifiedHeadingsInPlace(db, input.unitId, row.page_id, [sourcePeer], input.actor)
+      if (applied && applied.template.startsWith('grid-')) {
+        verifiedPageIds.push(row.page_id)
       }
     } catch {
-      // 跳过已有人工确认决定或复核失败的页面
+      // 跳过异常载荷或已有人工确认决定的页面
     }
   }
   return verifiedPageIds
@@ -1046,8 +1376,8 @@ export async function runArchivePageOcr(
   }
 
   const pageFile = db
-    .prepare<[string, string], { file_id: string; sha256: string; byte_length: number }>(
-      `SELECT f.file_id, f.sha256, f.byte_length
+    .prepare<[string, string], { file_id: string; sha256: string; byte_length: number; batch_id: string }>(
+      `SELECT f.file_id, f.sha256, f.byte_length, p.batch_id
        FROM archive_pages p
        JOIN archive_files f USING(unit_id, file_id)
        WHERE p.unit_id = ? AND p.page_id = ?`
@@ -1065,8 +1395,12 @@ export async function runArchivePageOcr(
 
   const jobId = randomUUID()
   const controller = new AbortController()
-  activeOcrJobs.set(jobId, { controller })
-  input.onJobCreated?.(jobId)
+  const batchId = pageFile.batch_id
+  const inBatch = () => [...activeOcrJobs.values()].filter(job =>
+    job.db === db && job.unitId === input.unitId && job.batchId === batchId)
+  if (inBatch().some(job => job.pageId === input.pageId)) throw new Error('本页正在识别，请稍后重试')
+  let releaseHeadings!: () => void
+  const headingsReady = new Promise<void>(resolve => { releaseHeadings = resolve })
 
   db.prepare(
     `INSERT INTO archive_jobs(unit_id, job_id, job_kind, status, target_ref, engine_version, payload_json, attempts, created_by)
@@ -1087,31 +1421,31 @@ export async function runArchivePageOcr(
   let attempts = 0
   let review: { turn: Turn; rows: string[][] } | undefined
   try {
-    const current=getArchivePageDetail(db,input.unitId,input.pageId)
-    const manualDecisions=db.prepare("SELECT payload_json FROM archive_jobs WHERE unit_id=? AND target_ref=? ORDER BY rowid DESC LIMIT 1").get(input.unitId,'row-decisions:'+input.pageId) as {payload_json:string}|undefined
-    if(manualDecisions&&Object.entries(JSON.parse(manualDecisions.payload_json).decisions??{}).some(([id,value])=>{
-      const v=value as {manualTeacherKey?:string;localOnly?:boolean;dismissedSuspectedVoid?:boolean}
-      return current.rows.some(r=>r.runId===current.runs.at(-1)?.runId&&r.rowId===id)&&(v.manualTeacherKey||v.localOnly||v.dismissedSuspectedVoid)
-    }))throw new Error('本页已有人工确认决定，保留已确认结果；请在明细中修改')
-    const batchPeerRows=db.prepare('SELECT page_id, page_no FROM archive_pages WHERE unit_id=? AND batch_id=? AND page_id != ?').all(input.unitId,current.page.batchId,input.pageId) as {page_id:string;page_no:number}[]
-    batchPeerRows.sort((a,b)=>Math.abs(a.page_no-current.page.pageNo)-Math.abs(b.page_no-current.page.pageNo))
-    const verifiedPeers=batchPeerRows.map(r=>({pageNo:r.page_no,meta:getArchivePageDetail(db,input.unitId,r.page_id).layoutMeta})).filter((item):item is {pageNo:number;meta:NonNullable<ReturnType<typeof getArchivePageDetail>['layoutMeta']>} => item.meta?.templateVerified===true)
-    const adjacentPeers=verifiedPeers.filter(p=>Math.abs(p.pageNo-current.page.pageNo)===1).map(p=>p.meta)
-    const allPeers=verifiedPeers.map(p=>p.meta)
+    activeOcrJobs.set(jobId, { controller, db, unitId: input.unitId, batchId, pageId: input.pageId, headingsReady })
+    input.onJobCreated?.(jobId)
+    const current = getArchivePageDetail(db, input.unitId, input.pageId)
+    if (hasProtectedHumanState(db, input.unitId, input.pageId, current)) {
+      throw new Error('本页已有人工录入、复核或确认决定，请在明细中修改')
+    }
+    const readPeers = () => loadBatchVerifiedPeerMetas(db, input.unitId, batchId, input.pageId)
+    let peers: BatchPeerMeta[] | undefined
+    const invokeAndReuse = async (turn: Turn, probe: boolean) => {
+      attempts++
+      const page = await invokeArchiveOcrWorker(original.bytes, {
+        jobId, runtime, forcedTurn: turn,
+        skipNoGridFallback: probe, fastOrientationProbe: probe,
+        timeoutMs: input.timeoutMs, signal: controller.signal
+      })
+      if (page.templateVerified === true || page.xs.length < 2) return page
+      return reuseVerifiedHeadings(page, current.page.pageNo, peers ??= readPeers())
+    }
+    const auto = input.forcedTurn === undefined
     const result = await recognizeArchiveOrientation(
-      async (turn) => {
-        attempts++
-        let page=await invokeArchiveOcrWorker(original.bytes, {
-          jobId, runtime, forcedTurn: turn, timeoutMs: input.timeoutMs, signal: controller.signal
-        })
-        for(const neighbor of adjacentPeers)page=reuseAdjacentVerifiedHeadings(page,neighbor)
-        if(page.templateVerified!==true){
-          for(const peer of allPeers)page=reuseBatchVerifiedHeadings(page,peer)
-        }
-        return page
-      },
+      turn => invokeAndReuse(turn, auto),
       input.forcedTurn,
-      controller.signal
+      controller.signal,
+      auto ? getPreferredOcrTurns(original.bytes) : undefined,
+      auto ? turn => invokeAndReuse(turn, false) : undefined
     )
     if (controller.signal.aborted) throw new Error('离线 OCR 识别已取消')
     if (!result.accepted) {
@@ -1119,9 +1453,25 @@ export async function runArchivePageOcr(
       review = { turn: result.page?.turn ?? input.forcedTurn ?? 0, rows: result.page?.rows ?? [] }
       throw new Error(result.message)
     }
-    const payload = result.page
-    const strictUnitName=getArchiveUnitStandardName(db,input.unitId,payload.document?.unitName)
-    const classified = classifyOcrRows(payload)
+    let payload = result.page
+    if (payload.templateVerified === false) {
+      // 未验证页先发信号再等同批正在处理的页，避免相互等待。已验证页在提交后发信号。
+      // 这里尚未创建行或自动绑定，手选、拖入、批量重识均可安全复用刚完成的表头。
+      releaseHeadings()
+      const pending = inBatch().filter(job => job.pageId !== input.pageId)
+      if (pending.length) {
+        let aborted!: () => void
+        const cancelled = new Promise<void>(resolve => { aborted = resolve })
+        controller.signal.addEventListener('abort', aborted, { once: true })
+        try {
+          await Promise.race([Promise.all(pending.map(job => job.headingsReady)), cancelled])
+        } finally {
+          controller.signal.removeEventListener('abort', aborted)
+        }
+        if (controller.signal.aborted) throw new Error('离线 OCR 识别已取消')
+      }
+      payload = reuseVerifiedHeadings(payload, current.page.pageNo, readPeers())
+    }
     const suspectedVoidIndices = payload.suspectedVoidIndices ?? detectSuspectedVoidRowIndices(original.bytes, {
       turn: payload.turn,
       angle: payload.angle,
@@ -1131,81 +1481,15 @@ export async function runArchivePageOcr(
       bands: payload.bands,
       warnings: payload.warnings
     })
-    const previous=getArchivePageDetail(db,input.unitId,input.pageId)
-    if(previous.rows.some(r=>r.runId===previous.runs.at(-1)?.runId&&r.latestRevision&&!/^OCR(?:标准双向|双重算式)核验/.test(r.latestRevision.reviewer)&&JSON.stringify(r.latestRevision.reviewedCells)!==JSON.stringify(r.rawCells)))
-      throw new Error('本页已有人工复核，保留已确认结果；请在明细中修正，避免重新识别覆盖人工决策')
-    const run = db.transaction(() => {
-      const recorded = recordArchiveOcrRun(db, {
-        unitId: input.unitId,
-        pageId: input.pageId,
-        engine: payload.engine.slice(0, 16),
-        template: classified.template,
-        rotation: payload.turn,
-        rows: classified.rows,
-        actor
-      })
-
-      if(payload.templateVerified===true){
-        for(const [rowIndex,row] of classified.rows.entries()){
-          if(row.kind==='unknown'||suspectedVoidIndices.includes(rowIndex))continue
-          if(/合计|小计|总计|姓名/.test(row.cells.slice(0,3).join('')))continue
-          const strict=calibrateArchiveSalaryRow(row.cells,payload.headings,{templateVerified:true,changeType:payload.document?.changeType,title:payload.document?.title,approvalDate:payload.document?.approvalDate,unitName:strictUnitName})
-          const corrections=strict.corrections??[]
-          if(corrections.length>0){
-            const corrected=[...row.cells]
-            for(const c of corrections)corrected[c.index]=c.value
-            const validated=calibrateArchiveSalaryRow(corrected,payload.headings,{templateVerified:true,changeType:payload.document?.changeType,title:payload.document?.title,approvalDate:payload.document?.approvalDate,unitName:strictUnitName})
-            if(validated.issues.length<strict.issues.length&&!checkArchiveArithmetic(corrected,payload.headings).conflict){
-              saveArchiveReviewRevision(db,input.unitId,{pageId:input.pageId,rowId:recorded.rowIds[rowIndex],runId:recorded.runId,reviewedCells:corrected},'OCR标准双向核验：'+corrections.map(c=>c.basis).join('；'))
-            }
-          }else if(!strict.issues.some(i=>i.kind==='standard_mismatch'||i.kind==='required_missing')){
-            const result=checkArchiveArithmetic(row.cells,payload.headings)
-            if(!result.correction)continue
-            const corrected=[...row.cells];corrected[result.correction.index]=result.correction.value
-            if(calibrateArchiveSalaryRow(corrected,payload.headings,{templateVerified:true,changeType:payload.document?.changeType,title:payload.document?.title,approvalDate:payload.document?.approvalDate,unitName:strictUnitName}).issues.length<=strict.issues.length)
-              saveArchiveReviewRevision(db,input.unitId,{pageId:input.pageId,rowId:recorded.rowIds[rowIndex],runId:recorded.runId,reviewedCells:corrected},'OCR双重算式核验')
-          }
-        }
-      }
-      db.prepare(
-        `UPDATE archive_jobs
-         SET status = 'succeeded', attempts = ?, payload_json = ?, error_message = NULL, updated_at = CURRENT_TIMESTAMP
-         WHERE unit_id = ? AND job_id = ?`
-      ).run(
-        attempts,
-        JSON.stringify({
-          runId: recorded.runId,
-          template: classified.template,
-          turn: payload.turn,
-          angle: payload.angle,
-          width: payload.width,
-          height: payload.height,
-          xs: payload.xs,
-          bands: payload.bands,
-          headings: payload.headings,
-          warnings: payload.warnings,
-          suspectedVoidIndices,
-          document:payload.document,templateVerified:payload.templateVerified,mergedNameLinks:payload.mergedNameLinks
-        }),
-        input.unitId,
-        jobId
-      )
-
-      return recorded
-    })()
-    return {
-      jobId,
-      runId: run.runId,
-      pageId: input.pageId,
-      template: classified.template,
-      rotation: payload.turn,
-      deskewAngle: payload.angle,
-      rowCount: classified.rows.length,
-      mainRowCount: classified.rows.filter((r) => r.kind === 'main').length,
-      continuationRowCount: classified.rows.filter((r) => r.kind === 'continuation').length,
-      unknownRowCount: classified.rows.filter((r) => r.kind === 'unknown').length,
-      warnings: payload.warnings.filter((w) => w.trim().length > 0)
+    const previous = getArchivePageDetail(db, input.unitId, input.pageId)
+    const latestRunId = previous.runs.at(-1)?.runId
+    if (latestRunId !== current.runs.at(-1)?.runId ||
+        hasProtectedHumanState(db, input.unitId, input.pageId, previous) ||
+        previous.rows.some(row => row.runId === latestRunId && row.activeBinding &&
+          !current.rows.some(old => old.activeBinding?.bindingId === row.activeBinding?.bindingId))) {
+      throw new Error('识别期间本页已有新的录入、复核或人员确认，已保留最新结果')
     }
+    return persistOcrResult(db, input.unitId, input.pageId, actor, payload, suspectedVoidIndices, { jobId, attempts })
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
     const cancelled = controller.signal.aborted
@@ -1217,6 +1501,7 @@ export async function runArchivePageOcr(
     ).run(cancelled ? 'cancelled' : 'failed', message, attempts, JSON.stringify({ orientationReview: review }), input.unitId, jobId)
     throw error
   } finally {
+    releaseHeadings()
     activeOcrJobs.delete(jobId)
   }
 }

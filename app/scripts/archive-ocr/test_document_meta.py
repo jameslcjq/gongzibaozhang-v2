@@ -1,6 +1,6 @@
 import unittest
 import numpy as np
-from document_meta import printed_headings, header_label, fill_header_gaps, analyze_document, detect_strike, extract_document
+from document_meta import printed_headings, header_label, fill_header_gaps, analyze_document, detect_strike, extract_document, ocr_boxes
 
 class DynamicLayoutTests(unittest.TestCase):
     @staticmethod
@@ -310,6 +310,31 @@ class DetectStrikeTests(unittest.TestCase):
         result = detect_strike(im, self.xs, self.bands, ['', '', '疑似划掉', ''])
         self.assertEqual(result, [0, 2])
 
+    def test_recovers_slanted_pen_lines_with_small_gaps_at_both_sample_steps(self):
+        for scale in (1, 2):
+            with self.subTest(scale=scale):
+                im = np.full((260, 1020 * scale, 3), 245, dtype=np.uint8)
+                x = np.arange(80, 710)
+                y = np.rint(np.linspace(57, 67, len(x))).astype(int)
+                im[y, x * scale] = 30
+                im[168 - y, x * scale] = 30
+                im[:, 380 * scale:384 * scale] = 245
+                xs = [c * scale for c in self.xs]
+                self.assertEqual(detect_strike(im, xs, self.bands, []), [0, 1])
+
+    def test_slanted_retry_rejects_short_marks_borders_faint_folds_and_two_columns(self):
+        im = np.full((260, 1020, 3), 245, dtype=np.uint8)
+        x = np.arange(80, 710)
+        y = np.rint(np.linspace(57, 67, len(x))).astype(int)
+        im[y[:350], x[:350]] = 30
+        im[y + 22, x] = 30
+        im[128:172, 50:950] = 120
+        im[y + 88, x] = 84
+        im[y + 132, x] = 30
+        self.assertEqual(detect_strike(im, self.xs, self.bands[:3], []), [])
+        wide = [50, 400, 740, 790, 840, 890, 950]
+        self.assertEqual(detect_strike(im, wide, self.bands[3:], []), [])
+
     def test_rejects_full_row_dark_shadow_and_low_contrast_crease(self):
         im = np.full((260, 1020, 3), 240, dtype=np.uint8)
         # Row 0: full-height dark scanner shadow/smudge across 70% of row
@@ -322,6 +347,64 @@ class DetectStrikeTests(unittest.TestCase):
         im[149:151, 60:540] = 30
         self.assertEqual(detect_strike(im, self.xs, self.bands[:2], ['', '']), [])
         self.assertEqual(detect_strike(im, xs_wide, [self.bands[2]], ['']), [])
+
+
+class MultiDeviceResolutionTests(unittest.TestCase):
+    def test_ocr_boxes_preserves_native_scaling_on_low_res_and_scales_down_high_res(self):
+        # 1080px low-res strip stays unshrunk (factor=1.0) so native DBNet min-side scaling applies;
+        # 3700px high-res strip scales down to max_width=2200 and maps coordinates back cleanly.
+        low_res = np.full((180, 1080, 3), 255, dtype=np.uint8)
+        high_res = np.full((500, 3700, 3), 255, dtype=np.uint8)
+        seen_shapes = []
+        def fake_engine(pic):
+            seen_shapes.append(pic.shape[:2])
+            return [([[100, 20], [300, 20], [300, 60], [100, 60]], '姓名', 0.96)], None
+        boxes_low = ocr_boxes(fake_engine, low_res, x0=10, y0=5, max_width=2200)
+        self.assertEqual(seen_shapes[0][1], 1080)
+        self.assertAlmostEqual(boxes_low[0][0], 110.0, delta=0.5)
+        boxes_hi = ocr_boxes(fake_engine, high_res, x0=0, y0=0, max_width=2200)
+        self.assertEqual(seen_shapes[1][1], 2200)
+        self.assertAlmostEqual(boxes_hi[0][0], 100.0 * (3700.0 / 2200.0), delta=0.5)
+
+    def test_analyze_document_retries_footer_when_initial_pass_misses_approval_date(self):
+        identity = ['序号', '人员编号', '姓名', '性别', '工作时间', '岗位等级']
+        left = ['小计', '岗位工资', '薪级', '薪级工资']
+        right = ['小计', '岗位工资', '薪级', '薪级工资']
+        tail = ['月增资额', '起薪年月']
+        full = identity + left + right + tail
+        xs = list(range(0, (len(full) + 1) * 120, 120))
+        im = np.full((800, xs[-1] + 10, 3), 255, dtype=np.uint8)
+        bands = [(220, 260), (260, 300)]
+        rows = [
+            ['1', '1001', '张三', '男', '2012.09', '专技11级', '3000', '1950', '13级', '1050', '3200', '2050', '14级', '1150', '200', '2024.07'],
+            ['2', '1002', '李四', '女', '2015.08', '专技12级', '2800', '1850', '11级', '950', '3000', '1950', '12级', '1050', '200', '2024.07'],
+        ]
+        calls = {'n': 0, 'widths': []}
+        def fake_engine(pic):
+            calls['n'] += 1
+            calls['widths'].append(pic.shape[1])
+            scale = pic.shape[1] / float(im.shape[1])
+            if calls['n'] == 1:
+                a = len(identity); b = a + len(left)
+                out = [
+                    ([[10 * scale, 5 * scale], [500 * scale, 5 * scale], [500 * scale, 30 * scale], [10 * scale, 30 * scale]], '2024年事业单位工作人员调整工资标准花名册', 0.98),
+                    ([[(xs[a] + 10) * scale, 40 * scale], [(xs[b] - 10) * scale, 40 * scale], [(xs[b] - 10) * scale, 60 * scale], [(xs[a] + 10) * scale, 60 * scale]], '变动前工资', 0.96),
+                    ([[(xs[b] + 10) * scale, 40 * scale], [(xs[b + len(right)] - 10) * scale, 40 * scale], [(xs[b + len(right)] - 10) * scale, 60 * scale], [(xs[b] + 10) * scale, 60 * scale]], '变动后工资', 0.96),
+                ]
+                for i, p in enumerate(full):
+                    out.append(([[(xs[i] + 10) * scale, 90 * scale], [(xs[i] + 90) * scale, 90 * scale], [(xs[i] + 90) * scale, 120 * scale], [(xs[i] + 10) * scale, 120 * scale]], p, 0.95))
+                return out, None
+            if calls['n'] == 2:
+                # First footer pass (max=1600) misses tiny approval date
+                return [], None
+            # Second footer pass (native DBNet scaling, max_width=1800) recovers approval date
+            return [([[900 * scale, 40 * scale], [1300 * scale, 40 * scale], [1300 * scale, 70 * scale], [900 * scale, 70 * scale]], '2024年10月15日', 0.95)], None
+
+        doc, _, verified, _, _ = analyze_document(fake_engine, im, xs, bands, rows, ['', ''], ['列' + str(i + 1) for i in range(len(full))])
+        self.assertTrue(verified)
+        self.assertEqual(doc.get('approvalDate'), '2024-10-15')
+        self.assertEqual(calls['n'], 3)
+        self.assertGreater(calls['widths'][2], calls['widths'][1])
 
 
 if __name__=='__main__':unittest.main()

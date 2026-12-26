@@ -504,6 +504,17 @@ describe('阶段 2：工资档案极简自动化流水线（监听入库 / 划�
     })
     expect(partialPayload.items).toHaveLength(2) // 仅放行已就绪的 2 条，重名与划掉行严格暂不公开
 
+    // 跳过只留本地记录。撤销跳过时仍需复核划掉标记，不能直接变为可发布。
+    const strikeRow = { pageId, rowId: detail.rows[3].rowId, unitKey: unit.unitKey }
+    const skipped = setArchiveRowLocalOnly(db, unit.unitId, { ...strikeRow, localOnly: true }, '财务甲')
+    expect(skipped.rows[3].matchStatus).toBe('local_only')
+    const localState = getArchiveBatchPublishState(db, unit.unitId, '2026-职称变动', unit.unitKey)
+    expect(localState.localOnlyRowCount).toBe(1)
+    expect(localState.suspectedVoidCount).toBe(0)
+    expect(localState.readyRowCount).toBe(2)
+    const restored = setArchiveRowLocalOnly(db, unit.unitId, { ...strikeRow, localOnly: false }, '财务甲')
+    expect(restored.rows[3].matchStatus).toBe('suspected_void')
+
     // 已发布状态下无需先撤回，直接回来解决重名：点选 2018-09 入职的王芳（后4位 8910）
     const targetWangFang = detail.rows[2].duplicateCandidates!.find((c) => c.identityLast4 === '8910')!
     const afterAssign = assignArchiveRowTeacher(

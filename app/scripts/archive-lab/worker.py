@@ -5,10 +5,11 @@ import hashlib
 import io
 import json
 import numpy as np
+import os
 from pathlib import Path
 import re
 import sys
-from PIL import Image
+from PIL import Image, ImageOps
 
 _ROSTER_KEYWORD_RE = re.compile(
     r"(专技|管理|工勤|技术工|普通工|见习|试用|本科|大专|硕士|博士|中专|高中|小计|合计|男|女|\d{1,2}级|\d{1,2}年)"
@@ -85,24 +86,59 @@ def _parse_forced_turn_arg(argv):
     return None
 
 
+def _resolve_thread_count():
+    raw = os.environ.get("PAYROLL_ARCHIVE_OCR_THREADS", "").strip()
+    if raw.isdigit():
+        val = int(raw)
+        if 1 <= val <= 8:
+            return val
+    return min(4, max(2, (os.cpu_count() or 4) // 2))
+
+
+def _ensure_engine(core_mod):
+    if core_mod._engine is not None:
+        return core_mod._engine
+    threads = _resolve_thread_count()
+    cv.setNumThreads(threads)
+    from onnxruntime import GraphOptimizationLevel, SessionOptions
+    from rapidocr_onnxruntime import RapidOCR
+    from rapidocr_onnxruntime.utils.infer_engine import OrtInferSession
+
+    def _tuned_init_sess_opts(config):
+        sess_opt = SessionOptions()
+        sess_opt.log_severity_level = 4
+        sess_opt.enable_cpu_mem_arena = True
+        sess_opt.graph_optimization_level = GraphOptimizationLevel.ORT_ENABLE_ALL
+        cpu_nums = os.cpu_count() or threads
+        intra = config.get("intra_op_num_threads", -1)
+        if intra != -1 and 1 <= intra <= cpu_nums:
+            sess_opt.intra_op_num_threads = intra
+        inter = config.get("inter_op_num_threads", -1)
+        if inter != -1 and 1 <= inter <= cpu_nums:
+            sess_opt.inter_op_num_threads = inter
+        return sess_opt
+
+    orig_init = OrtInferSession._init_sess_opts
+    OrtInferSession._init_sess_opts = staticmethod(_tuned_init_sess_opts)
+    try:
+        core_mod._engine = RapidOCR(intra_op_num_threads=threads, inter_op_num_threads=1)
+    finally:
+        OrtInferSession._init_sess_opts = orig_init
+    return core_mod._engine
+
+
 def _deskew_image(im, metadata=None):
-    h, w = im.shape[:2]
-    m = cv.resize(im[:, :, 2], (1800, round(h * 1800 / w)))
-    seg = cv.HoughLinesP(cv.Canny(m, 60, 160), 1, np.pi / 1800, 90, minLineLength=850, maxLineGap=15)
-    angle = 0.0
-    if seg is not None and seg.size:
-        x, y, u, v = seg.reshape(-1, 4).T
-        angle = float(np.median((np.degrees(np.arctan2(v - y, u - x)) + 45) % 90 - 45))
-    if abs(angle) > 3:
-        angle = 0.0
+    angle = grid_adapter.estimate_deskew_angle(im, max_angle=3.0)
     if metadata is not None:
         metadata["deskew"] = angle if abs(angle) > 0.025 else 0.0
     if abs(angle) > 0.025:
+        h, w = im.shape[:2]
         im = cv.warpAffine(im, cv.getRotationMatrix2D((w / 2, h / 2), angle, 1), (w, h), borderValue=(255,) * 3)
     return im
 
 
 def _parse_at_turn(core_mod, data_bytes, target_turn):
+    _ensure_engine(core_mod)
     orig_orient = core_mod.orient
 
     def fixed_orient(im, metadata=None):

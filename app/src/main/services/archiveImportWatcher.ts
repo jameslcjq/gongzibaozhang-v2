@@ -30,6 +30,7 @@ import {
 } from './archiveStorage'
 import { ensureArchiveUnit, importArchiveBatchFiles } from './archiveService'
 import { archiveOcrEpoch, closeArchiveOcrPersistentWorkers, getArchiveOcrEngineStatus, reverifyBatchUnverifiedPagesWithPeer, runArchivePageOcr } from './archiveOcrService'
+import { resolveArchiveOcrPoolSize } from './archiveOcrPersistentWorker'
 import { autoMatchArchivePageRows } from './archiveAutoMatchService'
 
 const WATCHER_SETTING_KEY = 'local.archive-watcher-enabled'
@@ -44,8 +45,10 @@ let watcherSuspended = false
 const processingPaths = new Set<string>()
 const recentlyHandledPaths = new Map<string, number>()
 const pipelineQueue: Array<() => Promise<void>> = []
+const ocrTaskQueue: Array<() => Promise<void>> = []
 const queuedArchivePages=new Set<string>()
 let pipelineRunning = false
+let activeOcrWorkers = 0
 const pipelineIdleResolvers: Array<() => void> = []
 const recentLogs: ArchiveImportWatcherLog[] = []
 
@@ -165,6 +168,39 @@ function enqueuePipelineTask(task: () => Promise<void>): void {
   void drainPipelineQueue()
 }
 
+function notifyIdleIfDrained(): void {
+  if (!pipelineRunning && pipelineQueue.length === 0 && activeOcrWorkers === 0 && ocrTaskQueue.length === 0) {
+    while (pipelineIdleResolvers.length > 0) {
+      pipelineIdleResolvers.shift()?.()
+    }
+  }
+}
+
+function enqueueOcrTask(task: () => Promise<void>): void {
+  ocrTaskQueue.push(task)
+  pumpOcrTaskQueue()
+}
+
+function pumpOcrTaskQueue(): void {
+  const maxConcurrency = Math.max(1, resolveArchiveOcrPoolSize())
+  while (activeOcrWorkers < maxConcurrency && ocrTaskQueue.length > 0) {
+    const next = ocrTaskQueue.shift()
+    if (!next) continue
+    activeOcrWorkers += 1
+    void (async () => {
+      try {
+        await next()
+      } catch (error) {
+        console.warn('[archive-watcher] 后台识别任务异常', error)
+      } finally {
+        activeOcrWorkers -= 1
+        pumpOcrTaskQueue()
+        notifyIdleIfDrained()
+      }
+    })()
+  }
+}
+
 async function drainPipelineQueue(): Promise<void> {
   if (pipelineRunning) return
   pipelineRunning = true
@@ -180,11 +216,7 @@ async function drainPipelineQueue(): Promise<void> {
     }
   } finally {
     pipelineRunning = false
-    if (pipelineQueue.length === 0) {
-      while (pipelineIdleResolvers.length > 0) {
-        pipelineIdleResolvers.shift()?.()
-      }
-    }
+    notifyIdleIfDrained()
   }
 }
 
@@ -647,8 +679,9 @@ export async function suspendArchiveImportWatcherForRestore(): Promise<boolean> 
   closeArchiveOcrPersistentWorkers()
   await stopArchiveImportWatcher()
   pipelineQueue.length = 0
+  ocrTaskQueue.length = 0
   queuedArchivePages.clear()
-  if (pipelineRunning) {
+  if (pipelineRunning || activeOcrWorkers > 0) {
     await new Promise<void>((resolve) => {
       pipelineIdleResolvers.push(resolve)
     })
@@ -697,8 +730,8 @@ export function getArchiveWatcherStatus(): ArchiveImportWatcherStatus {
     folderPath: archiveImportFolder,
     succeededFolderPath: archiveImportSucceededFolder,
     failedFolderPath: archiveImportFailedFolder,
-    processingCount: processingPaths.size + (pipelineRunning ? 1 : 0),
-    queueLength: pipelineQueue.length,
+    processingCount: processingPaths.size + (pipelineRunning ? 1 : 0) + activeOcrWorkers,
+    queueLength: pipelineQueue.length + ocrTaskQueue.length,
     recentLogs: recentLogs.slice(0, 30)
   }
 }
@@ -782,7 +815,7 @@ export function enqueueImportedArchiveOcr(db:Database,originalsRoot:string,input
     const key=input.unitId+':'+item.pageId,epoch=archiveOcrEpoch()
     if(queuedArchivePages.has(key))continue
     queuedArchivePages.add(key)
-    enqueuePipelineTask(async()=>{
+    enqueueOcrTask(async()=>{
       try{
         if(epoch!==archiveOcrEpoch() || !db.open || watcherSuspended)return
         if(db.prepare('SELECT 1 FROM archive_runs WHERE unit_id=? AND page_id=?').get(input.unitId,item.pageId))return

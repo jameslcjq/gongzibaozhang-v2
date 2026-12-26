@@ -911,14 +911,20 @@ async function restoreDiscardedPagesAction(targets: ArchivePageSummary[], runOcr
     if (runOcrAfter && ocrStatus.value?.available) {
       let ok = 0
       let fail = 0
-      for (const pageId of ids) {
-        try {
-          await window.salaryApi.payrollArchive.runPageOcr(pageId)
-          ok += 1
-        } catch {
-          fail += 1
+      let idx = 0
+      const workers = Array.from({ length: Math.min(3, ids.length) }, async () => {
+        for (;;) {
+          const cur = idx++
+          if (cur >= ids.length) return
+          try {
+            await window.salaryApi.payrollArchive.runPageOcr(ids[cur])
+            ok += 1
+          } catch {
+            fail += 1
+          }
         }
-      }
+      })
+      await Promise.all(workers)
       ElMessage[fail ? 'warning' : 'success'](`已移回并重新识别：${ok} 张成功${fail ? `，${fail} 张失败` : ''}`)
     } else {
       ElMessage.success(`已将 ${ids.length} 张图片移回待办`)
@@ -1009,15 +1015,35 @@ async function bulkIssuePages(kind:'ocr'|'match'|'year'){
   issueActionBusy.value=true
   let completed=0,failed=0
   try {
-    for(const item of selected){
-      if(!allowed())break
-      batchMatchProgress.value='正在处理 '+(completed+failed+1)+' / '+selected.length+' 张'
-      try{
-        if(kind==='ocr') await window.salaryApi.payrollArchive.runPageOcr(item.pageId)
-        else if(kind==='match') await window.salaryApi.payrollArchive.autoMatchPage(item.pageId)
-        else await window.salaryApi.payrollArchive.updatePageYear({pageId:item.pageId,archiveYear:year!})
-        invalidateRowPreview(item.pageId);completed++
-      }catch{failed++}
+    if (kind === 'ocr') {
+      let cursor = 0
+      const concurrency = Math.min(3, selected.length)
+      await Promise.all(Array.from({ length: concurrency }, async () => {
+        for (;;) {
+          if (!allowed()) return
+          const i = cursor++
+          if (i >= selected.length) return
+          const item = selected[i]
+          batchMatchProgress.value = '正在处理 ' + (completed + failed + 1) + ' / ' + selected.length + ' 张'
+          try {
+            await window.salaryApi.payrollArchive.runPageOcr(item.pageId)
+            invalidateRowPreview(item.pageId)
+            completed++
+          } catch {
+            failed++
+          }
+        }
+      }))
+    } else {
+      for(const item of selected){
+        if(!allowed())break
+        batchMatchProgress.value='正在处理 '+(completed+failed+1)+' / '+selected.length+' 张'
+        try{
+          if(kind==='match') await window.salaryApi.payrollArchive.autoMatchPage(item.pageId)
+          else await window.salaryApi.payrollArchive.updatePageYear({pageId:item.pageId,archiveYear:year!})
+          invalidateRowPreview(item.pageId);completed++
+        }catch{failed++}
+      }
     }
     if(allowed()){
       ElMessage[failed?'warning':'success']('处理完成：'+completed+' 张成功，'+failed+' 张失败')
@@ -1026,20 +1052,22 @@ async function bulkIssuePages(kind:'ocr'|'match'|'year'){
   }finally{issueActionBusy.value=false;batchMatchProgress.value='';scheduleAutomaticArchiveCycle()}
 }
 
-async function bulkSkipSelectedUnmatched(): Promise<void> {
-  const targets = selectedUnmatchedIssues.value.slice()
+async function bulkSkipSelected(kind: 'unmatched' | 'suspected_void'): Promise<void> {
+  const suspected = kind === 'suspected_void'
+  const targets = (suspected ? selectedSuspectedVoidIssues : selectedUnmatchedIssues).value.slice()
+  const label = suspected ? '疑似划掉' : '未匹配'
   const scope = archiveScope
   if (!targets.length || issueActionBusy.value || !canReview.value) return
   const allowed = () => props.active && activeTab.value === 'issues' && archiveScope === scope && canReview.value
   const preview = targets.slice(0, 6).map(i => i.name || `第${(i.rowIndex ?? 0) + 1}行`).join('、')
   try {
     await ElMessageBox.confirm(
-      `将选中的 ${targets.length} 条未匹配记录（${preview}${targets.length > 6 ? ' 等' : ''}）标记为「仅本地留档」（发布时自动跳过，不公开给教师）？`,
-      '批量跳过未匹配记录',
+      `将选中的 ${targets.length} 条${label}记录（${preview}${targets.length > 6 ? ' 等' : ''}）标记为「仅本地留档」（发布时自动跳过，不公开给教师）？`,
+      `批量跳过${label}记录`,
       { type: 'warning', confirmButtonText: '确认批量跳过', cancelButtonText: '取消' }
     )
   } catch { return }
-  if (!allowed()) return
+  if (!allowed() || issueActionBusy.value) return
   issueActionBusy.value = true
   let completed = 0, failed = 0
   try {
@@ -4364,8 +4392,9 @@ onBeforeUnmount(() => {
         <el-button v-if="canCollect" :disabled="!selectedIssuePages.length || !ocrStatus?.available" type="primary" size="small" @click="bulkIssuePages('ocr')">批量重新识别</el-button>
         <el-button v-if="canReview" :disabled="!selectedIssuePages.length" size="small" @click="bulkIssuePages('match')">批量重新匹配</el-button>
         <el-button v-if="canReview" :disabled="!selectedIssuePages.length" size="small" @click="bulkIssuePages('year')">批量改年份</el-button>
-        <el-button v-if="canReview" :disabled="!selectedUnmatchedIssues.length" size="small" @click="bulkSkipSelectedUnmatched">批量跳过（{{ selectedUnmatchedIssues.length }}）</el-button>
-        <el-button v-if="canReview" :disabled="!selectedSuspectedVoidIssues.length" size="small" type="success" plain @click="bulkDismissSelectedSuspectedVoid">批量保留划掉（{{ selectedSuspectedVoidIssues.length }}）</el-button>
+        <el-button v-if="canReview && (!selectedSuspectedVoidIssues.length || selectedUnmatchedIssues.length)" :disabled="issueActionBusy || !selectedUnmatchedIssues.length" size="small" @click="bulkSkipSelected('unmatched')">批量跳过（{{ selectedUnmatchedIssues.length }}）</el-button>
+        <el-button v-if="canReview && selectedSuspectedVoidIssues.length" :disabled="issueActionBusy" size="small" type="warning" plain @click="bulkSkipSelected('suspected_void')">批量跳过划掉（{{ selectedSuspectedVoidIssues.length }}）</el-button>
+        <el-button v-if="canReview" :disabled="issueActionBusy || !selectedSuspectedVoidIssues.length" size="small" type="success" plain @click="bulkDismissSelectedSuspectedVoid">批量保留划掉（{{ selectedSuspectedVoidIssues.length }}）</el-button>
         <el-button v-if="canReview && suggestedNameFixIssues.length > 0" size="small" type="warning" plain @click="bulkApplySuggestedNameIssues">一键采纳历史错名（{{ suggestedNameFixIssues.length }}）</el-button>
         <span v-if="batchMatchProgress">{{ batchMatchProgress }}</span>
         <div class="batch-toolbar-spacer" />
