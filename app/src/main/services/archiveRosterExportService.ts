@@ -316,7 +316,7 @@ export function queryArchiveRosterTable(
           effectiveYm: formatYmDot(cal?.effectiveYm || ''),
           backpayMonths,
           backpayAmount,
-          reviewIssueFields: [...new Set((row.calibration?.issues??[]).map(i=>i.field))],
+          reviewIssueFields: [...new Set((row.calibration?.issues??[]).filter(i=>i.kind!=='context_missing').map(i=>i.field))],
           autoCorrectedFields: row.latestRevision && /^OCR(?:标准双向|双重算式)核验/.test(row.latestRevision.reviewer)
             ? (detail.layoutMeta?.headings??[]).filter((_,i)=>row.rawCells[i]!==row.latestRevision!.reviewedCells[i]) : [],
           matchStatus: row.matchStatus ?? 'unmatched'
@@ -818,6 +818,7 @@ export function queryArchivePersonRecords(
       teacherContext ??= buildSchoolTeacherReadContext(db, unitKey)
       const detail = getEnrichedArchivePageDetail(db, unitId, page.pageId, unitKey, teacherContext.teachers, teacherContext.byName, batch)
       const latestRunId = detail.runs[detail.runs.length - 1]?.runId ?? ''
+      const headings = detail.layoutMeta?.headings ?? []
       const pageRows = latestRunId ? detail.rows.filter((r) => r.runId === latestRunId) : detail.rows
 
       for (const row of pageRows) {
@@ -833,12 +834,58 @@ export function queryArchivePersonRecords(
           (identityLast4 && identityLast4.toLowerCase().includes(kw))
         if (!hit) continue
 
+        const rawCells = row.latestRevision?.reviewedCells ?? row.rawCells
+        const alignedObj = headings.length > 0 ? alignRowCellsToHeadings(rawCells, headings) : null
+        const alignedHeadings = alignedObj ? alignedObj.headings : headings
+        const aligned = alignedObj ? alignedObj.cells : rawCells
+        const fields = row.structured?.fields ?? {}
         const cal = row.calibration?.salary
+        const pageType = batch.pageTypes?.[page.pageId] || batch.changeType
+        const batchKind = inferRosterKind(pageType, batch.title)
+
+        const workingYears =
+          (cal?.workingYears !== null && cal?.workingYears !== undefined ? `${cal.workingYears}年` : '') ||
+          pickCellByHeading(alignedHeadings, aligned, /工作年限/) ||
+          fields['工作年限'] ||
+          ''
+        const schoolingYears =
+          pickCellByHeading(alignedHeadings, aligned, /应计学龄|学龄/) || fields['应计学龄'] || ''
+        const education =
+          pickCellByHeading(alignedHeadings, aligned, /最高学历|学历/) || fields['最高学历'] || ''
+
+        const beforeTeaching = numOrNull(pickCellByHeading(alignedHeadings, aligned, /教护津贴|教龄津贴/, 'first'))
+        const afterTeaching = numOrNull(pickCellByHeading(alignedHeadings, aligned, /教护津贴|教龄津贴/, 'last'))
+        const backpayMonths = numOrNull(pickCellByHeading(alignedHeadings, aligned, /月数/, 'last'))
+        const backpayAmount = numOrNull(pickCellByHeading(alignedHeadings, aligned, /补发金额|金额/, 'last'))
+
+        const beforePostSalary = cal?.beforePostSalary ?? null
+        const beforeGradeSalary = cal?.beforeGradeSalary ?? null
+        const beforePostAllowance = cal?.beforePostAllowance ?? null
+        const beforeLivingAllowance = cal?.beforeLivingAllowance ?? null
+        const beforeSubtotal =
+          cal?.beforeSubtotal ??
+          sumNullable([beforePostSalary, beforeGradeSalary, beforeTeaching, beforePostAllowance, beforeLivingAllowance])
+
+        const afterPostSalary = cal?.afterPostSalary ?? null
+        const afterGradeSalary = cal?.afterGradeSalary ?? null
+        const afterPostAllowance = cal?.afterPostAllowance ?? null
+        const afterLivingAllowance = cal?.afterLivingAllowance ?? null
+        const afterSubtotal =
+          cal?.afterSubtotal ??
+          sumNullable([afterPostSalary, afterGradeSalary, afterTeaching, afterPostAllowance, afterLivingAllowance])
+
+        const monthlyDelta =
+          cal?.monthlyDelta ??
+          (afterSubtotal !== null && beforeSubtotal !== null ? round2(afterSubtotal - beforeSubtotal) : null)
+
+        const beforeGradeRaw = pickCellByHeading(alignedHeadings, aligned, /^薪级$|变动前.*薪级/, 'first')
+        const afterGradeRaw = pickCellByHeading(alignedHeadings, aligned, /^薪级$|变动后.*薪级/, 'last')
+
         records.push({
           batchId: batch.batchId,
           batchTitle: batch.title || batch.batchId,
           archiveYear: rowArchiveYear(cal?.effectiveYm,batch,batch.pageYearOverrides?.[page.pageId]??batch.pageDocumentYears?.[page.pageId]),
-          changeType: batch.pageTypes?.[page.pageId] || batch.changeType,
+          changeType: pageType,
           pageId: page.pageId,
           pageNo: page.pageNo,
           fileId: page.fileId,
@@ -848,11 +895,30 @@ export function queryArchivePersonRecords(
           personCode,
           identityLast4,
           effectiveYm: formatYmDot(cal?.effectiveYm || ''),
-          beforePostLevel: cal?.beforePostLevel || '',
+          workingYears,
+          schoolingYears,
+          education,
+          beforeSubtotal,
+          beforePostLevel: cal?.beforePostLevel || (batchKind === 'new_hire_grade' ? '见习试用' : ''),
+          beforePostSalary,
+          beforeGradeLevel: formatGradeLevel(cal?.beforeGradeLevel ?? null, beforeGradeRaw),
+          beforeGradeSalary,
+          beforeTeachingAllowance: beforeTeaching,
+          beforePostAllowance,
+          beforeLivingAllowance,
+          afterSubtotal,
           afterPostLevel: cal?.afterPostLevel || '',
-          monthlyDelta: cal?.monthlyDelta ?? null,
+          afterPostSalary,
+          afterGradeLevel: formatGradeLevel(cal?.afterGradeLevel ?? null, afterGradeRaw),
+          afterGradeSalary,
+          afterTeachingAllowance: afterTeaching,
+          afterPostAllowance,
+          afterLivingAllowance,
+          monthlyDelta,
+          backpayMonths,
+          backpayAmount,
           changeSummary: row.structured?.changeSummary || '',
-          reviewIssueFields: [...new Set((row.calibration?.issues??[]).map(i=>i.field))],
+          reviewIssueFields: [...new Set((row.calibration?.issues??[]).filter(i=>i.kind!=='context_missing').map(i=>i.field))],
           autoCorrectedFields: row.latestRevision && /^OCR(?:标准双向|双重算式)核验/.test(row.latestRevision.reviewer)
             ? (detail.layoutMeta?.headings??[]).filter((_,i)=>row.rawCells[i]!==row.latestRevision!.reviewedCells[i]) : [],
           matchStatus: row.matchStatus ?? 'unmatched'

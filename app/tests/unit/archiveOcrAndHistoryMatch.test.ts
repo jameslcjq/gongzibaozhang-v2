@@ -363,7 +363,7 @@ sys.stdout.buffer.write(json.dumps(out, ensure_ascii=False).encode("utf-8"))
       // 初始 run 2 行 + forcedTurn=2 run 2 行 = 4 行，崩溃 run 不应破坏既有行
       expect(getArchivePageDetail(db, unit.unitId, pageId).rows).toHaveLength(4)
       const failed = getArchivePageDetail(db, unit.unitId, pageId)
-      expect(failed.orientationReview?.message).toContain('待人工处理')
+      expect(failed.orientationReview?.message).toContain('待人工核验')
       expect(failed.layoutMeta?.turn).toBe(2)
       expect(failed.runs.at(-1)?.runId).toBe(rotatedRes.runId)
       expect(listArchiveBatchPages(db, unit.unitId, '2026-OCR测试')[0].needsOrientationReview).toBe(true)

@@ -1091,12 +1091,20 @@ export function archiveHubContentRevision(db: Database, unitId: string, detail: 
   })).digest('hex')
 }
 
+function hasBlockingCalibrationIssue(row: ArchivePageDetail['rows'][number]): boolean {
+  return (row.calibration?.issues ?? []).some((i) => i.kind !== 'context_missing')
+}
+
 function isAutomaticPageReady(detail:ArchivePageDetail):boolean {
   if(!detail.page.runCount || detail.orientationReview || !detail.layoutMeta?.bands.length || detail.layoutMeta.templateVerified===false) return false
-  return !detail.rows.some(r=>r.runId===detail.runs.at(-1)?.runId &&
-    (['duplicate_name','suspected_void','unmatched'].includes(r.matchStatus??'') ||
+  const latestRows = detail.rows.filter(r=>r.runId===detail.runs.at(-1)?.runId)
+  const hasBlocking = latestRows.some(r=>
+    (['duplicate_name','suspected_void'].includes(r.matchStatus??'') ||
       (r.kind==='unknown' && !r.voided && r.matchStatus!=='local_only') ||
-      (detail.layoutMeta?.templateVerified===true && r.matchStatus==='ready' && ((r.calibration?.issues.length??0)>0||checkArchiveArithmetic(r.latestRevision?.reviewedCells??r.rawCells,detail.layoutMeta.headings).conflict))))
+      (detail.layoutMeta?.templateVerified===true && r.matchStatus==='ready' && (hasBlockingCalibrationIssue(r)||checkArchiveArithmetic(r.latestRevision?.reviewedCells??r.rawCells,detail.layoutMeta.headings).conflict))))
+  if (hasBlocking) return false
+  if (latestRows.some(r=>r.matchStatus==='unmatched') && !latestRows.some(r=>r.matchStatus==='ready')) return false
+  return true
 }
 type AutoTarget={pageId:string;batchId:string;revision:string}
 const automaticPlanCache=new WeakMap<Database,Map<string,{token:string;time:number;targets:AutoTarget[]}>>()
@@ -1207,7 +1215,7 @@ async function publishArchivePageToHubLocked(
   }
 
   if(getArchivePageBusinessYear(db,unitId,input.pageId)===0)throw new Error('归属年份仍待确认，请确认整页年份后发布')
-  if(detail.layoutMeta?.templateVerified===false || (detail.layoutMeta?.templateVerified===true && detail.rows.some(r=>r.runId===detail.runs.at(-1)?.runId&&r.matchStatus==='ready'&&((r.calibration?.issues.length??0)>0||checkArchiveArithmetic(r.latestRevision?.reviewedCells??r.rawCells,detail.layoutMeta!.headings).conflict)))){
+  if(detail.layoutMeta?.templateVerified===false || (detail.layoutMeta?.templateVerified===true && detail.rows.some(r=>r.runId===detail.runs.at(-1)?.runId&&r.matchStatus==='ready'&&(hasBlockingCalibrationIssue(r)||checkArchiveArithmetic(r.latestRevision?.reviewedCells??r.rawCells,detail.layoutMeta!.headings).conflict)))){
     throw new Error('表格版式或金额算式仍待确认，不允许自动或手工发布该页')
   }
 

@@ -895,7 +895,17 @@ const salaryApi = {
     searchPersonRecords: (
       query: string
     ): Promise<import('@shared/archiveTypes').ArchivePersonRecordsResult> =>
-      ipcRenderer.invoke('payroll-archive:person-records', query)
+      ipcRenderer.invoke('payroll-archive:person-records', query),
+    recomputeRules: (
+      input?: import('@shared/archiveTypes').ArchiveRecomputeRulesInput
+    ): Promise<import('@shared/archiveTypes').ArchiveRecomputeRulesResult> =>
+      ipcRenderer.invoke('payroll-archive:recompute-rules', input),
+    setPagesDiscarded: (
+      input: import('@shared/archiveTypes').ArchiveSetPagesDiscardedInput
+    ): Promise<{ updatedCount: number }> =>
+      ipcRenderer.invoke('payroll-archive:set-pages-discarded', input),
+    deletePages: (pageIds: string[]): Promise<import('@shared/archiveTypes').ArchiveDeletePagesResult> =>
+      ipcRenderer.invoke('payroll-archive:delete-pages', pageIds)
   },
   personnelBudget: {
     detectFiles: (): Promise<import('@shared/personnelBudgetTypes').DetectedBudgetFilesResult> =>

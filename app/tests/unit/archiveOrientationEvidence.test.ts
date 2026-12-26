@@ -67,4 +67,23 @@ describe('方向有独立证据，不要求工资语义表头全部验证',()=>{
   expect(classified.rows[0].cells).toEqual(p.rows[0])
   expect(classified.rows.slice(1).every(r=>r.kind==='main')).toBe(true)
  })
+ it('尾页附带大量预印空白序号行或噪点空行时仍可接受真实行，非工资单仍保持拒绝',()=>{
+  const p=roster(0,1,23,false,true)
+  const blankNumbered=Array.from({length:10},(_,k)=>Array.from({length:23},(_,j)=>j===0?String(113+k):j===7?'|':''))
+  const noiseOnly=Array.from({length:4},()=>Array.from({length:23},(_,j)=>j===5?'—':''))
+  const withBlanks:ArchiveOcrWorkerPayload={
+   ...p,
+   rows:[...p.rows,...blankNumbered,...noiseOnly],
+   bands:Array.from({length:15},(_,i)=>[300+i*40,340+i*40]),
+   warnings:Array.from({length:15},()=> '未知版式')
+  }
+  expect(archiveOrientationEvidence(withBlanks).accepted).toBe(true)
+
+  // 纯非工资表（无人员身份标记）即使有空白行也必须拒绝
+  const nonSalary:ArchiveOcrWorkerPayload={
+   ...withBlanks,
+   rows:[Array.from({length:23},(_,j)=>j===0?'1':j===2?'补助明细':''),...blankNumbered,...noiseOnly]
+  }
+  expect(archiveOrientationEvidence(nonSalary).accepted).toBe(false)
+ })
 })

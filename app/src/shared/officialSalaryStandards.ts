@@ -1511,7 +1511,7 @@ export function normalizeOfficialPostLevel(raw: unknown): string {
 
 /** 解析薪级文本（「13级」「13 级」「13」）为 1~65 整数。 */
 export function parseOfficialGradeNumber(raw: unknown): number | null {
-  const s = String(raw ?? '').replace(/[\s　]/g, '')
+  const s = String(raw ?? '').replace(/^[\s　|｜]+|[\s　|｜]+$/g, '').replace(/[\s　]/g, '')
   if (!s || /^[-—–_]+$/.test(s)) return null
   const m = /^(\d{1,2})级?$/.exec(s)
   if (!m) return null
@@ -1698,7 +1698,7 @@ export type ArchiveRowCalibrationResult = {
 }
 
 function parseMoneyCell(raw: unknown): number | null {
-  const s = String(raw ?? '').replace(/[\s,，￥¥元]/g, '').trim()
+  const s = String(raw ?? '').replace(/^[\s|｜]+|[\s|｜]+$/g, '').replace(/[\s,，￥¥元]/g, '').trim()
   if (!s || /^[-—–_]+$/.test(s)) return null
   if (!/^-?\d+(?:\.\d{1,2})?$/.test(s)) return null
   const n = Number(s)
@@ -1755,7 +1755,7 @@ function nearestSuggested(actual: number, allowed: readonly number[]): number[] 
 export function alignRowCellsToHeadings(cells:readonly string[],headings:readonly string[],_verified=false):{cells:string[];headings:string[];shifted:boolean}{
   return {cells:cells.map(c=>String(c??'').trim()),headings:headings.map(h=>String(h??'').trim()),shifted:false}
 }
-type StrictContext = { changeType?: string; unitName?: string; title?: string }
+type StrictContext = { changeType?: string; unitName?: string; title?: string; approvalDate?: string }
 type StandardCorrection = { index:number; previous:string; value:string; basis:string }
 function strictSalaryChecks(cells: readonly string[], headings: readonly string[], salary: ArchiveRowCalibratedSalary,
   options: StrictContext): { issues: ArchiveRowCalibrationIssue[]; corrections: StandardCorrection[]; checkedRuleCount:number } {
@@ -1772,16 +1772,30 @@ function strictSalaryChecks(cells: readonly string[], headings: readonly string[
   const raise=val(idx(/提高10%|提高百分之十/))
   const raised=/^(是|√|✓|10%|提高)$/.test(raise)?true:/^(否|×|不提高|0)$/.test(raise)?false:null
   const standardAdjustment=options.changeType==='salary_standard'||/调整工资标准|工资标准调整/.test(options.title??'')
+  const isGradePromotion=options.changeType==='grade_promotion'||/每年一次晋级|年度晋级|正常晋级/.test(options.title??'')
+  const isProbationRegular=options.changeType==='probation_regular'||/工资定级|转正定级|初次定级|新参加工作/.test(options.title??'')
+  const isHistoricalPre2018=Boolean(month&&month<'2018-07')
   const version=month&&month>='2018-07'?inferStandardVersionByYm(month):null
   const prior: SalaryStandardVersion|null=version==='2024'?'2021':version==='2021'?'2018':null
   const transition=standardAdjustment&&(month==='2024-07'||month==='2021-10')
+  const effNum=Number(String(month||'').replace(/[^\d]/g,'').slice(0,6))||0
   // Missing date or unresolved transition cannot be used for an automatic change.
-  const versionFor=(side:string)=>side==='变动前'&&standardAdjustment?(transition?prior:null):version
+  // For non-standard-adjustment rosters (promotion/post/regularization), allow transition-period
+  // dual-version tolerance (2024.07~2025.02 -> 2024/2021; 2021.10~2022.06 -> 2021/2018).
+  const versionsFor=(side:string):SalaryStandardVersion[]=>{
+    if(!version)return []
+    if(side==='变动前'&&standardAdjustment)return transition&&prior?[prior]:[]
+    if(!standardAdjustment&&version==='2024'&&effNum>=202407&&effNum<=202502)return ['2024','2021']
+    if(!standardAdjustment&&version==='2021'&&effNum>=202110&&effNum<=202206)return ['2021','2018']
+    return [version]
+  }
   const sharedPost=idx(/^(岗位等级|岗位|聘任岗位)$/)
   const sharedGrade=idx(/^薪级(?:等级)?$/)
   const work=idx(/工作年限|工龄/), study=idx(/应计学龄|学龄/)
-  const years=work>=0&&study>=0? [parseWorkingYears(val(work)),parseWorkingYears(val(study))]:[null,null]
-  const exactYears=years[0]!==null&&years[1]!==null?years[0]+years[1]:null
+  const workYears=work>=0?parseWorkingYears(val(work)):null
+  const studyRaw=study>=0?val(study):''
+  const studyYears=study>=0?(/^[-—–]+$/.test(studyRaw)?0:parseWorkingYears(studyRaw)):null
+  const exactYears=workYears!==null&&studyYears!==null?workYears+studyYears:work<0&&isProbationRegular&&studyYears!==null?1+studyYears:null
   const rowContext=val(idx(/人员类别|人员类型/))
   const amountRole=/岗位工资|职务工资|薪级工资|级别工资|见习工资|试用工资|岗位津贴|义教津贴|生活补贴|义教补贴/
   const subtotal=(side:string)=>idx(new RegExp('^'+side+'(?:小计|工资合计)$'))
@@ -1796,7 +1810,8 @@ function strictSalaryChecks(cells: readonly string[], headings: readonly string[
     return sum===Math.round(money(total)!*100)
   }
   for(const side of ['变动前','变动后']){
-    const v=versionFor(side)
+    const sideCorrections: StandardCorrection[] = []
+    const vs=versionsFor(side)
     const pl=idx(new RegExp('^'+side+'(?:岗位等级|岗位|聘任岗位)$')), gl=idx(new RegExp('^'+side+'薪级(?:等级)?$'))
     const pi=pl>=0?pl:sharedPost, gi=gl>=0?gl:sharedGrade
     const pa=idx(new RegExp('^'+side+'(?:岗位工资|职务工资)$')), ga=idx(new RegExp('^'+side+'(?:薪级工资|级别工资)$'))
@@ -1804,25 +1819,42 @@ function strictSalaryChecks(cells: readonly string[], headings: readonly string[
     if(probation>=0&&(money(probation)??0)>0&&[pa,ga].every(j=>j<0||money(j)===0||/^[-—–]*$/.test(val(j))))continue
     const post=normalizeOfficialPostLevel(val(pi))
     const grade=parseOfficialGradeNumber(val(gi))
+    // 见习/试用期工资直接印在岗位工资列且无薪级工资时（如新进定级表变动前），不套用正式岗级标准表，防止误判为技工等其他系列
+    if((post==='见习试用'||/见习|试用/.test(val(pi)))&&(ga<0||money(ga)===null||money(ga)===0||/^[-—–！!]*$/.test(val(ga))))continue
+    // 23 列精简版新进定级表无岗位等级列：变动前薪级/薪级工资为空或横杠杂点，且其余金额之和精确等于变动前小计时，视为见习期空薪级
+    if(side==='变动前'&&isProbationRegular&&pi<0){
+      const isBlankOrNoise=(s:string)=>!s||/^[-—–_－=~·•.,，、'’`"!！|｜:：;；]+$/.test(s)
+      if((gi<0||isBlankOrNoise(val(gi)))&&(ga<0||isBlankOrNoise(val(ga)))){
+        const totalIdx=subtotal('变动前'),totalVal=money(totalIdx)
+        if(totalVal!==null){
+          const parts=hs.map((h,j)=>h.startsWith('变动前')&&amountRole.test(h)&&j!==ga?j:-1).filter(j=>j>=0)
+          const partVals=parts.map(j=>money(j))
+          if(parts.length>=2&&partVals.every(v=>v!==null)&&partVals.reduce((acc,v)=>acc!+Math.round(v!*100),0)===Math.round(totalVal*100))continue
+        }
+      }
+    }
     const available=(fixedPost:string)=>{
-      if(!v)return []
-      const std=OFFICIAL_BASIC_SALARY_STANDARDS[v]
+      if(!vs.length)return []
       const tracks:SalaryTrackKey[]=['tech','compulsory','mgmt','staff','worker']
-      return tracks.flatMap(track=>{
-        if(track==='compulsory'&&(school==='general'||raised===false))return []
-        if(track==='tech'&&school==='compulsory')return []
-        if(/工勤|工人/.test(rowContext)&&track!=='worker')return []
-        if(/管理/.test(rowContext)&&track!=='mgmt'&&track!=='staff')return []
-        if(/专技|专业技术/.test(rowContext)&&track!=='tech'&&track!=='compulsory')return []
-        if(fixedPost&&!std[track].posts[fixedPost])return []
-        const raises=track==='compulsory'?[false]:raised===null?[false,true]:[raised]
-        return raises.map(r=>({track, standard:std[track], amount:(n:number)=>r?applyRaiseTenPercent(n):n}))
+      return vs.flatMap(ver=>{
+        const std=OFFICIAL_BASIC_SALARY_STANDARDS[ver]
+        return tracks.flatMap(track=>{
+          if(track==='compulsory'&&(school==='general'||raised===false))return []
+          if(track==='tech'&&school==='compulsory')return []
+          if(/工勤|工人/.test(rowContext)&&track!=='worker')return []
+          if(/管理/.test(rowContext)&&track!=='mgmt'&&track!=='staff')return []
+          if(/专技|专业技术/.test(rowContext)&&track!=='tech'&&track!=='compulsory')return []
+          if(fixedPost&&!std[track].posts[fixedPost])return []
+          const raises=track==='compulsory'?[false]:raised===null?[false,true]:[raised]
+          return raises.map(r=>({ver, track, standard:std[track], amount:(n:number)=>r?applyRaiseTenPercent(n):n}))
+        })
       })
     }
     const pair=(li:number,mi:number,isGrade:boolean)=>{
       if(mi<0)return // unprinted optional column is not a missing value
+      if(isHistoricalPre2018)return // 2018-07 之前的老档案不套用 2018+ 标准表，保留算式核验
       if(li<0){issue(mi,hs[mi],'工资列已打印，但等级列无法定位；不能反推修正','context_missing');return}
-      if(!v){issue(mi,hs[mi],'实际起薪年月或调标前后版本不能唯一确定','context_missing');return}
+      if(!vs.length){issue(mi,hs[mi],'实际起薪年月或调标前后版本不能唯一确定','context_missing');return}
       const pairs=new Map<string,{level:string;amount:number}>()
       let contexts=available(isGrade?post:'')
       // An independently consistent second pair may narrow the context. Conflicting pair
@@ -1830,6 +1862,8 @@ function strictSalaryChecks(cells: readonly string[], headings: readonly string[
       const corroborated=contexts.filter(c=>isGrade?Boolean(post&&money(pa)!==null&&c.standard.posts[post]&&c.amount(c.standard.posts[post])===money(pa)):
         grade!==null&&money(ga)!==null&&Boolean(c.standard.grades[grade-1])&&c.amount(c.standard.grades[grade-1])===money(ga))
       if(corroborated.length)contexts=corroborated
+      const activeVers=[...new Set(contexts.map(c=>c.ver))]
+      const verLabel=activeVers.join('/')
       for(const c of contexts){
         const rows=isGrade?c.standard.grades.map((n,k)=>[String(k+1),n] as const):Object.entries(c.standard.posts)
         for(const [level,n] of rows){
@@ -1849,13 +1883,15 @@ function strictSalaryChecks(cells: readonly string[], headings: readonly string[
       const reverseLevels=[...new Set(reverse.map(p=>p.level))]
       const ownLevel=li===pl||li===gl // shared levels cannot be corrected from one side
       if(levelRecognized&&forwardAmounts.length===1&&(!amountRecognized||equation(mi,forwardAmounts[0])===true)&&equation(mi,forwardAmounts[0])!==false){
-        add(mi,String(forwardAmounts[0]),`${v}适用标准：等级唯一对应金额`)
+        add(mi,String(forwardAmounts[0]),`${verLabel}适用标准：等级唯一对应金额`)
       }
-      if(amountRecognized&&ownLevel&&reverseLevels.length===1&&(!levelRecognized||equation(mi,observedAmount!)===true)&&equation(mi,observedAmount!)!==false){
-        add(li,isGrade?reverseLevels[0]+'级':reverseLevels[0],`${v}适用标准：金额唯一对应等级`)
+      const postSeries=(lvl:string)=>/^专技/.test(lvl)?'tech':/^管理/.test(lvl)?'mgmt':/^技工|普工/.test(lvl)?'worker':/职员/.test(lvl)?'staff':/见习|试用/.test(lvl)?'probation':''
+      const sameSeries=isGrade||!observedLevel||!postSeries(observedLevel)||postSeries(observedLevel)===postSeries(reverseLevels[0]??'')
+      if(amountRecognized&&ownLevel&&reverseLevels.length===1&&sameSeries&&(!levelRecognized||equation(mi,observedAmount!)===true)&&equation(mi,observedAmount!)!==false){
+        add(li,isGrade?reverseLevels[0]+'级':reverseLevels[0],`${verLabel}适用标准：金额唯一对应等级`)
       }
       checkedRuleCount++
-      if(candidates.size===1)corrections.push([...candidates.values()][0])
+      if(candidates.size===1)sideCorrections.push([...candidates.values()][0])
       issue(mi,hs[mi],`等级与金额不一致；合法金额：${forwardAmounts.join('/')||'无法确定'}；合法等级：${reverseLevels.join('/')||'无法确定'}`, !val(mi)||!val(li)?'required_missing':'standard_mismatch',forwardAmounts)
     }
     pair(pi,pa,false);pair(gi,ga,true)
@@ -1863,17 +1899,40 @@ function strictSalaryChecks(cells: readonly string[], headings: readonly string[
       const i=idx(re);if(i<0)continue
       if(!month||month<'2022-01')continue
       const observed=money(i)
-      if(observed===null){issue(i,hs[i],'已打印津补贴值缺失','required_missing');continue}
-      if(!school||kind==='post'&&(exactYears===null||!post)){issue(i,hs[i],'学校类型、工龄和应计学龄须可靠确认，不能猜测档位','context_missing');continue}
-      const tier=exactYears!>=40?4:exactYears!>=30?3:exactYears!>=20?2:exactYears!>=10?1:0
-      const allowed=kind==='living'?(school==='compulsory'?SHUYANG_COMPULSORY_LIVING_ALLOWANCE:SHUYANG_GENERAL_LIVING_ALLOWANCE):(school==='compulsory'?SHUYANG_COMPULSORY_POST_ALLOWANCE:SHUYANG_GENERAL_POST_ALLOWANCE)[post]?.[tier]
-      if(allowed===undefined)continue
+      const rawText=val(i)
+      const allowanceSchool=/义教津贴|义教补贴/.test(hs[i])?'compulsory':/岗位津贴|生活补贴/.test(hs[i])?'general':school
+      const resolveAllowed=():number[]=>{
+        if(!allowanceSchool||(kind==='post'&&(exactYears===null||!post)))return []
+        const tierOf=(y:number)=>y>=40?4:y>=30?3:y>=20?2:y>=10?1:0
+        const postTable=allowanceSchool==='compulsory'?SHUYANG_COMPULSORY_POST_ALLOWANCE:SHUYANG_GENERAL_POST_ALLOWANCE
+        const livingStd=allowanceSchool==='compulsory'?SHUYANG_COMPULSORY_LIVING_ALLOWANCE:SHUYANG_GENERAL_LIVING_ALLOWANCE
+        const approvalYear=options.approvalDate&&/^\d{4}-/.test(options.approvalDate)?Number(options.approvalDate.slice(0,4)):0
+        const effYear=month&&/^\d{4}-/.test(month)?Number(month.slice(0,4)):0
+        const crossYearDelta=side==='变动后'&&approvalYear>=1990&&effYear>approvalYear&&effYear-approvalYear<=2?effYear-approvalYear:0
+        const candidateYears=exactYears===null?[]:side==='变动前'&&isGradePromotion&&exactYears>1?[...new Set([exactYears-1,exactYears])]:crossYearDelta>0?[...new Set([exactYears,exactYears+crossYearDelta])]:[exactYears]
+        return kind==='living'?[livingStd]:[...new Set(candidateYears.map(y=>postTable[post]?.[tierOf(y)]).filter((v):v is number=>v!==undefined&&v>0))]
+      }
+      if(observed===null){
+        const allowedList=rawText?resolveAllowed():[]
+        if(allowedList.length===1&&equation(i,allowedList[0])===true){
+          checkedRuleCount++
+          issue(i,hs[i],`标准 ${allowedList[0]}，识别 ${rawText}`,'standard_mismatch',allowedList)
+          sideCorrections.push({index:i,previous:rawText,value:String(allowedList[0]),basis:'明确学校类型及工龄+应计学龄档位，独立小计核验'})
+          continue
+        }
+        issue(i,hs[i],'已打印津补贴值缺失','required_missing');continue
+      }
+      if(!allowanceSchool||kind==='post'&&(exactYears===null||!post)){issue(i,hs[i],'学校类型、工龄和应计学龄须可靠确认，不能猜测档位','context_missing');continue}
+      const allowedList=resolveAllowed()
+      if(!allowedList.length)continue
       checkedRuleCount++
-      if(observed!==allowed){issue(i,hs[i],`标准 ${allowed}，识别 ${observed}`,'standard_mismatch',[allowed]);if(equation(i,allowed)===true)corrections.push({index:i,previous:val(i),value:String(allowed),basis:'明确学校类型及工龄+应计学龄档位，独立小计核验'})}
+      if(!allowedList.includes(observed)){issue(i,hs[i],`标准 ${allowedList.join('/')}，识别 ${observed}`,'standard_mismatch',allowedList);if(allowedList.length===1&&equation(i,allowedList[0])===true)sideCorrections.push({index:i,previous:val(i),value:String(allowedList[0]),basis:'明确学校类型及工龄+应计学龄档位，独立小计核验'})}
     }
+    // Multiple simultaneous changes on the SAME side could depend on each other;
+    // independent single corrections on 变动前 and 变动后 are evaluated separately.
+    if(sideCorrections.length===1)corrections.push(sideCorrections[0])
   }
-  // Multiple simultaneous changes could depend on each other. Defer rather than silently solve ambiguous rows.
-  return {issues,corrections:corrections.length===1?corrections:[],checkedRuleCount}
+  return {issues,corrections,checkedRuleCount}
 }
 
 

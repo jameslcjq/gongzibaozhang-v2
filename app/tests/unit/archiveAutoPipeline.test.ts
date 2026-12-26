@@ -63,6 +63,8 @@ import {
 } from '../../src/main/services/archivePublishService'
 import { scanArchiveImages, processWatchedArchiveImageFile } from '../../src/main/services/archiveImportWatcher'
 import { queryArchiveRosterPage, sliceRoster, queryArchiveRosterTable, queryArchivePersonRecords } from '../../src/main/services/archiveRosterExportService'
+import { fillStoredHeaderGaps, recomputeArchivePagesRules } from '../../src/main/services/archiveRuleRecomputeService'
+import { getArchivePageDetail, saveArchiveReviewRevision } from '../../src/main/services/archiveService'
 
 // 最小合法 PNG 字节（1x1 像素）
 const VALID_PNG = Buffer.from(
@@ -1092,5 +1094,178 @@ describe('阶段 2：工资档案极简自动化流水线（监听入库 / 划�
     expect(result.pageDocumentYears[pageA]).toBe(2025)
     expect(result.payrollYears).toContain(2024)
 
+  })
+
+  it('纯规则重算免重跑 OCR：自动补全表头空位、同批复用、撤销过时自动纠偏、保留人工修改，且按人查档返回完整前后薪资字段', () => {
+    const unit = ensureArchiveUnit(db, 'TEST-SCHOOL-01')
+    const imported = importArchiveBatchFiles(db, originalsRoot, {
+      unitId: unit.unitId,
+      batchId: '2024-recompute-batch',
+      actor: '财务甲',
+      files: [
+        { fileName: 'r1.png', pageNo: 1, bytes: VALID_PNG },
+        { fileName: 'r2.png', pageNo: 2, bytes: VALID_PNG_2 }
+      ]
+    })
+    const page1 = imported.items[0].pageId
+    const page2 = imported.items[1].pageId
+
+    const rawHeadings1 = [
+      '序号', '人员编号', '姓名', '性别', '工作时间', '工作年限', '最高学历', '岗位',
+      '变动前小计', '变动前岗位工资', '变动前薪级', '变动前薪级工资',
+      '变动后小计', '变动后岗位工资', '列15', '变动后薪级工资',
+      '列17', '起薪年月', '列19', '列20'
+    ]
+    const rows1 = [
+      ['1', 'P1001', '张明', '男', '2008.09', '16年', '大学本科', '专技10级', '3700', '2200', '16级', '1500', '4000', '2400', '17级', '1600', '300', '2024.01', '3', '900'],
+      ['2', 'P1004', '李雷', '男', '2014.09', '10年', '大学本科', '专技11级', '3200', '2000', '12级', '1200', '3500', '2200', '13级', '1300', '300', '2024.01', '3', '900']
+    ]
+    const gapPreview = fillStoredHeaderGaps(rawHeadings1, rows1, 'grade_promotion')
+    expect(gapPreview.allFilled).toBe(true)
+    expect(gapPreview.headings[14]).toBe('变动后薪级')
+    expect(gapPreview.headings[16]).toBe('月增资额')
+    expect(gapPreview.headings[18]).toBe('补发月数')
+    expect(gapPreview.headings[19]).toBe('补发金额')
+
+    // 反向对称补全：变动前薪级缺失、变动后薪级已知
+    const reverseHeadings = [...rawHeadings1]
+    reverseHeadings[10] = '列11'
+    reverseHeadings[14] = '变动后薪级'
+    const reversePreview = fillStoredHeaderGaps(reverseHeadings, rows1, 'grade_promotion')
+    expect(reversePreview.allFilled).toBe(true)
+    expect(reversePreview.headings[10]).toBe('变动前薪级')
+
+    const run1 = recordArchiveOcrRun(db, {
+      unitId: unit.unitId,
+      pageId: page1,
+      engine: 'rapidocr',
+      template: 'unverified-20col',
+      rotation: 0,
+      rows: rows1.map((cells) => ({ kind: 'main' as const, cells })),
+      actor: '财务甲'
+    })
+    const xs = Array.from({ length: 21 }, (_, idx) => idx * 50)
+    db.prepare(
+      `INSERT INTO archive_jobs(unit_id, job_id, job_kind, status, target_ref, engine_version, payload_json, attempts, created_by)
+       VALUES(?, 'ocr-recompute-1', 'ocr', 'succeeded', ?, 'eng', ?, 1, '财务甲')`
+    ).run(
+      unit.unitId,
+      page1,
+      JSON.stringify({
+        runId: run1.runId,
+        template: 'unverified-20col',
+        turn: 0,
+        angle: 0,
+        width: 1100,
+        height: 800,
+        xs,
+        bands: [[180, 230], [230, 280]],
+        headings: rawHeadings1,
+        warnings: ['未知版式', ''],
+        suspectedVoidIndices: [],
+        templateVerified: false,
+        document: {
+          title: '2024年事业单位工作人员每年一次晋级花名册',
+          changeType: 'grade_promotion',
+          explicitYear: 2024,
+          approvalDate: '2024-03-10',
+          pageTotal: 2,
+          pageNumber: 1
+        }
+      })
+    )
+
+    // 第 1 行模拟旧版自动纠偏留下的过时修改（应被重算恢复原值），第 2 行模拟财务人工修改（必须保留）
+    const badAutoCells = [...rows1[0]]
+    badAutoCells[7] = '管理9级'
+    saveArchiveReviewRevision(
+      db,
+      unit.unitId,
+      { pageId: page1, rowId: run1.rowIds[0], runId: run1.runId, reviewedCells: badAutoCells },
+      'OCR标准双向核验：旧版误判'
+    )
+    const manualCells = [...rows1[1]]
+    manualCells[12] = '3550'
+    saveArchiveReviewRevision(
+      db,
+      unit.unitId,
+      { pageId: page1, rowId: run1.rowIds[1], runId: run1.runId, reviewedCells: manualCells },
+      '财务甲'
+    )
+
+    // 第 2 页：表头大多缺失，靠 Pass 2 同批同文档相邻页复用升级为 templateVerified=true
+    const rows2 = [
+      ['3', 'P1001', '张明', '男', '2008.09', '16年', '大学本科', '专技10级', '3700', '2200', '16级', '1500', '4000', '2400', '17级', '1600', '300', '2024.01', '3', '900'],
+      ['4', 'P1004', '李雷', '男', '2014.09', '10年', '大学本科', '专技11级', '3200', '2000', '12级', '1200', '3500', '2200', '13级', '1300', '300', '2024.01', '3', '900']
+    ]
+    const run2 = recordArchiveOcrRun(db, {
+      unitId: unit.unitId,
+      pageId: page2,
+      engine: 'rapidocr',
+      template: 'unverified-20col',
+      rotation: 0,
+      rows: rows2.map((cells) => ({ kind: 'main' as const, cells })),
+      actor: '财务甲'
+    })
+    db.prepare(
+      `INSERT INTO archive_jobs(unit_id, job_id, job_kind, status, target_ref, engine_version, payload_json, attempts, created_by)
+       VALUES(?, 'ocr-recompute-2', 'ocr', 'succeeded', ?, 'eng', ?, 1, '财务甲')`
+    ).run(
+      unit.unitId,
+      page2,
+      JSON.stringify({
+        runId: run2.runId,
+        template: 'unverified-20col',
+        turn: 0,
+        angle: 0,
+        width: 1100,
+        height: 800,
+        xs,
+        bands: [[180, 230], [230, 280]],
+        headings: Array.from({ length: 20 }, (_, i) => (i === 2 ? '姓名' : `列${i + 1}`)),
+        warnings: ['未知版式', ''],
+        suspectedVoidIndices: [],
+        templateVerified: false,
+        document: {
+          title: '2024年事业单位工作人员每年一次晋级花名册',
+          changeType: 'grade_promotion',
+          explicitYear: 2024,
+          approvalDate: '2024-03-10',
+          pageTotal: 2,
+          pageNumber: 2
+        }
+      })
+    )
+
+    const summary = recomputeArchivePagesRules(db, unit.unitId, unit.unitKey, '财务甲')
+    expect(summary.failedPages).toEqual([])
+    expect(summary.recomputedPages).toBe(2)
+    expect(summary.newlyVerifiedPages).toBe(2)
+    expect(summary.restoredRevisionRows).toBe(1)
+    expect(summary.skippedManualRows).toBe(1)
+    expect(summary.matchedReadyRows).toBe(4)
+
+    const detail1 = getArchivePageDetail(db, unit.unitId, page1)
+    const detail2 = getArchivePageDetail(db, unit.unitId, page2)
+    expect(detail1.layoutMeta?.templateVerified).toBe(true)
+    expect(detail2.layoutMeta?.templateVerified).toBe(true)
+    expect(detail1.rows[0].latestRevision?.reviewedCells[7]).toBe('专技10级')
+    expect(detail1.rows[1].latestRevision?.reviewedCells[12]).toBe('3550')
+
+    // 验证「按人查档」返回完整前后薪资字段（供个人变动履历表使用）
+    const personRes = queryArchivePersonRecords(db, unit.unitId, unit.unitKey, '张明')
+    expect(personRes.records.length).toBeGreaterThanOrEqual(2)
+    const rec = personRes.records[0]
+    expect(rec.beforePostSalary).toBe(2200)
+    expect(rec.afterPostSalary).toBe(2400)
+    expect(rec.beforeGradeSalary).toBe(1500)
+    expect(rec.afterGradeSalary).toBe(1600)
+    expect(rec.beforeSubtotal).toBe(3700)
+    expect(rec.afterSubtotal).toBe(4000)
+    expect(rec.monthlyDelta).toBe(300)
+    expect(rec.backpayMonths).toBe(3)
+    expect(rec.backpayAmount).toBe(900)
+    expect(rec.workingYears).toBe('16年')
+    expect(rec.education).toBe('大学本科')
   })
 })

@@ -29,7 +29,7 @@ import {
   detectArchiveImageFormat, readArchiveOriginal
 } from './archiveStorage'
 import { ensureArchiveUnit, importArchiveBatchFiles } from './archiveService'
-import { archiveOcrEpoch, closeArchiveOcrPersistentWorkers, getArchiveOcrEngineStatus, runArchivePageOcr } from './archiveOcrService'
+import { archiveOcrEpoch, closeArchiveOcrPersistentWorkers, getArchiveOcrEngineStatus, reverifyBatchUnverifiedPagesWithPeer, runArchivePageOcr } from './archiveOcrService'
 import { autoMatchArchivePageRows } from './archiveAutoMatchService'
 
 const WATCHER_SETTING_KEY = 'local.archive-watcher-enabled'
@@ -205,13 +205,28 @@ export async function runAutoOcrAndMatchForPage(
     return { ocrRan: false }
   }
   try {
-    await runArchivePageOcr(db, originalsRoot, {
+    const ocrResult = await runArchivePageOcr(db, originalsRoot, {
       unitId: input.unitId,
       pageId: input.pageId,
       actor: input.actor,
       forbiddenRoots: input.forbiddenRoots
     })
     autoMatchArchivePageRows(db, input.unitId, input.pageId, input.unitKey, input.actor)
+    if (ocrResult.template.startsWith('grid-')) {
+      try {
+        const reverified = await reverifyBatchUnverifiedPagesWithPeer(db, originalsRoot, {
+          unitId: input.unitId,
+          sourcePageId: input.pageId,
+          actor: input.actor,
+          forbiddenRoots: input.forbiddenRoots
+        })
+        for (const revPageId of reverified) {
+          autoMatchArchivePageRows(db, input.unitId, revPageId, input.unitKey, input.actor)
+        }
+      } catch {
+        // 回捞复核失败不影响当前页入库结果
+      }
+    }
     return { ocrRan: true }
   } catch (error) {
     return { ocrRan: false, ocrError: error instanceof Error ? error.message : String(error) }

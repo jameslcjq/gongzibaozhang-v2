@@ -492,16 +492,37 @@ export function archiveOrientationEvidence(page: ArchiveOcrWorkerPayload): {
   const isPerson=(v:string)=>/^(?:男|女)$/.test(v)||isDate(v)||/^(?:专技|专业技术|管理|工勤|技术工|职员|见习|试用|\d{1,2}级)/.test(v)
   const isStrongIdentity=(v:string)=>/^(?:男|女)$/.test(v)||isDate(v)
   const normalized=rows.map(row=>row.map(normalize))
+  const isBlankOrNoise=(v:string)=>!v||/^[-—–_－=~·•.,!！|]+$/.test(v)
+  const isSingleSymbolNoise=(v:string)=>isBlankOrNoise(v)||(v.length===1&&!/[\p{Script=Han}\d]/u.test(v))
+  const isNonDataOrientationRow=(cells:string[],rowIdx:number)=>{
+    if(cells.every(isSingleSymbolNoise))return true
+    // Pre-printed blank numbered row (serial in col 0, rest empty/dash/single noise char).
+    if(/^\d{1,4}$/.test(cells[0]??'')&&cells.slice(1).every(isSingleSymbolNoise))return true
+    // Single stray noise token without any person/amount/date content.
+    const substantive=cells.filter(v=>!isSingleSymbolNoise(v))
+    if(substantive.length<=1&&!substantive.some(v=>isName(v)||isAmount(v)||isDate(v)))return true
+    // Printed column-index banner row: ['1','2','3',...,'24'].
+    if(cells.length>=8&&cells.filter((v,j)=>v===String(j+1)).length>=Math.max(6,Math.floor(cells.length/2)))return true
+    const head4=cells.slice(0,4).join('')
+    if(/(?:本页|页)?(?:小计|合计|总计|累计)/.test(head4))return true
+    const hasIdMarker=cells.some(v=>isPerson(v)||/本科|大专|硕士|博士|中专|高中/.test(v))
+    if(!hasIdMarker&&cells.slice(0,3).some(v=>v==='计'))return true
+    if(normalized.length>=3&&rowIdx>=normalized.length-2&&!hasIdMarker&&!/^\d{1,4}$/.test(cells[0]??'')){
+      const largeNums=cells.slice(4).filter(v=>/^\d{4,7}(?:\.\d{1,2})?$/.test(v.replace(/,/g,''))).length
+      if(largeNums>=2)return true
+    }
+    return false
+  }
   const candidates=candidateIndices.map(index=>{
     const explicit=index===printedName
     let usable=0,names=0,main=0,anchors=0,dateOrGender=0,leadingIds=0,robustRows=0
     const amountColumns=new Map<number,number>()
     for(const [i,cells] of normalized.entries()){
       const prefix=cells.slice(0,Math.max(1,index+1))
-      if(cells.every(v=>!v||/^[-—–_]+$/.test(v))||prefix.some(v=>/^(?:本页)?[小合总]计$/.test(v))||
+      if(isNonDataOrientationRow(cells,i)||prefix.some(v=>/^(?:本页|页)?[小合总累]计$/.test(v))||
         (prefix.includes('姓名')&&cells.some(v=>/岗位工资|薪级工资|人员编号/.test(v))))continue
       const named=isName(cells[index]??'')
-      if(!named&&/续行/.test(warnings[i]??'')&&!prefix.some(v=>isName(v)||isIdentifier(v)))continue
+      if(!named&&(/续行/.test(warnings[i]??'')||(index>=1&&prefix.every(isSingleSymbolNoise)&&cells.slice(index+1).some(isAmount)))&&!prefix.some(v=>isName(v)||isIdentifier(v)))continue
       main++
       if(!named)continue
       names++
@@ -533,7 +554,7 @@ export function archiveOrientationEvidence(page: ArchiveOcrWorkerPayload): {
       usable++
       for(const col of amountIds)amountColumns.set(col,(amountColumns.get(col)??0)+1)
     }
-    const minRows=rows.length<=2?1:2
+    const minRows=main<=2?1:2
     const repeatedAmounts=[...amountColumns.values()].filter(n=>n>=Math.min(2,Math.max(1,usable))).length
     const short=hs.length<10
     const accepted=usable>=minRows&&usable*2>=Math.max(1,main)&&
@@ -655,6 +676,8 @@ export async function runArchiveBatchOcr(
   let succeededCount = 0
   let skippedCount = 0
   let failedCount = 0
+  const unverifiedForSecondPass: Array<{ itemIndex: number; pageId: string; pageNo: number; rotation: 0 | 1 | 2 | 3 }> = []
+  let batchHasVerifiedPage = false
 
   try {
     for (const page of pages) {
@@ -680,6 +703,7 @@ export async function runArchiveBatchOcr(
           }
         })
         succeededCount += 1
+        const itemIndex = items.length
         items.push({
           pageId: page.page_id,
           pageNo: page.page_no,
@@ -689,6 +713,14 @@ export async function runArchiveBatchOcr(
           unknownRowCount: res.unknownRowCount,
           message: `识别 ${res.rowCount} 行（${res.template}）`
         })
+        if (res.template.startsWith('grid-')) {
+          batchHasVerifiedPage = true
+        } else if (res.template.startsWith('unverified-') || res.template.startsWith('unknown-')) {
+          const rot = res.rotation
+          if (rot === 0 || rot === 1 || rot === 2 || rot === 3) {
+            unverifiedForSecondPass.push({ itemIndex, pageId: page.page_id, pageNo: page.page_no, rotation: rot })
+          }
+        }
       } catch (error) {
         const msg = error instanceof Error ? error.message : String(error)
         if (state.cancelled || /取消/.test(msg)) {
@@ -700,6 +732,54 @@ export async function runArchiveBatchOcr(
         }
       } finally {
         state.currentJobId = undefined
+      }
+    }
+
+    // 双向同批次表头复用：仅对批内确实存在元数据与网格匹配的已验证 peer 的未验证页，用已确定方向快速复核一次。
+    if (!state.cancelled && batchHasVerifiedPage && unverifiedForSecondPass.length > 0) {
+      const verifiedMetas: Array<NonNullable<ReturnType<typeof getArchivePageDetail>['layoutMeta']>> = []
+      const batchPages = db
+        .prepare<[string, string], { page_id: string }>('SELECT page_id FROM archive_pages WHERE unit_id = ? AND batch_id = ?')
+        .all(input.unitId, batchId)
+      for (const bp of batchPages) {
+        const meta = getArchivePageDetail(db, input.unitId, bp.page_id).layoutMeta
+        if (meta?.templateVerified === true && meta.document?.changeType && meta.xs.length > 1) {
+          verifiedMetas.push(meta)
+        }
+      }
+      for (const target of unverifiedForSecondPass) {
+        if (state.cancelled) break
+        const targetMeta = getArchivePageDetail(db, input.unitId, target.pageId).layoutMeta
+        if (!targetMeta || !verifiedMetas.some((pm) => canPeerMetaVerifyTarget(targetMeta, pm))) continue
+        try {
+          const retried = await runArchivePageOcr(db, originalsRoot, {
+            unitId: input.unitId,
+            pageId: target.pageId,
+            actor: input.actor,
+            forcedTurn: target.rotation,
+            timeoutMs: input.timeoutMs,
+            forbiddenRoots: input.forbiddenRoots,
+            runtimeOverride: input.runtimeOverride,
+            onJobCreated: (jid) => {
+              state.currentJobId = jid
+            }
+          })
+          if (retried.template.startsWith('grid-')) {
+            items[target.itemIndex] = {
+              pageId: target.pageId,
+              pageNo: target.pageNo,
+              status: 'succeeded',
+              template: retried.template,
+              rowCount: retried.rowCount,
+              unknownRowCount: retried.unknownRowCount,
+              message: `识别 ${retried.rowCount} 行（${retried.template}，已复用同批次已验证表头）`
+            }
+          }
+        } catch {
+          // 复核失败不影响首轮已落库结果
+        } finally {
+          state.currentJobId = undefined
+        }
       }
     }
 
@@ -720,28 +800,219 @@ export async function runArchiveBatchOcr(
 /** 对指定已入库档案页执行一次离线 OCR，全程记录 archive_jobs，结果安全落入 archive_runs + archive_rows。 */
 /** A retry may borrow *only* the verified column semantics of an adjacent printed page of the same document.
  * Never borrow personnel, values, dates or merged-cell links. Preserve the ordinary orientation gate. */
-export function reuseAdjacentVerifiedHeadings(page: ArchiveOcrWorkerPayload, adjacent: NonNullable<ReturnType<typeof getArchivePageDetail>['layoutMeta']>): ArchiveOcrWorkerPayload {
-  if(page.templateVerified===true||adjacent.templateVerified!==true)return page
-  const a=adjacent.document,b=page.document
-  if(!a?.title||!b?.title||a.title.replace(/\s/g,'')!==b.title.replace(/\s/g,'')||
-    !a.changeType||a.changeType!==b.changeType||!a.pageTotal||a.pageTotal!==b.pageTotal||
-    !a.pageNumber||!b.pageNumber||Math.abs(a.pageNumber-b.pageNumber)!==1||
-    !(a.approvalDate&&a.approvalDate===b.approvalDate||!a.approvalDate&&!b.approvalDate&&a.explicitYear&&a.explicitYear===b.explicitYear))return page
-  const h=adjacent.headings,n=h.length
-  if(n<8||page.xs.length!==n+1||adjacent.xs.length!==n+1||page.rows.some(r=>r.length!==n)||h.some(x=>/^列\d+$/.test(x)))return page
+function cleanDocTitle(title: string | undefined): string {
+  const compact = String(title ?? '').replace(/\s+/g, '')
+  const m = /(?:花名册|审批表)/.exec(compact)
+  return m ? compact.slice(0, m.index + m[0].length) : compact
+}
+
+function isNonDataPeerRow(row: readonly string[], idx: number, total: number): boolean {
+  const cells = row.map((v) => String(v ?? '').replace(/\s+/g, '').trim())
+  const isNoise = (v: string) => !v || /^[-—–_－=~·•.,!！|]+$/.test(v) || (v.length === 1 && !/[\p{Script=Han}\d]/u.test(v))
+  if (cells.every(isNoise)) return true
+  if (/^\d{1,4}$/.test(cells[0] ?? '') && cells.slice(1).every(isNoise)) return true
+  if (cells.length >= 8 && cells.filter((v, j) => v === String(j + 1)).length >= Math.max(6, Math.floor(cells.length / 2))) {
+    return true
+  }
+  const head4 = cells.slice(0, 4).join('')
+  if (/(?:本页|页)?(?:小计|合计|总计|累计)/.test(head4)) return true
+  if (cells.slice(0, 4).includes('姓名') && cells.some((v) => /岗位工资|薪级工资|人员编号/.test(v))) return true
+  const hasIdMarker = cells.some(
+    (v) =>
+      /^[男女]$/.test(v) ||
+      /^(?:19|20)\d{2}[.\-/年](?:0?[1-9]|1[0-2])月?$/.test(v) ||
+      /专技|专业技术|管理|工勤|技术工|普通工|见习|试用|本科|大专|硕士|博士|中专|高中|\d{1,2}级/.test(v)
+  )
+  if (!hasIdMarker && cells.slice(0, 3).some((v) => v === '计')) return true
+  if (total >= 3 && idx >= total - 2 && !hasIdMarker && !/^\d{1,4}$/.test(cells[0] ?? '')) {
+    const largeNums = cells.slice(4).filter((v) => /^\d{4,7}(?:\.\d{1,2})?$/.test(v.replace(/,/g, ''))).length
+    if (largeNums >= 2) return true
+  }
+  return false
+}
+
+function applyVerifiedPeerHeadings(
+  page: ArchiveOcrWorkerPayload,
+  peer: NonNullable<ReturnType<typeof getArchivePageDetail>['layoutMeta']>,
+  requireAdjacentPageNumber: boolean
+): ArchiveOcrWorkerPayload {
+  if(page.templateVerified===true||peer.templateVerified!==true)return page
+  const a=peer.document,b=page.document
+  if(!a?.title||!a.changeType)return page
+  const titleA=cleanDocTitle(a.title)
+  const titleB=cleanDocTitle(b?.title)
+  const croppedTitleMode=!requireAdjacentPageNumber&&!titleB&&!b?.changeType
+  if(!croppedTitleMode){
+    if(!titleB||titleA!==titleB||a.changeType!==b?.changeType)return page
+  }
+  const samePagination=Boolean(a.pageTotal&&b?.pageTotal&&a.pageTotal===b.pageTotal&&a.pageNumber&&b.pageNumber&&a.pageNumber!==b.pageNumber)
+  const noDateConflict=(!a.approvalDate||!b?.approvalDate||a.approvalDate===b.approvalDate)&&
+    (!a.backpayEndYm||!b?.backpayEndYm||a.backpayEndYm===b.backpayEndYm)&&
+    (!a.explicitYear||!b?.explicitYear||a.explicitYear===b.explicitYear)
+  const sameBackpayEnd=Boolean(!requireAdjacentPageNumber&&a.backpayEndYm&&b?.backpayEndYm&&a.backpayEndYm===b.backpayEndYm&&noDateConflict)
+  const sameDate=Boolean(
+    (a.approvalDate&&a.approvalDate===b?.approvalDate&&noDateConflict)||
+    (!croppedTitleMode&&!a.approvalDate&&!b?.approvalDate&&a.explicitYear&&a.explicitYear===b?.explicitYear&&noDateConflict)||
+    (!croppedTitleMode&&!requireAdjacentPageNumber&&samePagination&&((a.approvalDate&&!b?.approvalDate)||(!a.approvalDate&&b?.approvalDate))&&noDateConflict)||
+    sameBackpayEnd
+  )
+  if(!sameDate)return page
+  if(requireAdjacentPageNumber){
+    if(!a.pageTotal||a.pageTotal!==b?.pageTotal||!a.pageNumber||!b?.pageNumber||Math.abs(a.pageNumber-b.pageNumber)!==1)return page
+  }else{
+    if(a.pageTotal&&b?.pageTotal&&a.pageTotal!==b.pageTotal)return page
+    if(a.pageNumber&&a.pageTotal&&a.pageNumber>a.pageTotal)return page
+    if(b?.pageNumber&&b.pageTotal&&b.pageNumber>b.pageTotal)return page
+    if(a.pageNumber&&b?.pageNumber&&a.pageNumber===b.pageNumber)return page
+  }
+  const h=peer.headings,n=h.length
+  if(n<8||(croppedTitleMode&&n<16)||page.xs.length!==n+1||peer.xs.length!==n+1||page.rows.some(r=>r.length!==n)||h.some(x=>/^列\d+$/.test(x)))return page
   const rel=(xs:number[],i:number)=>(xs[i]-xs[0])/(xs.at(-1)!-xs[0])
-  if(page.xs.at(-1)!<=page.xs[0]||adjacent.xs.at(-1)!<=adjacent.xs[0]||page.xs.some((_,i)=>Math.abs(rel(page.xs,i)-rel(adjacent.xs,i))>.018))return page
+  if(page.xs.at(-1)!<=page.xs[0]||peer.xs.at(-1)!<=peer.xs[0]||page.xs.some((_,i)=>Math.abs(rel(page.xs,i)-rel(peer.xs,i))>.018))return page
   // Actual recognized leaf headings must agree. Ignore generic unknown placeholders, never contradictory text.
-  const canon=(x:string)=>x.replace(/\s/g,'').replace(/岗位等级/g,'岗位')
+  const peerHasSplitYj=h.some(x=>/义教津贴2/.test(x))
+  const canon=(x:string)=>{
+    let s=x.replace(/\s/g,'').replace(/岗位等级/g,'岗位')
+    if(!peerHasSplitYj)s=s.replace(/义教津贴1$/,'义教津贴')
+    return s
+  }
   if(page.headings.length===n&&page.headings.some((x,i)=>x&&!/^列\d+$/.test(x)&&canon(x)!==canon(h[i])&&!canon(h[i]).endsWith(canon(x))))return page
+  if(croppedTitleMode){
+    const recognizedCount=page.headings.filter((x)=>x&&!/^列\d+$/.test(x)).length
+    if(recognizedCount<Math.ceil(n*0.70)||!page.headings.includes('姓名'))return page
+  }
   const name=h.findIndex(x=>x==='姓名'), post=h.map((x,i)=>/^(?:变动[前后])?岗位(?:等级)?$/.test(x)?i:-1).filter(i=>i>=0)
   const amounts=h.map((x,i)=>/岗位工资|薪级工资|见习工资|小计|月增资/.test(x)?i:-1).filter(i=>i>=0)
   if(name<0||amounts.length<3)return page
-  const valid=page.rows.filter(r=>/^[\p{Script=Han}·]{2,12}$/u.test(cleanArchiveName(r[name]??''))&&
+  const dataRows=page.rows.filter((r,idx)=>!isNonDataPeerRow(r,idx,page.rows.length))
+  const evalRows=dataRows.length>0?dataRows:page.rows
+  const valid=evalRows.filter(r=>/^[\p{Script=Han}·]{2,12}$/u.test(cleanArchiveName(r[name]??''))&&
     !/姓名|合计|小计|总计/.test(r[name])&&amounts.filter(i=>/^\d{2,6}(?:\.\d{1,2})?$/.test(r[i].trim())).length>=3&&
     (!post.length||post.some(i=>/专技|专业技术|管理|工勤|见习|试用|职员/.test(r[i]))))
-  if(valid.length<2||valid.length*2<page.rows.length)return page
-  return {...page,headings:[...h],templateVerified:true,warnings:page.warnings.map(w=>w.includes('未知版式')?w+'（已用同文档相邻印刷页、网格和本页内容复核表头）':w),mergedNameLinks:[]}
+  const minValid=!croppedTitleMode&&evalRows.length<=1?1:2
+  if(valid.length<minValid||valid.length*2<evalRows.length)return page
+  const tag=requireAdjacentPageNumber?'（已用同文档相邻印刷页、网格和本页内容复核表头）':'（已用同批次同文档已验证页、网格和本页内容复核表头）'
+  const nextDocument=croppedTitleMode
+    ? {
+        ...(b??{}),
+        title:titleA,
+        changeType:a.changeType,
+        ...(a.explicitYear&&!b?.explicitYear?{explicitYear:a.explicitYear}:{})
+      }
+    : b
+  return {...page,document:nextDocument,headings:[...h],templateVerified:true,warnings:page.warnings.map(w=>w.includes('未知版式')?w+tag:w),mergedNameLinks:[]}
+}
+
+export function reuseAdjacentVerifiedHeadings(page: ArchiveOcrWorkerPayload, adjacent: NonNullable<ReturnType<typeof getArchivePageDetail>['layoutMeta']>): ArchiveOcrWorkerPayload {
+  return applyVerifiedPeerHeadings(page, adjacent, true)
+}
+
+export function reuseBatchVerifiedHeadings(page: ArchiveOcrWorkerPayload, peer: NonNullable<ReturnType<typeof getArchivePageDetail>['layoutMeta']>): ArchiveOcrWorkerPayload {
+  return applyVerifiedPeerHeadings(page, peer, false)
+}
+
+const attemptedPeerReverifyKeys = new Set<string>()
+
+function canPeerMetaVerifyTarget(
+  targetMeta: NonNullable<ReturnType<typeof getArchivePageDetail>['layoutMeta']>,
+  peerMeta: NonNullable<ReturnType<typeof getArchivePageDetail>['layoutMeta']>
+): boolean {
+  const a = peerMeta.document
+  const b = targetMeta.document
+  if (!a?.title || !a.changeType) return false
+  const titleA = cleanDocTitle(a.title)
+  const titleB = cleanDocTitle(b?.title)
+  const croppedTitleMode = !titleB && !b?.changeType
+  if (!croppedTitleMode) {
+    if (!titleB || titleA !== titleB || a.changeType !== b?.changeType) return false
+  }
+  const samePagination = Boolean(a.pageTotal && b?.pageTotal && a.pageTotal === b.pageTotal && a.pageNumber && b.pageNumber && a.pageNumber !== b.pageNumber)
+  const noDateConflict =
+    (!a.approvalDate || !b?.approvalDate || a.approvalDate === b.approvalDate) &&
+    (!a.backpayEndYm || !b?.backpayEndYm || a.backpayEndYm === b.backpayEndYm) &&
+    (!a.explicitYear || !b?.explicitYear || a.explicitYear === b.explicitYear)
+  const sameBackpayEnd = Boolean(a.backpayEndYm && b?.backpayEndYm && a.backpayEndYm === b.backpayEndYm && noDateConflict)
+  const sameDate = Boolean(
+    (a.approvalDate && a.approvalDate === b?.approvalDate && noDateConflict) ||
+    (!croppedTitleMode && !a.approvalDate && !b?.approvalDate && a.explicitYear && a.explicitYear === b?.explicitYear && noDateConflict) ||
+    (!croppedTitleMode && samePagination && ((a.approvalDate && !b?.approvalDate) || (!a.approvalDate && b?.approvalDate)) && noDateConflict) ||
+    sameBackpayEnd
+  )
+  if (!sameDate) return false
+  if (a.pageTotal && b?.pageTotal && a.pageTotal !== b.pageTotal) return false
+  if (a.pageNumber && b?.pageNumber && a.pageNumber === b.pageNumber) return false
+  const n = peerMeta.headings.length
+  if (n < 8 || (croppedTitleMode && n < 16) || targetMeta.xs.length !== n + 1 || peerMeta.xs.length !== n + 1) return false
+  if (targetMeta.xs.at(-1)! <= targetMeta.xs[0] || peerMeta.xs.at(-1)! <= peerMeta.xs[0]) return false
+  const rel = (xs: number[], i: number) => (xs[i] - xs[0]) / (xs.at(-1)! - xs[0])
+  if (targetMeta.xs.some((_, i) => Math.abs(rel(targetMeta.xs, i) - rel(peerMeta.xs, i)) > 0.018)) return false
+  if (croppedTitleMode) {
+    const canon = (x: string) => x.replace(/\s/g, '').replace(/岗位等级/g, '岗位')
+    if (
+      targetMeta.headings.length !== n ||
+      !targetMeta.headings.includes('姓名') ||
+      targetMeta.headings.filter((x) => x && !/^列\d+$/.test(x)).length < Math.ceil(n * 0.7) ||
+      targetMeta.headings.some((x, i) => x && !/^列\d+$/.test(x) && canon(x) !== canon(peerMeta.headings[i]) && !canon(peerMeta.headings[i]).endsWith(canon(x)))
+    ) {
+      return false
+    }
+  }
+  return true
+}
+
+/** 当自动采集中新页面通过表头验证时，仅回捞同批次中元数据与网格确实匹配、且尚未回捞过的未验证页面（每页最多回捞 1 次，杜绝 O(N^2) 重复 OCR）。 */
+export async function reverifyBatchUnverifiedPagesWithPeer(
+  db: Database,
+  originalsRoot: string,
+  input: {
+    unitId: string
+    sourcePageId: string
+    actor: string
+    timeoutMs?: number
+    forbiddenRoots?: readonly string[]
+    runtimeOverride?: Partial<ArchiveOcrRuntimeConfig>
+  }
+): Promise<string[]> {
+  const sourceDetail = getArchivePageDetail(db, input.unitId, input.sourcePageId)
+  const sourceMeta = sourceDetail.layoutMeta
+  if (sourceMeta?.templateVerified !== true || !sourceMeta.document?.changeType || sourceMeta.xs.length <= 1) {
+    return []
+  }
+  const peerRows = db
+    .prepare<[string, string, string], { page_id: string }>(
+      'SELECT page_id FROM archive_pages WHERE unit_id = ? AND batch_id = ? AND page_id != ? ORDER BY page_no ASC'
+    )
+    .all(input.unitId, sourceDetail.page.batchId, input.sourcePageId)
+  const verifiedPageIds: string[] = []
+  for (const peer of peerRows) {
+    const detail = getArchivePageDetail(db, input.unitId, peer.page_id)
+    const meta = detail.layoutMeta
+    if (meta?.templateVerified !== false) continue
+    if (!canPeerMetaVerifyTarget(meta, sourceMeta)) continue
+    const dedupKey = `${peer.page_id}|${meta.runId ?? detail.runs.at(-1)?.runId ?? ''}|${sourceMeta.document.title ?? ''}|${sourceMeta.xs.length}`
+    if (attemptedPeerReverifyKeys.has(dedupKey)) continue
+    attemptedPeerReverifyKeys.add(dedupKey)
+    if (attemptedPeerReverifyKeys.size > 2000) attemptedPeerReverifyKeys.clear()
+    const turn = meta.turn
+    if (turn !== 0 && turn !== 1 && turn !== 2 && turn !== 3) continue
+    try {
+      const retried = await runArchivePageOcr(db, originalsRoot, {
+        unitId: input.unitId,
+        pageId: peer.page_id,
+        actor: input.actor,
+        forcedTurn: turn,
+        timeoutMs: input.timeoutMs,
+        forbiddenRoots: input.forbiddenRoots,
+        runtimeOverride: input.runtimeOverride
+      })
+      if (retried.template.startsWith('grid-')) {
+        verifiedPageIds.push(peer.page_id)
+      }
+    } catch {
+      // 跳过已有人工确认决定或复核失败的页面
+    }
+  }
+  return verifiedPageIds
 }
 export async function runArchivePageOcr(
   db: Database,
@@ -822,15 +1093,21 @@ export async function runArchivePageOcr(
       const v=value as {manualTeacherKey?:string;localOnly?:boolean;dismissedSuspectedVoid?:boolean}
       return current.rows.some(r=>r.runId===current.runs.at(-1)?.runId&&r.rowId===id)&&(v.manualTeacherKey||v.localOnly||v.dismissedSuspectedVoid)
     }))throw new Error('本页已有人工确认决定，保留已确认结果；请在明细中修改')
-    const neighborIds=db.prepare('SELECT page_id FROM archive_pages WHERE unit_id=? AND batch_id=? AND page_no IN (?,?)').all(input.unitId,current.page.batchId,current.page.pageNo-1,current.page.pageNo+1) as {page_id:string}[]
-    const neighbors=neighborIds.map(r=>getArchivePageDetail(db,input.unitId,r.page_id).layoutMeta).filter((m):m is NonNullable<typeof m>=>m?.templateVerified===true)
+    const batchPeerRows=db.prepare('SELECT page_id, page_no FROM archive_pages WHERE unit_id=? AND batch_id=? AND page_id != ?').all(input.unitId,current.page.batchId,input.pageId) as {page_id:string;page_no:number}[]
+    batchPeerRows.sort((a,b)=>Math.abs(a.page_no-current.page.pageNo)-Math.abs(b.page_no-current.page.pageNo))
+    const verifiedPeers=batchPeerRows.map(r=>({pageNo:r.page_no,meta:getArchivePageDetail(db,input.unitId,r.page_id).layoutMeta})).filter((item):item is {pageNo:number;meta:NonNullable<ReturnType<typeof getArchivePageDetail>['layoutMeta']>} => item.meta?.templateVerified===true)
+    const adjacentPeers=verifiedPeers.filter(p=>Math.abs(p.pageNo-current.page.pageNo)===1).map(p=>p.meta)
+    const allPeers=verifiedPeers.map(p=>p.meta)
     const result = await recognizeArchiveOrientation(
       async (turn) => {
         attempts++
         let page=await invokeArchiveOcrWorker(original.bytes, {
           jobId, runtime, forcedTurn: turn, timeoutMs: input.timeoutMs, signal: controller.signal
         })
-        for(const neighbor of neighbors)page=reuseAdjacentVerifiedHeadings(page,neighbor)
+        for(const neighbor of adjacentPeers)page=reuseAdjacentVerifiedHeadings(page,neighbor)
+        if(page.templateVerified!==true){
+          for(const peer of allPeers)page=reuseBatchVerifiedHeadings(page,peer)
+        }
         return page
       },
       input.forcedTurn,
@@ -872,19 +1149,20 @@ export async function runArchivePageOcr(
         for(const [rowIndex,row] of classified.rows.entries()){
           if(row.kind==='unknown'||suspectedVoidIndices.includes(rowIndex))continue
           if(/合计|小计|总计|姓名/.test(row.cells.slice(0,3).join('')))continue
-          const strict=calibrateArchiveSalaryRow(row.cells,payload.headings,{templateVerified:true,changeType:payload.document?.changeType,title:payload.document?.title,unitName:strictUnitName})
-          const correction=strict.corrections?.[0]
-          if(correction){
-            const corrected=[...row.cells];corrected[correction.index]=correction.value
-            const validated=calibrateArchiveSalaryRow(corrected,payload.headings,{templateVerified:true,changeType:payload.document?.changeType,title:payload.document?.title,unitName:strictUnitName})
+          const strict=calibrateArchiveSalaryRow(row.cells,payload.headings,{templateVerified:true,changeType:payload.document?.changeType,title:payload.document?.title,approvalDate:payload.document?.approvalDate,unitName:strictUnitName})
+          const corrections=strict.corrections??[]
+          if(corrections.length>0){
+            const corrected=[...row.cells]
+            for(const c of corrections)corrected[c.index]=c.value
+            const validated=calibrateArchiveSalaryRow(corrected,payload.headings,{templateVerified:true,changeType:payload.document?.changeType,title:payload.document?.title,approvalDate:payload.document?.approvalDate,unitName:strictUnitName})
             if(validated.issues.length<strict.issues.length&&!checkArchiveArithmetic(corrected,payload.headings).conflict){
-              saveArchiveReviewRevision(db,input.unitId,{pageId:input.pageId,rowId:recorded.rowIds[rowIndex],runId:recorded.runId,reviewedCells:corrected},'OCR标准双向核验：'+correction.basis)
+              saveArchiveReviewRevision(db,input.unitId,{pageId:input.pageId,rowId:recorded.rowIds[rowIndex],runId:recorded.runId,reviewedCells:corrected},'OCR标准双向核验：'+corrections.map(c=>c.basis).join('；'))
             }
           }else if(!strict.issues.some(i=>i.kind==='standard_mismatch'||i.kind==='required_missing')){
             const result=checkArchiveArithmetic(row.cells,payload.headings)
             if(!result.correction)continue
             const corrected=[...row.cells];corrected[result.correction.index]=result.correction.value
-            if(calibrateArchiveSalaryRow(corrected,payload.headings,{templateVerified:true,changeType:payload.document?.changeType,title:payload.document?.title,unitName:strictUnitName}).issues.length<=strict.issues.length)
+            if(calibrateArchiveSalaryRow(corrected,payload.headings,{templateVerified:true,changeType:payload.document?.changeType,title:payload.document?.title,approvalDate:payload.document?.approvalDate,unitName:strictUnitName}).issues.length<=strict.issues.length)
               saveArchiveReviewRevision(db,input.unitId,{pageId:input.pageId,rowId:recorded.rowIds[rowIndex],runId:recorded.runId,reviewedCells:corrected},'OCR双重算式核验')
           }
         }

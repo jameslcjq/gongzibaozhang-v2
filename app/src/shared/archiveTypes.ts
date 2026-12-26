@@ -79,6 +79,12 @@ export type ArchiveBatchSummary = {
 export type ArchivePageSummary = {
   /** 最新一次方向识别失败，候选结果只供人工核对。 */
   needsOrientationReview?: boolean
+  /** 已弃用（非工资表自动分流或人工移入弃用档案）。 */
+  discarded?: boolean
+  /** 弃用原因说明。 */
+  discardReason?: string
+  /** 是否为 OCR 四方向失败自动分流至弃用档案。 */
+  discardAuto?: boolean
   pageId: string
   batchId: string
   pageNo: number
@@ -90,6 +96,16 @@ export type ArchivePageSummary = {
   reviewedRowCount: number
   boundRowCount: number
   unknownRowCount: number
+}
+
+export type ArchiveSetPagesDiscardedInput = {
+  pageIds: string[]
+  discarded: boolean
+  reason?: string
+}
+
+export type ArchiveDeletePagesResult = {
+  deletedPageCount: number
 }
 
 export type ArchiveRowRevisionItem = {
@@ -572,6 +588,7 @@ export type ArchiveBatchIssueItem = {
   changeSummary: string
   note: string
   duplicateCandidates?: ArchiveTeacherCandidate[]
+  suggestedNameCorrection?: ArchiveOcrNameCorrectionSuggestion | null
 }
 
 export type ArchiveBatchPublishState = {
@@ -863,9 +880,28 @@ export type ArchivePersonRecordItem = {
   personCode: string
   identityLast4: string
   effectiveYm: string
+  workingYears?: string
+  schoolingYears?: string
+  education?: string
+  beforeSubtotal?: number | null
   beforePostLevel: string
+  beforePostSalary?: number | null
+  beforeGradeLevel?: string
+  beforeGradeSalary?: number | null
+  beforeTeachingAllowance?: number | null
+  beforePostAllowance?: number | null
+  beforeLivingAllowance?: number | null
+  afterSubtotal?: number | null
   afterPostLevel: string
+  afterPostSalary?: number | null
+  afterGradeLevel?: string
+  afterGradeSalary?: number | null
+  afterTeachingAllowance?: number | null
+  afterPostAllowance?: number | null
+  afterLivingAllowance?: number | null
   monthlyDelta: number | null
+  backpayMonths?: number | null
+  backpayAmount?: number | null
   changeSummary: string
   matchStatus: ArchiveRowMatchStatus
 }
@@ -874,4 +910,19 @@ export type ArchivePersonRecordsResult = {
   query: string
   totalCount: number
   records: ArchivePersonRecordItem[]
+}
+
+export type ArchiveRecomputeRulesInput = {
+  pageIds?: string[]
+}
+
+export type ArchiveRecomputeRulesResult = {
+  totalPages: number
+  recomputedPages: number
+  newlyVerifiedPages: number
+  updatedRevisionRows: number
+  restoredRevisionRows: number
+  skippedManualRows: number
+  matchedReadyRows: number
+  failedPages: Array<{ pageId: string; message: string }>
 }

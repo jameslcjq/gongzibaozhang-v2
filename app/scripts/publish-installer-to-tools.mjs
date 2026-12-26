@@ -10,7 +10,7 @@ const TOOLS_DIR = process.env.LAOJIU_TOOLS_DIR || 'E:\\tools'
 const isCopy2 = process.argv.includes('--copy2')
 const pkg = JSON.parse(readFileSync(join(APP_ROOT, 'package.json'), 'utf8'))
 const version = pkg.version
-const prefix = isCopy2 ? '老九工资报账系统副本2安装包-' : '老九工资报账系统安装包-'
+const prefix = isCopy2 ? '老九工资报账系统2安装包-' : '老九工资报账系统安装包-'
 const exeName = `${prefix}${version}.exe`
 const blockmapName = `${exeName}.blockmap`
 

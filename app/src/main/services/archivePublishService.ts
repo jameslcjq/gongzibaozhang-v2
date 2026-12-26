@@ -186,6 +186,7 @@ export function getArchiveBatchPublishState(
   const issues: ArchiveBatchIssueItem[] = []
 
   for (const page of pages) {
+    if (page.discarded) continue
     if (page.runCount === 0) {
       unprocessedPageCount += 1
       issues.push({
@@ -206,9 +207,9 @@ export function getArchiveBatchPublishState(
     }
     for (const row of detail.rows) {
       if (latestRunId && row.runId !== latestRunId) continue
-      const standardIssues=detail.layoutMeta?.templateVerified===true?(row.calibration?.issues??[]).filter(i=>i.kind!=='arithmetic_mismatch'):[]
+      const standardIssues=detail.layoutMeta?.templateVerified===true?(row.calibration?.issues??[]).filter(i=>i.kind!=='arithmetic_mismatch'&&i.kind!=='context_missing'):[]
       if(standardIssues.length&&['ready','duplicate_name','unmatched'].includes(row.matchStatus??'')){
-        const kind=standardIssues.some(i=>i.kind==='required_missing'||i.kind==='context_missing')?'required_missing':'standard_mismatch'
+        const kind=standardIssues.some(i=>i.kind==='required_missing')?'required_missing':'standard_mismatch'
         issues.push({kind,pageId:page.pageId,pageNo:page.pageNo,rowId:row.rowId,runId:row.runId,rowIndex:row.rowIndex,name:row.structured?.name||'标准校验',changeSummary:'',note:standardIssues.map(i=>i.message).join('；')})
         if(row.matchStatus==='ready')continue
       }
@@ -256,7 +257,9 @@ export function getArchiveBatchPublishState(
           rowIndex: row.rowIndex,
           name: row.structured?.name || '（未识别姓名）',
           changeSummary: row.structured?.changeSummary || '',
-          note: row.matchNote || '工资库未找到（可能已调出/辞职/退休，发布时自动跳过）'
+          note: row.matchNote || '工资库未找到（可能已调出/辞职/退休，发布时自动跳过）',
+          duplicateCandidates: row.duplicateCandidates ?? [],
+          suggestedNameCorrection: row.suggestedNameCorrection ?? null
         })
       } else if (row.matchStatus === 'voided') {
         voidedRowCount += 1
@@ -481,7 +484,7 @@ export function buildArchiveBatchPublishPayload(
   for (const page of batchPages) {
     const detail = getEnrichedArchivePageDetail(db, unit.unitId, page.pageId, unit.unitKey, teachers)
     if(getArchivePageBusinessYear(db,unit.unitId,page.pageId)===0||detail.layoutMeta?.templateVerified===false||
-      (detail.layoutMeta?.templateVerified===true&&detail.rows.some(r=>r.runId===detail.runs.at(-1)?.runId&&r.matchStatus==='ready'&&((r.calibration?.issues.length??0)>0||checkArchiveArithmetic(r.latestRevision?.reviewedCells??r.rawCells,detail.layoutMeta!.headings).conflict))))continue
+      (detail.layoutMeta?.templateVerified===true&&detail.rows.some(r=>r.runId===detail.runs.at(-1)?.runId&&r.matchStatus==='ready'&&((r.calibration?.issues??[]).some(i=>i.kind!=='context_missing')||checkArchiveArithmetic(r.latestRevision?.reviewedCells??r.rawCells,detail.layoutMeta!.headings).conflict))))continue
     const layout = computePageWhitelistMaskLayout(detail)
     const latestRunId = detail.runs[detail.runs.length - 1]?.runId ?? ''
 

@@ -461,14 +461,24 @@ export function buildSchoolTeacherIndex(db: Database, unitKey?: string): Archive
           parsed = {}
         }
       }
+      const firstNonEmpty = (keys: readonly string[]) => {
+        for (const key of keys) {
+          const v = String(parsed[key] ?? '').trim()
+          if (v) return v
+        }
+        return ''
+      }
+      const rawNo = firstNonEmpty(['人员编号', '个人编号', '工号', '员工编号', '教师编号'])
+      const fallbackNo = firstNonEmpty(['编号'])
+      const safeFallbackNo = cleanArchiveNumber(fallbackNo).length >= 4 ? fallbackNo : ''
       upsert({
         name: row.name,
         idCard: row.id_card,
-        personnelNo: parsed['人员编号'] ?? parsed['个人编号'] ?? parsed['工号'] ?? '',
-        gender: parsed['性别'] ?? '',
-        workStartMonth: parsed['参加工作时间'] ?? parsed['工作时间'] ?? '',
+        personnelNo: rawNo || safeFallbackNo,
+        gender: firstNonEmpty(['性别']),
+        workStartMonth: firstNonEmpty(['参加工作时间', '工作时间', '参加工作年月', '工作年月', '参加工作日期', '入职时间', '入职年月']),
         category: row.salary_category || '历史人员',
-        department: parsed['部门名称'] ?? parsed['部门'] ?? parsed['工资类别名称'] ?? '',
+        department: firstNonEmpty(['部门名称', '部门', '工资类别名称']),
         sourceLabel: '历史工资',
         earliestMonth: Number(row.min_period)
       })
@@ -654,7 +664,18 @@ export function ensureSilentArchivePersonForTeacher(
   return personId
 }
 
-function findTeacherCandidatesForRow(
+function hammingDistance(a: string, b: string): number {
+  const ca = [...a]
+  const cb = [...b]
+  if (ca.length !== cb.length) return Number.POSITIVE_INFINITY
+  let diff = 0
+  for (let i = 0; i < ca.length; i += 1) {
+    if (ca[i] !== cb[i]) diff += 1
+  }
+  return diff
+}
+
+export function findTeacherCandidatesForRow(
   structured: ArchiveRowStructuredSummary,
   indexByName: Map<string, ArchiveTeacherCandidate[]>
 ): {
@@ -664,24 +685,82 @@ function findTeacherCandidatesForRow(
 } {
   const normName = normalizeTeacherName(structured.name)
   const hits = indexByName.get(normName) ?? []
-  if(!hits.length){
-    const all=structured.personnelNo?Array.from(new Map(Array.from(indexByName.values()).flat().map(t=>[t.key,t])).values()):[]
-    const exactNo=all.filter(t=>t.personnelNo===structured.personnelNo&&!t.personnelNo.startsWith('AUTO-'))
-    const strong=exactNo.filter(t=>structured.workStartMonth&&t.workStartMonth===structured.workStartMonth)
-    const distanceOne=(a:string,b:string)=>a.length===b.length&&[...a].filter((c,i)=>c!==[...b][i]).length<=1
-    if(strong.length===1&&(!normName||distanceOne(normalizeTeacherName(strong[0].name),normName)))return {unique:strong[0],candidates:strong,disambiguatedBy:'编号及参加工作年月一致'}
-    return { unique:null,candidates:exactNo,disambiguatedBy:'缺少可靠身份依据' }
+  const distanceOne = (a: string, b: string) => a.length > 0 && hammingDistance(a, b) <= 1
+  if (!hits.length) {
+    const all = structured.personnelNo || (normName && structured.workStartMonth)
+      ? Array.from(new Map(Array.from(indexByName.values()).flat().map((t) => [t.key, t])).values())
+      : []
+    const exactNo = structured.personnelNo
+      ? all.filter((t) => t.personnelNo === structured.personnelNo && !t.personnelNo.startsWith('AUTO-'))
+      : []
+    const strong = exactNo.filter((t) => structured.workStartMonth && t.workStartMonth === structured.workStartMonth)
+    if (strong.length === 1 && (!normName || distanceOne(normalizeTeacherName(strong[0].name), normName))) {
+      return { unique: strong[0], candidates: strong, disambiguatedBy: '编号及参加工作年月一致' }
+    }
+    if (
+      exactNo.length === 1 &&
+      structured.personnelNo.length >= 4 &&
+      normName &&
+      distanceOne(normalizeTeacherName(exactNo[0].name), normName) &&
+      !(structured.workStartMonth && exactNo[0].workStartMonth && structured.workStartMonth !== exactNo[0].workStartMonth)
+    ) {
+      return { unique: exactNo[0], candidates: exactNo, disambiguatedBy: '编号精确命中且姓名单字OCR容错' }
+    }
+    if (exactNo.length === 0 && normName && structured.workStartMonth) {
+      const fuzzyByWork = all.filter(
+        (t) =>
+          t.workStartMonth === structured.workStartMonth &&
+          distanceOne(normalizeTeacherName(t.name), normName) &&
+          !(structured.gender && t.gender && structured.gender !== t.gender)
+      )
+      if (fuzzyByWork.length === 1) {
+        return { unique: null, candidates: fuzzyByWork, disambiguatedBy: '姓名单字差异且参加工作年月一致，建议人工一键确认' }
+      }
+    }
+    return { unique: null, candidates: exactNo, disambiguatedBy: '缺少可靠身份依据' }
   }
-  if (hits.length === 1 && structured.personnelNo && hits[0].personnelNo &&
-      !hits[0].personnelNo.startsWith('AUTO-') && hits[0].personnelNo !== structured.personnelNo) {
-    return { unique: null, candidates: hits, disambiguatedBy: '人员编号冲突，待确认' }
-  }
-  if (hits.length === 1 && structured.workStartMonth && hits[0].workStartMonth && hits[0].workStartMonth!==structured.workStartMonth) return {unique:null,candidates:hits,disambiguatedBy:'参加工作年月冲突，待确认'}
-    if (hits.length === 1){
-    const t=hits[0]
-    if(/历史/.test(t.sourceLabel)&&!(structured.personnelNo&&t.personnelNo===structured.personnelNo)&&!(structured.workStartMonth&&t.workStartMonth===structured.workStartMonth))
-      return {unique:null,candidates:hits,disambiguatedBy:'历史人员须有编号或参加工作年月依据'}
-    return { unique: t, candidates: hits, disambiguatedBy: '唯一姓名命中' }
+  if (hits.length === 1) {
+    const t = hits[0]
+    const hasRealNo = Boolean(structured.personnelNo && t.personnelNo && !t.personnelNo.startsWith('AUTO-'))
+    const noExact = Boolean(hasRealNo && t.personnelNo === structured.personnelNo)
+    const noClose = Boolean(
+      hasRealNo &&
+      !noExact &&
+      structured.personnelNo.length >= 4 &&
+      hammingDistance(t.personnelNo, structured.personnelNo) <= 1
+    )
+    const hasWork = Boolean(structured.workStartMonth && t.workStartMonth)
+    const workExact = Boolean(hasWork && t.workStartMonth === structured.workStartMonth)
+    const workClose = Boolean(hasWork && !workExact && hammingDistance(t.workStartMonth, structured.workStartMonth) <= 1)
+
+    if (hasRealNo && !noExact) {
+      if (!(noClose && (!hasWork || workExact))) {
+        return { unique: null, candidates: hits, disambiguatedBy: '人员编号冲突，待确认' }
+      }
+    }
+    if (hasWork && !workExact) {
+      if (!(workClose && noExact)) {
+        return { unique: null, candidates: hits, disambiguatedBy: '参加工作年月冲突，待确认' }
+      }
+    }
+    if (/历史/.test(t.sourceLabel)) {
+      const hasHistoryAnchor = noExact || noClose || workExact
+      const historyMissingBoth = !t.personnelNo && !t.workStartMonth
+      const genderCorroborated = Boolean(structured.gender && t.gender && structured.gender === t.gender)
+      if (!hasHistoryAnchor && !(historyMissingBoth && genderCorroborated)) {
+        return { unique: null, candidates: hits, disambiguatedBy: '历史人员须有编号或参加工作年月依据' }
+      }
+      return {
+        unique: t,
+        candidates: hits,
+        disambiguatedBy: noClose ? '历史人员唯一姓名命中（人员编号1位OCR容错）' : hasHistoryAnchor ? '唯一姓名命中' : '历史唯一姓名及性别一致'
+      }
+    }
+    return {
+      unique: t,
+      candidates: hits,
+      disambiguatedBy: noClose ? '唯一姓名命中（人员编号1位OCR容错）' : workClose ? '唯一姓名命中（工作年月1位OCR容错）' : '唯一姓名命中'
+    }
   }
 
   // 重名二次消歧：优先按人员编号精确命中，其次按参加工作时间(YYYY-MM)精确命中
@@ -817,12 +896,31 @@ function resolvePreviousPageCarryOver(db:Database,unitId:string,batchId:string,c
         boundPersonId:row.activeBinding?.personId??null,source:'prev_page',sourcePageNo:currentPageNo-1,serial:serialForRow(cells,headings)}
     }else if(!identity||!canInheritRecord(cells,headings,st,identity,undefined,true))identity=null
   }
-  if(!identity||identity.serial===undefined)return null
-  const next=currentDetail.rows.filter(r=>r.runId===currentDetail.runs.at(-1)?.runId&&!r.voided&&r.kind!=='unknown')
-    .find(r=>!extractRowStructuredSummary(r.latestRevision?.reviewedCells??r.rawCells,currentDetail.layoutMeta?.headings??[],true).isSummaryRow && extractRowStructuredSummary(r.latestRevision?.reviewedCells??r.rawCells,currentDetail.layoutMeta?.headings??[],true).name)
-  if(!next)return null
-  const nextSerial=serialForRow(next.latestRevision?.reviewedCells??next.rawCells,currentDetail.layoutMeta?.headings??[])
-  return nextSerial===identity.serial+1?identity:null
+  if(!identity)return null
+  const currentHeadings=currentDetail.layoutMeta?.headings??[]
+  const latestCurrentRows=currentDetail.rows.filter(r=>r.runId===currentDetail.runs.at(-1)?.runId&&!r.voided&&r.kind!=='unknown')
+  if(identity.serial!==undefined){
+    const next=latestCurrentRows.find(r=>{
+      const s=extractRowStructuredSummary(r.latestRevision?.reviewedCells??r.rawCells,currentHeadings,true)
+      return !s.isSummaryRow&&Boolean(s.name)
+    })
+    if(!next)return null
+    const nextSerial=serialForRow(next.latestRevision?.reviewedCells??next.rawCells,currentHeadings)
+    return nextSerial===identity.serial+1?identity:null
+  }
+  // 无序号列花名册：在已核对同套紧邻印刷页的前提下，若首条非表头/非合计行无姓名且满足续行薪资信号，允许跨页沿用。
+  const prevHasSerial=headings.some(h=>/^序号$/.test(normalizeHeading(h)))
+  const curHasSerial=currentHeadings.some(h=>/^序号$/.test(normalizeHeading(h)))
+  if(prevHasSerial||curHasSerial)return null
+  const firstData=latestCurrentRows.find(r=>{
+    const c=r.latestRevision?.reviewedCells??r.rawCells
+    const s=extractRowStructuredSummary(c,currentHeadings,true)
+    return !s.isSummaryRow&&hasSubstantiveRowContent(c)
+  })
+  if(!firstData)return null
+  const firstCells=firstData.latestRevision?.reviewedCells??firstData.rawCells
+  const firstSummary=extractRowStructuredSummary(firstCells,currentHeadings,true)
+  return !firstSummary.name&&canInheritRecord(firstCells,currentHeadings,firstSummary,identity,firstData.kind)?identity:null
 }
 function canInheritRecord(cells:readonly string[],headings:readonly string[],s:ArchiveRowStructuredSummary,
   carry:CarryOverIdentity| null,kind?:ArchiveRowDetail['kind'],checkingPrevious=false):boolean{
@@ -832,7 +930,9 @@ function canInheritRecord(cells:readonly string[],headings:readonly string[],s:A
   if(serial!==undefined&&serial!==carry.serial)return false
   if(s.personnelNo&&(!carry.personnelNo||s.personnelNo!==carry.personnelNo))return false
   if(s.workStartMonth&&carry.workStartMonth&&s.workStartMonth!==carry.workStartMonth)return false
+  const hasSerialColumn=headings.some(h=>/^序号$/.test(normalizeHeading(h)))
   return blankSerial(cells,headings)||(serial!==undefined&&serial===carry.serial&&Boolean(s.personnelNo))||
+    (!hasSerialColumn&&Boolean(s.personnelNo&&carry.personnelNo&&s.personnelNo===carry.personnelNo))||
     (kind==='continuation'&&serial===undefined&&!s.personnelNo&&headings.every(h=>/^列\d+$/.test(h))&&blankSerial(cells,headings))
 }
 function linkedMergedIdentity(detail:ArchivePageDetail,row:ArchiveRowDetail,headings:readonly string[],decisions:ReturnType<typeof loadPageRowDecisions>):CarryOverIdentity|null{
@@ -1250,7 +1350,7 @@ export function getEnrichedArchivePageDetail(
 
     const calibration =
       row.kind !== 'unknown' && !row.voided && !structured.isSummaryRow && headings.length > 0
-        ? calibrateArchiveSalaryRow(cells, headings, { archiveYear: batchMeta.archiveYear,templateVerified:detail.layoutMeta?.templateVerified,changeType:detail.layoutMeta?.document?.changeType,title:detail.layoutMeta?.document?.title,unitName:strictUnitName })
+        ? calibrateArchiveSalaryRow(cells, headings, { archiveYear: batchMeta.archiveYear,templateVerified:detail.layoutMeta?.templateVerified,changeType:detail.layoutMeta?.document?.changeType,title:detail.layoutMeta?.document?.title,approvalDate:detail.layoutMeta?.document?.approvalDate,unitName:strictUnitName })
         : undefined
 
     return {

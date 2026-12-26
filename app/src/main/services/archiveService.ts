@@ -15,6 +15,7 @@ import type {
   ArchiveBatchSummary,
   ArchiveConfirmBindingInput,
   ArchiveCreatePersonInput,
+  ArchiveDeletePagesResult,
   ArchiveEventItem,
   ArchiveEventKind,
   ArchiveOriginalPreview,
@@ -23,6 +24,7 @@ import type {
   ArchivePageOcrLayoutMeta,
   ArchivePageSummary,
   ArchivePersonSummary,
+  ArchiveSetPagesDiscardedInput,
   ArchivePersonTimeline,
   ArchivePositionItem,
   ArchiveRecordEventInput,
@@ -176,7 +178,7 @@ function batchMetaTargetRef(batchId: string): string {
 }
 
 // 批次保留采集来源，年度按最新识别和校对后的明细计算。0 表示待核。
-type PageDates = { batch: string; months: string[]; actualMonths?: string[]; templateVerified?: boolean; headings: string[]; detectedType?: ArchiveBatchChangeType; document?: ArchivePageOcrLayoutMeta['document'] }
+export type PageDates = { batch: string; months: string[]; actualMonths?: string[]; templateVerified?: boolean; headings: string[]; detectedType?: ArchiveBatchChangeType; document?: ArchivePageOcrLayoutMeta['document'] }
 
 function detectArchiveType(headings: string[], cells: string[]): ArchiveBatchChangeType | undefined {
   if (headings.some(h=>/上年考核|年度考核/.test(h))) return 'grade_promotion'
@@ -257,17 +259,112 @@ export function rowArchiveYear(ym: string | undefined, batch: Pick<ArchiveBatchM
   return batch.batchId.includes('自动采集') ? 0 : Number(batch.batchId.match(/(?:19|20)\d{2}(?=年|[-_]|$)/)?.[0] ?? 0)
 }
 
-/** 只推断业务归属。明确标题年优先；无标题年，只有整页有效起薪证据一致才归一。审批日期绝不替代业务年。 */
-function documentBusinessYear(info:PageDates|undefined):number|undefined{
-  const explicit=info?.document?.explicitYear
-  if(Number.isInteger(explicit)&&explicit!>=1990&&explicit!<=2099)return explicit
-  if(!info?.document?.changeType||!info.months.length||info.months.some(m=>!m))return undefined
-  const years=new Set(info.months.map(m=>Number(m.slice(0,4))))
-  return years.size===1?[...years][0]:undefined
+function documentBatchGroupKeys(info: PageDates | undefined): string[] {
+  const doc = info?.document
+  if (!info || !doc?.title || !doc?.changeType) return []
+  const canonicalTitle = doc.title
+    .replace(/\s+/g, '')
+    .replace(/(花名册|审批表).*/, '$1')
+    .replace(/(?:19|20)\d{2}年?/g, '')
+  if (!canonicalTitle) return []
+  const keys: string[] = []
+  if (doc.approvalDate) {
+    keys.push(`${info.batch}|${canonicalTitle}|${doc.changeType}|${doc.approvalDate}`)
+  }
+  if (doc.backpayEndYm && /^\d{4}-\d{2}$/.test(doc.backpayEndYm)) {
+    keys.push(`${info.batch}|${canonicalTitle}|${doc.changeType}|end:${doc.backpayEndYm}|pt:${doc.pageTotal ?? ''}`)
+  }
+  return keys
+}
+
+function inferDirectPageYear(info: PageDates | undefined): number | undefined {
+  const explicit = info?.document?.explicitYear
+  if (Number.isInteger(explicit) && explicit! >= 1990 && explicit! <= 2099) return explicit
+  if (!info?.document?.changeType) return undefined
+  if (info.months.length) {
+    const validMonths = info.months.filter((m) => /^\d{4}[-.]\d{2}$/.test(m))
+    const enoughCoverage =
+      validMonths.length > 0 &&
+      (validMonths.length === info.months.length || (validMonths.length >= 2 && validMonths.length * 5 >= info.months.length * 4))
+    if (enoughCoverage) {
+      const counts = new Map<number, number>()
+      for (const m of validMonths) {
+        const yr = Number(m.slice(0, 4))
+        counts.set(yr, (counts.get(yr) ?? 0) + 1)
+      }
+      if (counts.size === 1) return [...counts.keys()][0]
+      // 跨年页（如 12 月职称变动含次年 1 月起薪，或新进定级含往年补办）：整页归属优先取审批年（须在页内起薪年份中），否则取众数年（平票取较晚年份）。
+      const approvalYear = info.document?.approvalDate ? Number(info.document.approvalDate.slice(0, 4)) : 0
+      if (approvalYear >= 1990 && approvalYear <= 2099 && counts.has(approvalYear)) return approvalYear
+      let bestYear: number | undefined
+      let bestCount = -1
+      for (const [yr, cnt] of counts.entries()) {
+        if (cnt > bestCount || (cnt === bestCount && (bestYear === undefined || yr > bestYear))) {
+          bestYear = yr
+          bestCount = cnt
+        }
+      }
+      return bestYear
+    }
+  }
+  const endYm = info.document?.backpayEndYm
+  const approvalDate = info.document?.approvalDate
+  if (endYm && approvalDate && /^\d{4}-\d{2}$/.test(endYm) && /^\d{4}-\d{2}-\d{2}$/.test(approvalDate)) {
+    const endYear = Number(endYm.slice(0, 4))
+    const appYear = Number(approvalDate.slice(0, 4))
+    if (endYear === appYear && endYear >= 1990 && endYear <= 2099) return endYear
+  }
+  return undefined
+}
+
+export function buildBatchSharedExplicitYears(dates: Iterable<PageDates>): Map<string, number> {
+  const grouped = new Map<string, Set<number>>()
+  for (const info of dates) {
+    const keys = documentBatchGroupKeys(info)
+    const yr = inferDirectPageYear(info)
+    if (!keys.length || yr === undefined || yr < 1990 || yr > 2099) continue
+    for (const key of keys) {
+      const set = grouped.get(key) ?? new Set<number>()
+      set.add(yr)
+      grouped.set(key, set)
+    }
+  }
+  const shared = new Map<string, number>()
+  for (const [key, years] of grouped.entries()) {
+    if (years.size === 1) shared.set(key, [...years][0])
+  }
+  return shared
+}
+
+/** 整页业务归属：明确标题年 > 同套文档共享业务年 > 页内有效起薪（含跨年页按审批年/众数年整页归一）> 表头补发截止月与审批年一致兜底。 */
+export function documentBusinessYear(info: PageDates | undefined, sharedExplicitYears?: Map<string, number>): number | undefined {
+  const explicit = info?.document?.explicitYear
+  if (Number.isInteger(explicit) && explicit! >= 1990 && explicit! <= 2099) return explicit
+  for (const groupKey of documentBatchGroupKeys(info)) {
+    const shared = sharedExplicitYears?.get(groupKey)
+    if (shared !== undefined) return shared
+  }
+  const direct = inferDirectPageYear(info)
+  if (direct !== undefined) return direct
+  const endYm = info?.document?.backpayEndYm
+  const approvalDate = info?.document?.approvalDate
+  if (info?.document?.changeType) {
+    if (endYm && /^\d{4}-\d{2}$/.test(endYm)) {
+      const endYear = Number(endYm.slice(0, 4))
+      if (endYear >= 1990 && endYear <= 2099) return endYear
+    }
+    if (approvalDate && /^\d{4}-\d{2}-\d{2}$/.test(approvalDate)) {
+      const appYear = Number(approvalDate.slice(0, 4))
+      if (appYear >= 1990 && appYear <= 2099) return appYear
+    }
+  }
+  return undefined
 }
 export function getArchivePageDocumentYear(db:Database,unitId:string,pageId:string):number|undefined{
-  const info=archiveDates(db,unitId).get(pageId)
-  return documentBusinessYear(info)??(info?.document?.changeType?0:undefined)
+  const dates=archiveDates(db,unitId)
+  const info=dates.get(pageId)
+  const shared=buildBatchSharedExplicitYears(dates.values())
+  return documentBusinessYear(info,shared)??(info?.document?.changeType?0:undefined)
 }
 /** Read only the configured local school identity; never load unrelated payee/bank settings. */
 export function getArchiveUnitStandardName(db:Database,unitId:string,printedName?:string):string{
@@ -287,6 +384,101 @@ export function getArchivePageBusinessYear(db:Database,unitId:string,pageId:stri
 }
 
 const PAGE_YEAR_TARGET_PREFIX = 'page-year:'
+const PAGE_DISCARD_TARGET_PREFIX = 'page-discard:'
+
+function parsePageDiscardState(row: Pick<LatestJob, 'payload_json'> | undefined): { discarded: boolean; reason: string } | undefined {
+  if (!row) return undefined
+  try {
+    const parsed = JSON.parse(row.payload_json) as { discarded?: unknown; reason?: unknown }
+    if (typeof parsed.discarded === 'boolean') {
+      return { discarded: parsed.discarded, reason: String(parsed.reason ?? '').trim() }
+    }
+    return undefined
+  } catch { return undefined }
+}
+
+export function setArchivePagesDiscarded(
+  db: Database,
+  unitId: string,
+  input: ArchiveSetPagesDiscardedInput,
+  actor: string
+): { updatedCount: number } {
+  const cleanActor = requireActor(actor)
+  const pageIds = [...new Set((input?.pageIds ?? []).map((id) => String(id ?? '').trim()).filter(Boolean))]
+  const discarded = Boolean(input?.discarded)
+  const reason = String(input?.reason ?? '').trim() || (discarded ? '手动移入弃用档案' : '')
+  if (!pageIds.length) return { updatedCount: 0 }
+  let updatedCount = 0
+  db.transaction(() => {
+    for (const pageId of pageIds) {
+      const page = db.prepare('SELECT batch_id FROM archive_pages WHERE unit_id=? AND page_id=?').get(unitId, pageId) as { batch_id: string } | undefined
+      if (!page) continue
+      db.prepare(
+        "INSERT INTO archive_jobs(unit_id,job_id,job_kind,status,target_ref,engine_version,payload_json,attempts,created_by) VALUES(?,?,'batch_import','succeeded',?,'page-discard-v1',?,1,?)"
+      ).run(unitId, randomUUID(), PAGE_DISCARD_TARGET_PREFIX + pageId, JSON.stringify({ discarded, reason }), cleanActor)
+      recordActivity(db, unitId, discarded ? 'discard_page' : 'restore_discarded_page', cleanActor, 'page', pageId, page.batch_id, { discarded, reason })
+      updatedCount += 1
+    }
+  })()
+  return { updatedCount }
+}
+
+export function deleteArchivePages(
+  db: Database,
+  unitId: string,
+  originalsRoot: string,
+  pageIdsRaw: string[],
+  actor: string,
+  forbiddenRoots: readonly string[] = []
+): ArchiveDeletePagesResult {
+  const cleanActor = requireActor(actor)
+  const pageIds = [...new Set((pageIdsRaw ?? []).map((id) => String(id ?? '').trim()).filter(Boolean))]
+  if (!pageIds.length) return { deletedPageCount: 0 }
+  const orphanFiles: Array<{ fileId: string; sha256: string; ext: string }> = []
+  let deletedPageCount = 0
+  db.transaction(() => {
+    for (const pageId of pageIds) {
+      const page = db.prepare(
+        `SELECT p.batch_id, p.file_id, f.sha256, COALESCE(fl.ext, 'jpg') AS ext
+         FROM archive_pages p
+         JOIN archive_files f ON f.unit_id = p.unit_id AND f.file_id = p.file_id
+         LEFT JOIN archive_file_locations fl ON fl.unit_id = f.unit_id AND fl.file_id = f.file_id
+         WHERE p.unit_id = ? AND p.page_id = ?`
+      ).get(unitId, pageId) as { batch_id: string; file_id: string; sha256: string; ext: string } | undefined
+      if (!page) continue
+      db.prepare('DELETE FROM archive_bindings WHERE unit_id = ? AND page_id = ?').run(unitId, pageId)
+      db.prepare('DELETE FROM archive_revisions WHERE unit_id = ? AND page_id = ?').run(unitId, pageId)
+      db.prepare('DELETE FROM archive_rows WHERE unit_id = ? AND page_id = ?').run(unitId, pageId)
+      db.prepare('DELETE FROM archive_runs WHERE unit_id = ? AND page_id = ?').run(unitId, pageId)
+      db.prepare(
+        'DELETE FROM archive_jobs WHERE unit_id = ? AND target_ref IN (?, ?, ?)'
+      ).run(unitId, pageId, PAGE_YEAR_TARGET_PREFIX + pageId, PAGE_DISCARD_TARGET_PREFIX + pageId)
+      db.prepare('DELETE FROM archive_pages WHERE unit_id = ? AND page_id = ?').run(unitId, pageId)
+      const refCount = (db.prepare('SELECT COUNT(*) AS n FROM archive_pages WHERE unit_id = ? AND file_id = ?').get(unitId, page.file_id) as { n: number }).n
+      if (refCount === 0) {
+        db.prepare('DELETE FROM archive_file_locations WHERE unit_id = ? AND file_id = ?').run(unitId, page.file_id)
+        db.prepare('DELETE FROM archive_files WHERE unit_id = ? AND file_id = ?').run(unitId, page.file_id)
+        orphanFiles.push({ fileId: page.file_id, sha256: page.sha256, ext: page.ext })
+      }
+      recordActivity(db, unitId, 'delete_page', cleanActor, 'page', pageId, page.batch_id, { fileId: page.file_id })
+      deletedPageCount += 1
+    }
+  })()
+  // 清理不再被引用的原件文件（忽略磁盘清理非致命错误）
+  if (orphanFiles.length && originalsRoot) {
+    try {
+      const safeRoot = validateArchiveStorageRoot(originalsRoot, forbiddenRoots)
+      for (const f of orphanFiles) {
+        const ext = f.ext === 'png' ? 'png' : 'jpg'
+        const p = join(safeRoot, unitId, f.sha256.slice(0, 2), f.sha256.slice(2, 4), `${f.sha256}.${ext}`)
+        if (existsSync(p)) rmSync(p, { force: true })
+      }
+    } catch {
+      // ignore non-fatal file cleanup errors
+    }
+  }
+  return { deletedPageCount }
+}
 
 function parsePageYearOverride(row: Pick<LatestJob, 'payload_json'> | undefined): number | undefined {
   if (!row) return undefined
@@ -507,6 +699,7 @@ export function listArchiveBatches(db: Database, unitId: string): ArchiveBatchSu
 
   const results: ArchiveBatchSummary[] = []
   const dates = archiveDates(db,unitId)
+  const sharedExplicitYears = buildBatchSharedExplicitYears(dates.values())
   const metadata = latestJobs(db, unitId, 'batch_import')
   const newest = new Map<string, number>()
   for (const page of dates.values()) {
@@ -541,7 +734,7 @@ export function listArchiveBatches(db: Database, unitId: string): ArchiveBatchSu
       const override = parsePageYearOverride(metadata.get(PAGE_YEAR_TARGET_PREFIX + pageId))
       if (override !== undefined) pageYearOverrides[pageId] = override
       const info=dates.get(pageId)
-      const docYear=documentBusinessYear(info)??(info?.document?.changeType?0:undefined)
+      const docYear=documentBusinessYear(info,sharedExplicitYears)??(info?.document?.changeType?0:undefined)
       if(docYear!==undefined)pageDocumentYears[pageId]=docYear
       const months=info?.actualMonths??info?.months
       for (const month of months?.length ? months : ['']) payrollYears.add(rowArchiveYear(month, meta))
@@ -628,17 +821,45 @@ export function listArchiveBatchPages(db: Database, unitId: string, batchId: str
      ) latest ON j.rowid = latest.latest_rowid`
   ).all(unitId, batchId).map(row => [row.page_id, Boolean(row.pending)]))
 
+  const discardRows = db.prepare<[string, string], { target_ref: string; payload_json: string }>(
+    `SELECT j.target_ref, j.payload_json
+     FROM archive_jobs j JOIN (
+       SELECT target_ref, MAX(rowid) AS max_rowid
+       FROM archive_jobs
+       WHERE unit_id = ? AND job_kind = 'batch_import' AND target_ref GLOB ?
+       GROUP BY target_ref
+     ) latest ON j.rowid = latest.max_rowid`
+  ).all(unitId, PAGE_DISCARD_TARGET_PREFIX + '*')
+  const discardMap = new Map<string, { discarded: boolean; reason: string }>()
+  for (const r of discardRows) {
+    const st = parsePageDiscardState(r)
+    if (st) discardMap.set(r.target_ref.slice(PAGE_DISCARD_TARGET_PREFIX.length), st)
+  }
+
   return rows.map((row) => {
     const rowStats = rowCounts.get(row.page_id) ?? { total: 0, unknown_n: 0 }
+    const runCount = runs.get(row.page_id) ?? 0
+    const needsOrientationReview = orientation.get(row.page_id) ?? false
+    const manualDiscard = discardMap.get(row.page_id)
+    const autoDiscarded = manualDiscard === undefined && runCount === 0 && needsOrientationReview
+    const discarded = manualDiscard ? manualDiscard.discarded : autoDiscarded
+    const discardReason = manualDiscard
+      ? manualDiscard.reason
+      : autoDiscarded
+        ? '四个方向均未识别为工资花名册'
+        : undefined
     return {
-      needsOrientationReview: orientation.get(row.page_id) ?? false,
+      needsOrientationReview,
+      discarded,
+      discardReason,
+      discardAuto: autoDiscarded,
       pageId: row.page_id,
       batchId: row.batch_id,
       pageNo: row.page_no,
       fileId: row.file_id,
       sha256: row.sha256,
       byteLength: row.byte_length,
-      runCount: runs.get(row.page_id) ?? 0,
+      runCount,
       rowCount: Number(rowStats.total ?? 0),
       reviewedRowCount: revisions.get(row.page_id) ?? 0,
       boundRowCount: bindings.get(row.page_id) ?? 0,

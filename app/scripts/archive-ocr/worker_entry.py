@@ -104,24 +104,76 @@ def _deskew_image(im, metadata=None):
     return im
 
 
+def _warp_deskew(im, angle):
+    if abs(angle) <= 0.025:
+        return im
+    h, w = im.shape[:2]
+    return cv.warpAffine(im, cv.getRotationMatrix2D((w / 2, h / 2), angle, 1), (w, h), borderValue=(255,) * 3)
+
+
+class _FastNoGridEngine:
+    """Downscale full-page text fallback on no-grid/wrong-orientation turns without affecting cell text_rec."""
+
+    def __init__(self, inner):
+        self._inner = inner
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+    def __call__(self, img, *args, **kwargs):
+        if isinstance(img, np.ndarray) and img.ndim >= 2:
+            h, w = img.shape[:2]
+            m = max(h, w)
+            if m > 1400:
+                s = 1400.0 / m
+                img = cv.resize(img, (max(1, round(w * s)), max(1, round(h * s))))
+        return self._inner(img, *args, **kwargs)
+
+
 def _parse_at_turn(core_mod, data_bytes, target_turn):
     orig_orient = core_mod.orient
+    if core_mod._engine is None:
+        from rapidocr_onnxruntime import RapidOCR
+        core_mod._engine = RapidOCR(intra_op_num_threads=2, inter_op_num_threads=1)
+    orig_engine = core_mod._engine
 
     def fixed_orient(im, metadata=None):
         deskewed = _deskew_image(im, metadata)
+        orig_angle = float(metadata.get("deskew", 0.0)) if metadata is not None else 0.0
         pic = np.ascontiguousarray(np.rot90(deskewed, -target_turn))
         candidate = core_mod.roster_grid(pic)
         if candidate:
-            return pic, target_turn, candidate[0], candidate[1]
-        xs_c, bands_c = core_mod.grid(pic)
+            xs_c, bands_c = candidate[0], candidate[1]
+        else:
+            xs_c, bands_c = core_mod.grid(pic)
+        # If standard deskew + grid failed or looks suboptimal on a landscape image,
+        # retry with border-immune projection-variance deskew + adaptive grid.
+        if pic.shape[1] >= pic.shape[0] and (
+            grid_adapter.is_suspicious_grid(xs_c, bands_c, pic) or len(xs_c) - 1 < 20
+        ):
+            alt_angle = grid_adapter.estimate_deskew_angle(im, max_angle=3.0)
+            if abs(alt_angle - orig_angle) > 0.20:
+                alt_im = _warp_deskew(im, alt_angle)
+                alt_pic = np.ascontiguousarray(np.rot90(alt_im, -target_turn))
+                alt_cand = core_mod.roster_grid(alt_pic)
+                if alt_cand:
+                    alt_xs, alt_bands = alt_cand[0], alt_cand[1]
+                else:
+                    alt_xs, alt_bands = core_mod.grid(alt_pic)
+                if grid_adapter._grid_quality_rank(alt_xs, alt_bands, alt_pic) > grid_adapter._grid_quality_rank(xs_c, bands_c, pic):
+                    if metadata is not None:
+                        metadata["deskew"] = alt_angle if abs(alt_angle) > 0.025 else 0.0
+                    return alt_pic, target_turn, alt_xs, alt_bands
         return pic, target_turn, xs_c, bands_c
 
     meta_c = {}
     core_mod.orient = fixed_orient
+    core_mod._engine = _FastNoGridEngine(orig_engine)
     try:
         im_c, turn_c, xs_c, bands_c, rows_c, notes_c = core_mod.parse(io.BytesIO(data_bytes), metadata=meta_c)
     finally:
         core_mod.orient = orig_orient
+        core_mod._engine = orig_engine
     return im_c, turn_c, xs_c, bands_c, rows_c, notes_c, meta_c
 
 
@@ -193,7 +245,23 @@ def recognize(data, job, forced_turn):
 
     headings = core.headers(len(xs) - 1, xs) if xs else ["文本待核"]
     warnings = [(note + " " + core.validate(row, xs)).strip() if xs else note for row,note in zip(rows,notes)]
-    document, headings, verified, strike, merged_links = document_meta.analyze_document(core._engine, im, xs, bands, rows, warnings, headings)
+    if forced_turn is not None and not bands:
+        document, verified, strike, merged_links = {}, False, [], []
+    else:
+        allow_heavy_retry = True
+        skip_meta = False
+        if forced_turn is not None:
+            is_plausible_turn, rank = _evaluate_roster_rows(xs, rows)
+            allow_heavy_retry = bool(is_plausible_turn)
+            # rank = (1, has_grid, score, named_rows, len(rows))
+            if rank[3] == 0 and rank[2] < 4:
+                skip_meta = True
+        if skip_meta:
+            document, verified, strike, merged_links = {}, False, [], []
+        else:
+            document, headings, verified, strike, merged_links = document_meta.analyze_document(
+                core._engine, im, xs, bands, rows, warnings, headings, allow_heavy_retry=allow_heavy_retry
+            )
     result = dict(
         v=1,
         job=job,

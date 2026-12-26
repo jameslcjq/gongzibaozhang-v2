@@ -31,6 +31,7 @@ import {
   runArchiveBatchOcr,
   runArchivePageOcr
 } from '../../services/archiveOcrService'
+import { recomputeArchivePagesRules } from '../../services/archiveRuleRecomputeService'
 import {
   lookupArchiveForSalaryPerson,
   queryArchivePersonHistoryMatch,
@@ -41,6 +42,7 @@ import {
   buildArchiveAuditSummary,
   confirmArchiveBinding,
   createArchivePerson,
+  deleteArchivePages,
   ensureArchiveUnit,
   getArchiveOverview,
   getArchivePageDetail,
@@ -57,6 +59,7 @@ import {
   revokeArchiveBinding,
   saveArchiveBatchMetadata,
   saveArchivePageYearOverride,
+  setArchivePagesDiscarded,
   saveArchiveReviewRevision
 } from '../../services/archiveService'
 import {
@@ -143,6 +146,8 @@ import type {
   ArchivePersonSummary,
   ArchivePersonTimeline,
   ArchiveRebuildMatchIndexResult,
+  ArchiveRecomputeRulesInput,
+  ArchiveRecomputeRulesResult,
   ArchiveRecordEventInput,
   ArchiveRevokeBindingInput,
   ArchiveRosterExportResult,
@@ -989,6 +994,42 @@ export function registerArchiveIpc(ipcMain: Pick<IpcMain, 'handle'>): void {
     async (_event, query: string): Promise<ArchivePersonRecordsResult> => {
       const { database, unit } = await resolveCurrentArchiveUnit()
       return queryArchivePersonRecords(database, unit.unitId, unit.unitKey, String(query ?? ''))
+    }
+  )
+
+  ipcMain.handle(
+    'payroll-archive:recompute-rules',
+    async (_event, input?: ArchiveRecomputeRulesInput): Promise<ArchiveRecomputeRulesResult> => {
+      const actor = resolveSessionActor()
+      const { database, unit } = await resolveCurrentArchiveUnit()
+      const pageIds = Array.isArray(input?.pageIds)
+        ? input!.pageIds.map((id) => String(id ?? '').trim()).filter(Boolean)
+        : undefined
+      const result = recomputeArchivePagesRules(database, unit.unitId, unit.unitKey, actor, { pageIds })
+      invalidateArchiveBridgeReadinessCache()
+      return result
+    }
+  )
+
+  ipcMain.handle(
+    'payroll-archive:set-pages-discarded',
+    async (_event, input: import('../../../shared/archiveTypes').ArchiveSetPagesDiscardedInput): Promise<{ updatedCount: number }> => {
+      const actor = resolveSessionActor()
+      const { database, unit } = await resolveCurrentArchiveUnit()
+      const result = setArchivePagesDiscarded(database, unit.unitId, input, actor)
+      invalidateArchiveBridgeReadinessCache()
+      return result
+    }
+  )
+
+  ipcMain.handle(
+    'payroll-archive:delete-pages',
+    async (_event, pageIds: string[]): Promise<import('../../../shared/archiveTypes').ArchiveDeletePagesResult> => {
+      const actor = resolveSessionActor()
+      const { database, unit } = await resolveCurrentArchiveUnit()
+      const result = deleteArchivePages(database, unit.unitId, archiveOriginalsRoot, pageIds, actor, getForbiddenRoots())
+      invalidateArchiveBridgeReadinessCache()
+      return result
     }
   )
 }

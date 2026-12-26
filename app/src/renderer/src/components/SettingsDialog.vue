@@ -118,10 +118,10 @@ const activeTab = ref('unit')
 // 每次打开只为当前可见子页读取数据，切换到已读子页复用本次会话的数据。
 const dataMaintenanceView = ref<'backup' | 'recycle'>('backup')
 const appVersion = ref('dev')
-const ARCHIVE_AUTO_UPLOAD_STORAGE_KEY = 'archive.autoUploadAfterOcr'
+const ARCHIVE_AUTO_UPLOAD_STORAGE_KEY = 'archive.autoUploadAfterOcr.v2'
 const ARCHIVE_AUTO_UPLOAD_EVENT = 'archive-auto-upload-changed'
 const archiveAutoUploadEnabled = ref(
-  typeof window !== 'undefined' ? window.localStorage.getItem(ARCHIVE_AUTO_UPLOAD_STORAGE_KEY) !== '0' : true
+  typeof window !== 'undefined' ? window.localStorage.getItem(ARCHIVE_AUTO_UPLOAD_STORAGE_KEY) === '1' : false
 )
 
 function onArchiveAutoUploadSwitchChange(value: string | number | boolean): void {
@@ -896,7 +896,7 @@ watch(
     if (visible) {
       if (!previous?.[0]) activeTab.value = normalizeSettingsTab(props.initialTab)
       archiveAutoUploadEnabled.value =
-        typeof window !== 'undefined' ? window.localStorage.getItem(ARCHIVE_AUTO_UPLOAD_STORAGE_KEY) !== '0' : true
+        typeof window !== 'undefined' ? window.localStorage.getItem(ARCHIVE_AUTO_UPLOAD_STORAGE_KEY) === '1' : false
       void nextTick(loadActiveSettings)
     }
   },
@@ -1188,7 +1188,7 @@ function formatSize(bytes: number): string {
                 @change="onArchiveAutoUploadSwitchChange"
               />
               <div class="unit-option-hint">
-                默认开启：识别、匹配、人工修改完成后自动同步；关闭后仅本地保存，重新开启后继续未同步任务。
+                默认关闭：关闭后仅本地保存，界面不展示上传或同步提示；开启后静默自动上传，仅失败时提示。
               </div>
             </el-form-item>
 

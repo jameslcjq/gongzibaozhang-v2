@@ -182,6 +182,7 @@ describe('ArchivePage.vue 挂载防白屏回归', () => {
       expect(api.viewOriginal).not.toHaveBeenCalled()
       await click('待办中心')
       expect(api.viewOriginal).not.toHaveBeenCalled()
+      await click('1 人员待核')
       await vi.waitFor(()=>expect(findNode(root,n=>Boolean(n.props.onRowClick))).toBeDefined())
       const table = findNode(root, (n) => Boolean(n.props.onRowClick))!
       expect(table).toBeDefined()
@@ -200,7 +201,7 @@ describe('ArchivePage.vue 挂载防白屏回归', () => {
       expect(fix).toHaveBeenCalledWith({
         pageId: 'p2', rowId: 'r2', runId: 'run2', reviewedCells: ['1', '模拟甲', '120']
       })
-      expect(collectText(root)).toContain('暂无待处理问题')
+      expect(collectText(root)).toContain('暂无待核问题')
     } finally {
       app.unmount()
     }
@@ -256,6 +257,7 @@ describe('ArchivePage.vue 挂载防白屏回归', () => {
       expect(update).toHaveBeenCalledWith({pageId:'p2',archiveYear:2021})
       await vi.waitFor(()=>expect(collectText(root)).toContain('0 年份待确认'))
       expect(collectText(root)).not.toContain('原图对照')
+      await click('1 人员待核')
       await openIssue('unmatched')
       await click('重新识别整页')
       await vi.waitFor(()=>expect(ocr).toHaveBeenCalledWith('p2'))
@@ -264,7 +266,7 @@ describe('ArchivePage.vue 挂载防白屏回归', () => {
       await openIssue('unmatched')
       await click('重新匹配整页人员')
       await vi.waitFor(()=>expect(rematch).toHaveBeenCalledWith('p2'))
-      await vi.waitFor(()=>expect(collectText(root)).toContain('暂无待处理问题'))
+      await vi.waitFor(()=>expect(collectText(root)).toContain('暂无待核问题'))
       expect(collectText(root)).not.toContain('原图对照')
     } finally {app.unmount()}
   })
@@ -292,6 +294,8 @@ describe('ArchivePage.vue 挂载防白屏回归', () => {
     app.mount(root)
     try{
       await click('待办中心')
+      await vi.waitFor(() => expect(collectText(root)).toContain('3 人员待核'))
+      await click('3 人员待核')
       await vi.waitFor(()=>expect(findNode(root,n=>!!n.props.onSelectionChange)).toBeDefined())
       const toggle=findNode(root,n=>!!n.props['onUpdate:modelValue']&&collectText(n).includes('按图片按问题'))!
       ;(toggle.props['onUpdate:modelValue'] as (v:string)=>void)('issues')
@@ -301,7 +305,7 @@ describe('ArchivePage.vue 挂载防白屏回归', () => {
       ;(table.props.onSelectionChange as (rows:unknown[])=>void)(table.props.data as unknown[])
       await Vue.nextTick();await click('批量重新匹配')
       await vi.waitFor(()=>expect(match.mock.calls.map(c=>c[0]).sort()).toEqual(['page-a','page-b']))
-      await vi.waitFor(()=>expect(collectText(root)).toContain('暂无待处理问题'))
+      await vi.waitFor(()=>expect(collectText(root)).toContain('暂无待核问题'))
     }finally{app.unmount()}
   })
 
@@ -618,5 +622,350 @@ describe('ArchivePage.vue 挂载防白屏回归', () => {
     expect(overviewSpy).toHaveBeenCalled()
     expect(listBatchesSpy).toHaveBeenCalled()
     app.unmount()
+  })
+
+  it('待办中心区分阻塞发布项与可忽略提示，并支持批量跳过、批量保留划掉与一键采纳历史错名', async () => {
+    const issueSuggest = {
+      kind: 'unmatched',
+      name: '张二',
+      pageId: 'p1',
+      pageNo: 1,
+      rowId: 'r1',
+      rowIndex: 0,
+      runId: 'run1',
+      note: '未匹配到教师',
+      suggestedNameCorrection: { wrongName: '张二', targetName: '张三', updatedAt: '2026-12-25T00:00:00.000Z' }
+    }
+    const issueVoid = {
+      kind: 'suspected_void',
+      name: '李四',
+      pageId: 'p2',
+      pageNo: 2,
+      rowId: 'r2',
+      rowIndex: 0,
+      runId: 'run2',
+      note: '检测到横向删除线'
+    }
+    const issueSkip = {
+      kind: 'unmatched',
+      name: '王五',
+      pageId: 'p3',
+      pageNo: 3,
+      rowId: 'r3',
+      rowIndex: 0,
+      runId: 'run3',
+      note: '未匹配到教师'
+    }
+    let remaining = [issueSuggest, issueVoid, issueSkip]
+    const setRowLocalOnly = vi.fn(async ({ rowId }: { pageId: string; rowId: string; localOnly: boolean }) => {
+      remaining = remaining.filter((x) => x.rowId !== rowId)
+      return { ok: true }
+    })
+    const dismissSuspectedVoid = vi.fn(async ({ rowId }: { pageId: string; rowId: string }) => {
+      remaining = remaining.filter((x) => x.rowId !== rowId)
+      return { ok: true }
+    })
+    const fixRowAndRematch = vi.fn(async ({ rowId }: { pageId: string; rowId: string; runId: string; reviewedCells: string[] }) => {
+      remaining = remaining.filter((x) => x.rowId !== rowId)
+      return { page: { pageId: 'p1', fileId: 'file-p1', batchId: 'batch' }, runs: [{ runId: 'run1' }], layoutMeta: { turn: 0, headings: ['序号', '姓名', '金额'] }, rows: [] }
+    })
+    const state = vi.fn(async () => ({ batchId: 'batch', status: 'draft', issues: remaining }))
+    const api = {
+      getOverview: async () => ({ stats: {} }),
+      listBatches: async () => [{ batchId: 'batch', archiveYear: 2025, pageCount: 3, recognizedPageCount: 3 }],
+      getWatcherStatus: async () => ({ running: true, recentLogs: [] }),
+      getOcrStatus: async () => ({ available: true }),
+      listTeachers: async () => [],
+      getHubStatus: async () => null,
+      getRosterTable: vi.fn(async () => null),
+      listPages: async () => [{ pageId: 'p1' }, { pageId: 'p2' }, { pageId: 'p3' }],
+      getBatchPublishState: state,
+      getPageDetail: async (id: string) => ({
+        page: { pageId: id, fileId: 'file-' + id, batchId: 'batch' },
+        runs: [{ runId: id === 'p1' ? 'run1' : id === 'p2' ? 'run2' : 'run3' }],
+        layoutMeta: { turn: 0, headings: ['序号', '姓名', '金额'] },
+        rows: id === 'p1' ? [{ rowId: 'r1', runId: 'run1', rowIndex: 0, kind: 'main', rawCells: ['1', '张二', '100'], structured: { name: '张二' } }] : []
+      }),
+      getMaskLayout: async () => null,
+      viewOriginal: vi.fn(async () => null),
+      setRowLocalOnly,
+      dismissSuspectedVoid,
+      fixRowAndRematch
+    }
+    vi.stubGlobal('window', {
+      salaryApi: { payrollArchive: api },
+      localStorage: { getItem: () => null, setItem: () => {} },
+      setInterval: () => 1,
+      clearInterval: vi.fn()
+    })
+
+    const root = makeNode('root')
+    const app = renderer.createApp(compileArchivePage(), {
+      active: true,
+      permissions: ['archive.view', 'archive.review']
+    })
+    app.component('el-dialog', { render: () => null })
+    app.component('el-table-column', { render: () => null })
+    app.component('el-dropdown', { render: () => null })
+    app.config.warnHandler = () => {}
+    const click = async (label: string) => {
+      const node = findNode(root, (n) => Boolean(n.props.onClick) && collectText(n).trim().startsWith(label))
+      expect(node, label).toBeDefined()
+      await (node!.props.onClick as () => Promise<void> | void)()
+      await Vue.nextTick()
+    }
+    app.mount(root)
+    try {
+      await vi.waitFor(() => expect(state).toHaveBeenCalledTimes(1))
+      await click('待办中心')
+      await vi.waitFor(() => expect(findNode(root, (n) => Boolean(n.props.onSelectionChange))).toBeDefined())
+
+      const text = collectText(root)
+      expect(text).toContain('1 全部待核')
+      expect(text).toContain('1 工资核验')
+      expect(text).toContain('2 人员待核')
+      expect(text).toContain('0 弃用档案')
+      expect(text).toContain('一键采纳历史错名（1）')
+
+      await click('1 工资核验')
+      const blockingTable = findNode(root, (n) => Boolean(n.props.onSelectionChange))!
+      expect((blockingTable.props.data as Array<{ rowId: string }>).map((r) => r.rowId)).toEqual(['r2'])
+      ;(blockingTable.props.onSelectionChange as (selected: unknown[]) => void)(blockingTable.props.data as unknown[])
+      await Vue.nextTick()
+      await click('批量保留划掉（1）')
+      await vi.waitFor(() => expect(dismissSuspectedVoid).toHaveBeenCalledWith({ pageId: 'p2', rowId: 'r2' }))
+
+      await click('2 人员待核')
+      const advisoryTable = findNode(root, (n) => Boolean(n.props.onSelectionChange))!
+      const rows = advisoryTable.props.data as Array<{ rowId: string }>
+      expect(rows.map((r) => r.rowId)).toEqual(['r1', 'r3'])
+      ;(advisoryTable.props.onSelectionChange as (selected: unknown[]) => void)(rows.filter((r) => r.rowId === 'r3'))
+      await Vue.nextTick()
+      await click('批量跳过（1）')
+      await vi.waitFor(() => expect(setRowLocalOnly).toHaveBeenCalledWith({ pageId: 'p3', rowId: 'r3', localOnly: true }))
+
+      await click('一键采纳历史错名（1）')
+      await vi.waitFor(() =>
+        expect(fixRowAndRematch).toHaveBeenCalledWith({
+          pageId: 'p1',
+          rowId: 'r1',
+          runId: 'run1',
+          reviewedCells: ['1', '张三', '100']
+        })
+      )
+      await vi.waitFor(() => expect(collectText(root)).toContain('暂无待核问题'))
+    } finally {
+      app.unmount()
+    }
+  })
+
+  it('待办中心默认聚焦阻塞项，支持全库规则重算、切片浮窗修正明细与前往原件页', async () => {
+    const arithIssue = {
+      kind: 'arithmetic_mismatch',
+      pageId: 'p1',
+      pageNo: 1,
+      rowId: 'r1',
+      runId: 'run1',
+      rowIndex: 0,
+      name: '张甲',
+      note: '小计差额 10 元'
+    }
+    const advisoryIssue = {
+      kind: 'unmatched',
+      pageId: 'p2',
+      pageNo: 2,
+      rowId: 'r2',
+      runId: 'run2',
+      rowIndex: 0,
+      name: '外校乙',
+      note: '本校在职/退休/历史工资库中均查无此人'
+    }
+    const recomputeRules = vi.fn(async () => ({
+      totalPages: 2,
+      recomputedPages: 2,
+      newlyVerifiedPages: 1,
+      updatedRevisionRows: 1,
+      restoredRevisionRows: 0,
+      skippedManualRows: 0,
+      matchedReadyRows: 2,
+      failedPages: []
+    }))
+    const api = {
+      getOverview: async () => ({ unit: { unitId: 'u1' }, stats: {} }),
+      listBatches: async () => [{ batchId: 'b1', archiveYear: 2024, pageCount: 2, recognizedPageCount: 2, pageYears: { p1: [2024], p2: [2024] } }],
+      getWatcherStatus: async () => ({ processingCount: 0, recentLogs: [] }),
+      getOcrStatus: async () => ({ available: true }),
+      listTeachers: async () => [],
+      getHubStatus: async () => null,
+      getRosterTable: async () => null,
+      listPages: async () => [{ pageId: 'p1', pageNo: 1, runCount: 1 }, { pageId: 'p2', pageNo: 2, runCount: 1 }],
+      getBatchPublishState: async () => ({ batchId: 'b1', status: 'draft', issues: [arithIssue, advisoryIssue] }),
+      getPageDetail: async (id: string) => ({
+        page: { pageId: id, fileId: 'file-' + id, batchId: 'b1', pageNo: id === 'p1' ? 1 : 2 },
+        runs: [{ runId: id === 'p1' ? 'run1' : 'run2' }],
+        layoutMeta: { turn: 0, width: 800, height: 600, xs: [0, 800], bands: [[100, 140]], headings: ['序号', '姓名', '变动后小计'] },
+        rows: [{ rowId: id === 'p1' ? 'r1' : 'r2', runId: id === 'p1' ? 'run1' : 'run2', rowIndex: 0, kind: 'main', rawCells: ['1', '张甲', '3000'], structured: { name: '张甲' } }]
+      }),
+      getMaskLayout: async () => null,
+      viewOriginal: vi.fn(async (fileId: string) => ({ dataUrl: 'image-' + fileId })),
+      recomputeRules
+    }
+    vi.stubGlobal('window', {
+      salaryApi: { payrollArchive: api },
+      localStorage: { getItem: () => null, setItem: () => {} },
+      setInterval: () => 1,
+      clearInterval: vi.fn()
+    })
+    vi.stubGlobal('Image', class { onload?: () => void; set src(_url: string) { this.onload?.() } })
+    const root = makeNode('root')
+    const app = renderer.createApp(compileArchivePage(), {
+      active: true,
+      permissions: ['archive.view', 'archive.review', 'archive.view_original']
+    })
+    app.component('el-dialog', {
+      setup(_, { attrs, slots }) {
+        return () => (attrs.modelValue ? Vue.h('section', [slots.default?.(), slots.footer?.()]) : null)
+      }
+    })
+    app.component('el-table-column', { render: () => null })
+    app.component('el-dropdown', { render: () => null })
+    app.config.warnHandler = () => {}
+    const click = async (label: string) => {
+      const node = findNode(root, (n) => Boolean(n.props.onClick) && collectText(n).trim().startsWith(label))
+      expect(node, label).toBeDefined()
+      await (node!.props.onClick as () => Promise<void> | void)()
+      await Vue.nextTick()
+    }
+    app.mount(root)
+    try {
+      await click('待办中心')
+      await vi.waitFor(() => expect(findNode(root, (n) => Boolean(n.props.onSelectionChange))).toBeDefined())
+      // 默认优先展示阻塞发布项（只显示 p1 的 arithmetic_mismatch，不混入 p2 可忽略提示）
+      const table = findNode(root, (n) => Boolean(n.props.onSelectionChange))!
+      expect((table.props.data as Array<{ pageId: string }>).map((r) => r.pageId)).toEqual(['p1'])
+
+      // 触发全库规则重算（免重跑 OCR）
+      await click('全库规则重算')
+      await vi.waitFor(() => expect(recomputeRules).toHaveBeenCalledTimes(1))
+
+      // 打开数值异常行的切片浮窗，可直接「修正明细」或「前往原件页」，且不含「定位原图」
+      ;(table.props.onRowClick as (row: unknown) => void)(arithIssue)
+      await vi.waitFor(() => expect(findNode(root, (n) => n.type === 'img')?.props.src).toBe('image-file-p1'))
+      const floatText = collectText(root)
+      expect(floatText).toContain('修正明细')
+      expect(floatText).toContain('前往原件页')
+      expect(floatText).not.toContain('定位原图')
+      await click('修正明细')
+      await vi.waitFor(() => expect(collectText(root)).toContain('保存并重新匹配'))
+    } finally {
+      app.unmount()
+    }
+  })
+
+  it('按人查档支持多人分组切换、个人完整变动履历与单人导出', async () => {
+    const exportRosterExcel = vi.fn(async () => ({
+      filePath: 'C:/tmp/person.xlsx',
+      fileName: 'person.xlsx',
+      rowCount: 2,
+      pageCount: 1,
+      rosterTitle: '个人变动表'
+    }))
+    const searchPersonRecords = vi.fn(async () => ({
+      query: '张',
+      totalCount: 3,
+      records: [
+        {
+          batchId: 'b2', batchTitle: '2024年晋薪', archiveYear: 2024, changeType: 'grade_promotion',
+          pageId: 'p2', pageNo: 2, fileId: 'f2', rowId: 'r2', rowIndex: 0,
+          name: '张明', personCode: '1001', identityLast4: '1234', effectiveYm: '2024.01',
+          workingYears: '12年', education: '大学本科',
+          beforeSubtotal: 3700, beforePostLevel: '专技10级', beforePostSalary: 2200, beforeGradeLevel: '16 级', beforeGradeSalary: 1500,
+          afterSubtotal: 4000, afterPostLevel: '专技10级', afterPostSalary: 2400, afterGradeLevel: '17 级', afterGradeSalary: 1600,
+          monthlyDelta: 300, backpayMonths: 3, backpayAmount: 900, changeSummary: '', matchStatus: 'ready'
+        },
+        {
+          batchId: 'b1', batchTitle: '2021年调标', archiveYear: 2021, changeType: 'salary_standard',
+          pageId: 'p1', pageNo: 1, fileId: 'f1', rowId: 'r1', rowIndex: 0,
+          name: '张明', personCode: '1001', identityLast4: '1234', effectiveYm: '2021.10',
+          workingYears: '9年', education: '大学本科',
+          beforeSubtotal: 3300, beforePostLevel: '专技11级', beforePostSalary: 2000, beforeGradeLevel: '14 级', beforeGradeSalary: 1300,
+          afterSubtotal: 3700, afterPostLevel: '专技10级', afterPostSalary: 2200, afterGradeLevel: '16 级', afterGradeSalary: 1500,
+          monthlyDelta: 400, backpayMonths: 2, backpayAmount: 800, changeSummary: '', matchStatus: 'ready'
+        },
+        {
+          batchId: 'b2', batchTitle: '2024年晋薪', archiveYear: 2024, changeType: 'grade_promotion',
+          pageId: 'p3', pageNo: 3, fileId: 'f3', rowId: 'r3', rowIndex: 1,
+          name: '张伟', personCode: '1002', identityLast4: '5678', effectiveYm: '2024.01',
+          beforeSubtotal: 3000, beforePostLevel: '专技12级', afterSubtotal: 3200, afterPostLevel: '专技12级',
+          monthlyDelta: 200, changeSummary: '', matchStatus: 'ready'
+        }
+      ]
+    }))
+    const api = {
+      getOverview: async () => ({ unit: { unitId: 'u1' }, stats: {} }),
+      listBatches: async () => [],
+      getWatcherStatus: async () => ({ processingCount: 0, recentLogs: [] }),
+      getOcrStatus: async () => ({ available: true }),
+      listTeachers: async () => [],
+      getHubStatus: async () => null,
+      getRosterTable: async () => null,
+      listPages: async () => [],
+      getBatchPublishState: async () => ({ batchId: 'b1', status: 'draft', issues: [] }),
+      getPageDetail: async (id: string) => ({
+        page: { pageId: id, fileId: 'f-' + id, batchId: 'b2', pageNo: 1 },
+        runs: [{ runId: 'run1' }],
+        layoutMeta: { turn: 0, width: 800, height: 600, xs: [0, 800], bands: [[100, 140], [140, 180]], headings: ['姓名'] },
+        rows: []
+      }),
+      getMaskLayout: async () => null,
+      viewOriginal: async (fileId: string) => ({ dataUrl: 'image-' + fileId }),
+      searchPersonRecords,
+      exportRosterExcel
+    }
+    vi.stubGlobal('window', {
+      salaryApi: { payrollArchive: api },
+      localStorage: { getItem: () => null, setItem: () => {} },
+      setInterval: () => 1,
+      clearInterval: vi.fn()
+    })
+    vi.stubGlobal('Image', class { onload?: () => void; set src(_url: string) { this.onload?.() } })
+    const root = makeNode('root')
+    const app = renderer.createApp(compileArchivePage(), {
+      active: true,
+      permissions: ['archive.view', 'archive.export', 'archive.view_original']
+    })
+    app.component('el-dialog', { render: () => null })
+    app.component('el-table-column', { render: () => null })
+    app.component('el-dropdown', { render: () => null })
+    app.config.warnHandler = () => {}
+    const click = async (label: string) => {
+      const node = findNode(root, (n) => Boolean(n.props.onClick) && collectText(n).trim().startsWith(label))
+      expect(node, label).toBeDefined()
+      await (node!.props.onClick as () => Promise<void> | void)()
+      await Vue.nextTick()
+    }
+    app.mount(root)
+    try {
+      await click('按人查档')
+      const input = findNode(root, (n) => String(n.props.placeholder ?? '').includes('完整工资变动履历'))!
+      expect(input).toBeDefined()
+      ;(input.props['onUpdate:modelValue'] as (v: string) => void)('张')
+      await Vue.nextTick()
+      await click('查找全部档案')
+      await vi.waitFor(() => expect(searchPersonRecords).toHaveBeenCalledWith('张'))
+      await vi.waitFor(() => expect(collectText(root)).toContain('切换教职工'))
+      const text = collectText(root)
+      expect(text).toContain('共找到 2 人 / 3 条历年变动记录')
+      expect(text).toContain('累计月增资：700 元')
+      expect(text).toContain('专技11级 → 专技10级')
+
+      await click('导出此人变动表')
+      expect(exportRosterExcel).toHaveBeenCalledWith({ year: null, changeType: 'all', keyword: '1001' })
+
+      await click('张伟')
+      await vi.waitFor(() => expect(collectText(root)).toContain('累计月增资：200 元'))
+    } finally {
+      app.unmount()
+    }
   })
 })
