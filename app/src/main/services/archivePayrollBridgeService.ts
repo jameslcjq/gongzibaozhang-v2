@@ -439,6 +439,7 @@ export function extractBriefRecordsFromArchiveBatches(
     rowNumber: number
     personCode: string
     name: string
+    identityHash?: string
     workStartYm: string
     appointmentYm: string
     appointmentIsEffectiveYm?: boolean
@@ -465,6 +466,7 @@ export function extractBriefRecordsFromArchiveBatches(
       rowNumber: number
       personCode: string
       name: string
+      identityHash?: string
       workStartYm: string
       appointmentYm: string
       appointmentIsEffectiveYm?: boolean
@@ -585,6 +587,9 @@ export function extractBriefRecordsFromArchiveBatches(
         rowNumber: existing?.rowNumber ?? seq++,
         personCode: entry.personCode || existing?.personCode || '',
         name: entry.name,
+        ...(entry.identityHash || existing?.identityHash
+          ? { identityHash: entry.identityHash || existing?.identityHash }
+          : {}),
         workStartYm: entry.workStartYm || existing?.workStartYm || '',
         appointmentYm: nextAppt,
         appointmentIsEffectiveYm: true,

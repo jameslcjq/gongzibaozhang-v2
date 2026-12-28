@@ -3,6 +3,7 @@ import { all, getDatabase } from '../../db/connection'
 import { getUniqueDataOutputPath } from '../../config/paths'
 import { findColumnByName, getWorksheetByName, tableNameOf } from '../worksheetTable'
 import { readMonthlyPayrollSettings } from '../monthly-payroll/monthlyPayrollSettings'
+import { readUnitSettings } from '../unitSettings'
 import { resolveCurrentSalaryPeriod } from '../localSalaryCycle'
 import { applyLoggedUpdates, revertLatestLoggedUpdates, type LoggedRowUpdate } from '../loggedFieldUpdates'
 import { withExclusiveBusinessOperation } from '../businessOperationGate'
@@ -91,8 +92,12 @@ async function buildContext() {
   }
   const increase = await all<{ value: string | null }>(database, 'SELECT value FROM app_settings WHERE key = ?', [ANNUAL_INCREASE_KEY])
   const period = await resolveCurrentSalaryPeriod()
-  // R-GZ-20261014-15：不能把旧勾选套在变化后的补贴金额上。
-  for (const change of result.changes) change.key = JSON.stringify([change, period, settings.dataSourceMode, rowByIdCard.get(change.idCard)?.id])
+  const unit = await readUnitSettings()
+  const unitKey = `${String(unit.unitImportCode ?? '').trim()}|${String(unit.unitFullName ?? '').trim()}`
+  // R-GZ-20261014-15：不能把旧勾选套在变化后的补贴金额、跨期、切换模式或跨单位上。
+  for (const change of result.changes) {
+    change.key = JSON.stringify([change, period, settings.dataSourceMode, rowByIdCard.get(change.idCard)?.id, unitKey])
+  }
   return {
     period,
     result,
@@ -131,9 +136,18 @@ async function applyTownshipCheckUnlocked(input: { selectedKeys: string[] }): Pr
   const messages: string[] = []
 
   if (ctx.mode !== 'integrated') {
-    const exportPath = writeDiffWorkbook(chosen.length ? chosen : ctx.result.changes)
-    messages.push(`当前是工资表模式，本地在职工资未改动。差异清单已导出：${exportPath}`)
+    if (chosen.length === 0) {
+      messages.push(
+        selected.size === 0
+          ? '未勾选要导出的乡镇补贴差异，未导出'
+          : `${staleCount} 人勾选的内容已变化、差异已消失或单位/期间/模式已切换，未导出，请重新预览确认`
+      )
+      return { mode: ctx.mode, updatedRows: 0, messages }
+    }
+    const exportPath = writeDiffWorkbook(chosen)
+    messages.push(`当前是工资表模式，本地在职工资未改动。已按有效勾选导出 ${chosen.length} 人的差异清单：${exportPath}`)
     messages.push('请照清单修改工资表的「农村教师补贴」「边远补贴」两列，预处理时会写回本地并生成工资导入文件')
+    if (staleCount > 0) messages.push(`另有 ${staleCount} 人勾选的内容已变化或差异已消失，未导出，请重新预览确认`)
     return { mode: ctx.mode, updatedRows: 0, exportPath, messages }
   }
 
@@ -149,6 +163,14 @@ async function applyTownshipCheckUnlocked(input: { selectedKeys: string[] }): Pr
         [ctx.aCol.remark1]: change.expected > 0 ? TOWNSHIP_REMARK : ''
       }
     })
+  }
+  if (updates.length === 0) {
+    messages.push(
+      selected.size === 0
+        ? '未勾选要写入的乡镇补贴差异，本地在职工资未改动'
+        : `${staleCount} 人勾选的内容已变化、差异已消失或单位/期间/模式已切换，未写入，请重新预览确认`
+    )
+    return { mode: ctx.mode, updatedRows: 0, messages }
   }
   const period = ctx.period
   await applyLoggedUpdates({

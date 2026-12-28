@@ -17,6 +17,7 @@ const loading = ref(false)
 const applying = ref(false)
 const reverting = ref(false)
 const result = ref<TownshipCheckApplyResult | null>(null)
+let previewSeq = 0
 
 const flagText: Record<TownshipCheckChangeView['flag'], string> = {
   normal: '',
@@ -30,15 +31,18 @@ const summary = computed(() =>
 )
 
 async function runPreview(): Promise<void> {
+  const seq = ++previewSeq
   loading.value = true
   try {
     const next = await window.salaryApi.previewTownshipCheck()
+    if (seq !== previewSeq) return
     preview.value = next
     selectedKeys.value = next.changes.filter((change) => change.flag === 'normal').map((change) => change.key)
   } catch (error) {
+    if (seq !== previewSeq) return
     ElMessage.error(error instanceof Error ? error.message : String(error))
   } finally {
-    loading.value = false
+    if (seq === previewSeq) loading.value = false
   }
 }
 
@@ -46,7 +50,11 @@ async function apply(): Promise<void> {
   applying.value = true
   try {
     result.value = await window.salaryApi.applyTownshipCheck({ selectedKeys: [...selectedKeys.value] })
-    ElMessage.success(result.value.messages[0] ?? '已完成')
+    if (result.value.updatedRows === 0 && !result.value.exportPath) {
+      ElMessage.warning(result.value.messages[0] ?? '勾选内容已失效，未处理')
+    } else {
+      ElMessage.success(result.value.messages[0] ?? '已完成')
+    }
     emit('changed')
     await runPreview()
   } catch (error) {
@@ -81,7 +89,7 @@ function rowClass({ row }: { row: TownshipCheckChangeView }): string {
 const applyLabel = computed(() =>
   preview.value?.mode === 'integrated'
     ? `写入在职工资（${selectedKeys.value.length} 人）`
-    : `导出差异清单（${selectedKeys.value.length || preview.value?.changes.length || 0} 人）`
+    : `导出差异清单（${selectedKeys.value.length} 人）`
 )
 
 watch(

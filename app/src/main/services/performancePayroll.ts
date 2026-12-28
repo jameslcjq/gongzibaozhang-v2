@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { mkdirSync, readFileSync, writeFileSync, statSync } from 'node:fs'
 import { extname } from 'node:path'
 import ExcelJS from 'exceljs'
@@ -184,54 +185,20 @@ export async function generatePerformancePayrollFromHistory(
       }
     ).records
   }
-  let briefRecords: BriefLiteRecord[] | undefined
-  if (excelBriefRecords.length > 0 && archiveBriefRecords.length > 0) {
-    const mergedByName = new Map<string, BriefLiteRecord>()
-    for (const rec of excelBriefRecords) mergedByName.set(rec.name.replace(/\s+/g, ''), rec)
-    for (const rec of archiveBriefRecords) {
-      const k = rec.name.replace(/\s+/g, '')
-      const prev = mergedByName.get(k)
-      if (!prev) {
-        mergedByName.set(k, rec)
-      } else {
-        const useArchiveAppointment =
-          Boolean(rec.appointmentYm) &&
-          (!prev.appointmentYm ||
-            rec.appointmentYm > prev.appointmentYm ||
-            (Boolean(rec.isProbationRegularization) &&
-              Boolean(rec.appointmentIsEffectiveYm) &&
-              rec.appointmentYm === prev.appointmentYm))
-        mergedByName.set(k, {
-          ...prev,
-          appointmentYm: useArchiveAppointment ? rec.appointmentYm : prev.appointmentYm,
-          appointmentIsEffectiveYm: useArchiveAppointment
-            ? rec.appointmentIsEffectiveYm
-            : prev.appointmentIsEffectiveYm,
-          workStartYm: prev.workStartYm || rec.workStartYm,
-          prePromotionPostAllowance: rec.prePromotionPostAllowance ?? prev.prePromotionPostAllowance,
-          janPostAllowance: rec.janPostAllowance ?? prev.janPostAllowance,
-          beforePostLevel: rec.beforePostLevel || prev.beforePostLevel,
-          afterPostLevel: rec.afterPostLevel || prev.afterPostLevel,
-          priorDecBasePostSalary: rec.priorDecBasePostSalary ?? prev.priorDecBasePostSalary,
-          priorDecBaseGradeSalary: rec.priorDecBaseGradeSalary ?? prev.priorDecBaseGradeSalary,
-          isProbationRegularization: rec.isProbationRegularization || prev.isProbationRegularization,
-          amounts: { ...rec.amounts, ...prev.amounts }
-        })
-      }
-    }
-    briefRecords = Array.from(mergedByName.values())
-  } else if (excelBriefRecords.length > 0) {
-    briefRecords = excelBriefRecords
-  } else if (archiveBriefRecords.length > 0) {
-    briefRecords = archiveBriefRecords
-  }
+  const mergeWarnings: string[] = []
+  const briefRecords = mergeExcelAndArchiveBriefRecords(
+    excelBriefRecords,
+    archiveBriefRecords,
+    [...(localFirst?.people ?? []), ...(localSecond?.people ?? [])],
+    mergeWarnings
+  )
   const targetYear = input.secondPeriod.year
   const yearHistory = await loadTargetYearHistoryMonths(targetYear, readPeriod)
   checkSources()
   return generatePerformancePayrollAsync(
     {
       unitName: unit.unitFullName,
-      first: localFirst!,
+      first: { ...localFirst!, warnings: [...localFirst!.warnings, ...mergeWarnings] },
       second: localSecond!,
       briefRecords,
       preferArchivePriorDecBaseSalary: input.preferArchivePriorDecBaseSalary ?? true,
@@ -247,6 +214,109 @@ export async function generatePerformancePayrollFromHistory(
   )
 }
 
+function hashIdCard(raw: unknown): string {
+  const normalized = normalizeIdCard(raw)
+  if (normalized.length < 6) return ''
+  return createHash('sha256').update(normalized).digest('hex')
+}
+
+/**
+ * 合并 Excel 调资简表与工资档案记录前先确认人员唯一性：
+ * 仅当姓名在简表、档案与工资名单中均唯一（且 personCode 不冲突）时才合并，
+ * 避免同名异证人员被按姓名误合并。
+ */
+export function mergeExcelAndArchiveBriefRecords(
+  excelBriefRecords: readonly BriefLiteRecord[],
+  archiveBriefRecords: readonly BriefLiteRecord[],
+  knownPeople: ReadonlyArray<{ name: string; idCard: string }> = [],
+  warnings: string[] = []
+): BriefLiteRecord[] | undefined {
+  if (!excelBriefRecords.length && !archiveBriefRecords.length) return undefined
+  if (!excelBriefRecords.length) return [...archiveBriefRecords]
+  if (!archiveBriefRecords.length) return [...excelBriefRecords]
+
+  const idCardsByName = new Map<string, Set<string>>()
+  for (const person of knownPeople) {
+    const cleanName = normalizeName(person.name)
+    const idCard = normalizeIdCard(person.idCard)
+    if (!cleanName || !idCard) continue
+    const set = idCardsByName.get(cleanName) ?? new Set<string>()
+    set.add(idCard)
+    idCardsByName.set(cleanName, set)
+  }
+
+  const excelByName = new Map<string, BriefLiteRecord[]>()
+  for (const rec of excelBriefRecords) {
+    const k = normalizeName(rec.name)
+    if (!k) continue
+    const list = excelByName.get(k) ?? []
+    list.push(rec)
+    excelByName.set(k, list)
+  }
+
+  const archiveByName = new Map<string, BriefLiteRecord[]>()
+  for (const rec of archiveBriefRecords) {
+    const k = normalizeName(rec.name)
+    if (!k) continue
+    const list = archiveByName.get(k) ?? []
+    list.push(rec)
+    archiveByName.set(k, list)
+  }
+
+  const allNames = Array.from(new Set([...excelByName.keys(), ...archiveByName.keys()]))
+  const merged: BriefLiteRecord[] = []
+  for (const k of allNames) {
+    const eList = excelByName.get(k) ?? []
+    const aList = archiveByName.get(k) ?? []
+    if (!eList.length) {
+      merged.push(...aList)
+      continue
+    }
+    if (!aList.length) {
+      merged.push(...eList)
+      continue
+    }
+    const distinctKnownIds = idCardsByName.get(k)?.size ?? 0
+    const prev = eList[0]
+    const rec = aList[0]
+    const codeConflict =
+      Boolean(prev.personCode) &&
+      Boolean(rec.personCode) &&
+      prev.personCode.trim() !== rec.personCode.trim()
+    const isUniquePerson = eList.length === 1 && aList.length === 1 && distinctKnownIds <= 1 && !codeConflict
+    if (!isUniquePerson) {
+      warnings.push(`简表与档案混用时「${prev.name || rec.name}」存在同名异证或重名冲突，已跳过按姓名合并，请核对人员唯一性`)
+      merged.push(...eList, ...aList)
+      continue
+    }
+    const useArchiveAppointment =
+      Boolean(rec.appointmentYm) &&
+      (!prev.appointmentYm ||
+        rec.appointmentYm > prev.appointmentYm ||
+        (Boolean(rec.isProbationRegularization) &&
+          Boolean(rec.appointmentIsEffectiveYm) &&
+          rec.appointmentYm === prev.appointmentYm))
+    merged.push({
+      ...prev,
+      ...(rec.identityHash ? { identityHash: rec.identityHash } : {}),
+      appointmentYm: useArchiveAppointment ? rec.appointmentYm : prev.appointmentYm,
+      appointmentIsEffectiveYm: useArchiveAppointment
+        ? rec.appointmentIsEffectiveYm
+        : prev.appointmentIsEffectiveYm,
+      workStartYm: prev.workStartYm || rec.workStartYm,
+      prePromotionPostAllowance: rec.prePromotionPostAllowance ?? prev.prePromotionPostAllowance,
+      janPostAllowance: rec.janPostAllowance ?? prev.janPostAllowance,
+      beforePostLevel: rec.beforePostLevel || prev.beforePostLevel,
+      afterPostLevel: rec.afterPostLevel || prev.afterPostLevel,
+      priorDecBasePostSalary: rec.priorDecBasePostSalary ?? prev.priorDecBasePostSalary,
+      priorDecBaseGradeSalary: rec.priorDecBaseGradeSalary ?? prev.priorDecBaseGradeSalary,
+      isProbationRegularization: rec.isProbationRegularization || prev.isProbationRegularization,
+      amounts: { ...rec.amounts, ...prev.amounts }
+    })
+  }
+  return merged
+}
+
 /** 扫描目标年度 1-12 月本地历史工资表，统计每名事业 001 在职人员的实际在岗计发月份。 */
 async function loadTargetYearHistoryMonths(
   year: number, readPeriod: PeriodReader
@@ -260,7 +330,6 @@ async function loadTargetYearHistoryMonths(
   monthlyRecords.forEach((records, idx) => {
     const month = idx + 1
     if (!records.length) return
-    availableMonths.push(month)
     const seenInMonth = new Set<string>()
     for (const record of records) {
       if (!isEligiblePerformanceSalaryRecord(record)) continue
@@ -271,6 +340,8 @@ async function loadTargetYearHistoryMonths(
       list.push(month)
       monthsByIdCard.set(id, list)
     }
+    // 仅有退休、校聘或其他批次记录的月份不能证明事业 001 覆盖。
+    if (seenInMonth.size > 0) availableMonths.push(month)
   })
   return { monthsByIdCard, availableMonths }
 }
@@ -384,8 +455,12 @@ function buildPerformancePlan(
   options: PerformancePayrollOptions = {}
 ): ComputedPlan {
   const warnings = [...input.first.warnings, ...input.second.warnings]
-  const firstPeople = normalizeDataset(input.first, `${periodLabel(input.first)} 第一份`, warnings)
-  const secondPeople = normalizeDataset(input.second, `${periodLabel(input.second)} 第二份`, warnings)
+  const diffLogs: DiffLogEntry[] = []
+  const firstNormalized = normalizeDataset(input.first, `${periodLabel(input.first)} 第一份`, warnings, diffLogs)
+  const secondNormalized = normalizeDataset(input.second, `${periodLabel(input.second)} 第二份`, warnings, diffLogs)
+  const conflictedIds = new Set<string>([...firstNormalized.conflictedIds, ...secondNormalized.conflictedIds])
+  const firstPeople = firstNormalized.people.filter((person) => !conflictedIds.has(person.idCard))
+  const secondPeople = secondNormalized.people.filter((person) => !conflictedIds.has(person.idCard))
   const firstSourceRecordCount = input.first.sourceRecordCount ?? firstPeople.length
   const secondSourceRecordCount = input.second.sourceRecordCount ?? secondPeople.length
   const secondById = new Map(secondPeople.map((person) => [person.idCard, person]))
@@ -393,11 +468,23 @@ function buildPerformancePlan(
   const targetYear = Number.isInteger(input.targetYear) ? input.targetYear! : input.second.year
   const yearStartYm = `${targetYear}-01`
   const yearEndYm = `${targetYear}-12`
+  const requiredMonthEnd = Math.min(12, Math.max(1, input.second.month))
+  const availableMonthSet = new Set(options.availableYearMonths ?? [])
+  const missingYearMonths = options.historyMonthsByIdCard
+    ? Array.from({ length: requiredMonthEnd }, (_, idx) => idx + 1).filter((m) => !availableMonthSet.has(m))
+    : []
+  const hasCompleteYearHistory = Boolean(options.historyMonthsByIdCard) && missingYearMonths.length === 0
 
   const briefRecords = input.briefRecords ?? []
   const usedBrief = briefRecords.length > 0
   const briefByName = new Map<string, BriefLiteRecord[]>()
+  const briefByIdentityHash = new Map<string, BriefLiteRecord[]>()
   for (const rec of briefRecords) {
+    if (rec.identityHash) {
+      const hList = briefByIdentityHash.get(rec.identityHash) ?? []
+      hList.push(rec)
+      briefByIdentityHash.set(rec.identityHash, hList)
+    }
     const clean = normalizeName(rec.name)
     if (!clean) continue
     const list = briefByName.get(clean) ?? []
@@ -405,7 +492,15 @@ function buildPerformancePlan(
     briefByName.set(clean, list)
   }
 
-  const diffLogs: DiffLogEntry[] = []
+  const payrollIdsByName = new Map<string, Set<string>>()
+  for (const person of [...firstPeople, ...secondPeople]) {
+    const clean = normalizeName(person.name)
+    if (!clean || !person.idCard) continue
+    const set = payrollIdsByName.get(clean) ?? new Set<string>()
+    set.add(person.idCard)
+    payrollIdsByName.set(clean, set)
+  }
+
   const groups: PersonGroup[] = []
   let matchedCount = 0
   let changedCount = 0
@@ -417,18 +512,48 @@ function buildPerformancePlan(
 
   const matchBrief = (name: string, idCard: string): BriefLiteRecord | undefined => {
     if (!usedBrief) return undefined
-    const candidates = briefByName.get(normalizeName(name)) ?? []
-    if (candidates.length === 1) return candidates[0]
-    if (candidates.length > 1) {
+    const idHash = hashIdCard(idCard)
+    if (idHash) {
+      const exactMatches = briefByIdentityHash.get(idHash) ?? []
+      if (exactMatches.length === 1) return exactMatches[0]
+      if (exactMatches.length > 1) {
+        diffLogs.push({
+          category: '简表/档案同证重录未关联',
+          name,
+          idCard,
+          briefName: name,
+          appointmentYm: '',
+          description: `简表/档案中存在 ${exactMatches.length} 条同一证件哈希记录，已跳过自动关联并按前后月口径处理`
+        })
+        return undefined
+      }
+    }
+    const clean = normalizeName(name)
+    const rawCandidates = briefByName.get(clean) ?? []
+    // 已绑定其他人员 identityHash 的档案记录绝不能按姓名错配给当前人员。
+    const candidates = rawCandidates.filter((rec) => !rec.identityHash || (Boolean(idHash) && rec.identityHash === idHash))
+    if (!candidates.length) return undefined
+    const sameNamePayrollCount = payrollIdsByName.get(clean)?.size ?? 0
+    if (sameNamePayrollCount > 1) {
       diffLogs.push({
-        category: '简表重名未关联',
+        category: '同名异证未自动关联',
         name,
         idCard,
         briefName: name,
         appointmentYm: '',
-        description: `简表中存在 ${candidates.length} 名同名人员，已跳过自动关联并按前后月口径处理`
+        description: `工资名单中存在 ${sameNamePayrollCount} 名同名为「${name}」的不同证件人员，未带唯一身份标识的简表记录已跳过自动关联，请人工核对`
       })
+      return undefined
     }
+    if (candidates.length === 1) return candidates[0]
+    diffLogs.push({
+      category: '简表重名未关联',
+      name,
+      idCard,
+      briefName: name,
+      appointmentYm: '',
+      description: `简表中存在 ${candidates.length} 名同名人员，已跳过自动关联并按前后月口径处理`
+    })
     return undefined
   }
 
@@ -472,21 +597,11 @@ function buildPerformancePlan(
 
     if (!second) {
       secondMissingCount += 1
-      const requiredMonthEnd = Math.min(12, Math.max(1, input.second.month))
-      const availableMonthSet = new Set(options.availableYearMonths ?? [])
-      let hasCompleteYearHistory = Boolean(options.historyMonthsByIdCard && availableMonthSet.size > 0)
-      if (hasCompleteYearHistory) {
-        for (let m = 1; m <= requiredMonthEnd; m += 1) {
-          if (!availableMonthSet.has(m)) {
-            hasCompleteYearHistory = false
-            break
-          }
-        }
-      }
       const paidMonths = options.historyMonthsByIdCard?.get(normalizeIdCard(first.idCard)) ?? []
       const baseStatus = secondMissingRemark(first.idCard, options, targetYear, hasCompleteYearHistory)
       let months: number | '' = ''
       let statusRemark = baseStatus
+      const missingMonthText = missingYearMonths.map((m) => `${m}月`).join('、')
       if (hasCompleteYearHistory) {
         months = paidMonths.length
         if (paidMonths.length > 0) {
@@ -502,6 +617,8 @@ function buildPerformancePlan(
         } else {
           statusRemark = `${baseStatus}（${targetYear}年未在岗）`
         }
+      } else if (missingYearMonths.length > 0) {
+        statusRemark = `${baseStatus}（缺${missingMonthText}事业001数据，待核）`
       }
       const postV = bRec ? roundMoney(num(bRec.amounts['岗位津贴'])) : first.postAllowance
       const livingV = bRec ? roundMoney(num(bRec.amounts['生活补贴'])) : first.livingAllowance
@@ -533,7 +650,9 @@ function buildPerformancePlan(
         description:
           months !== ''
             ? `前月有此人但后月缺失（${statusRemark}），已按历史工资自动填入计发月份 ${months} 个月`
-            : `前月有此人但后月缺失（状态：${statusRemark}），计发月份已留空，填上月数后公式将自动计算小计与全年金额`
+            : missingYearMonths.length > 0
+              ? `前月有此人但后月缺失（${statusRemark}），${targetYear}年缺少 ${missingMonthText} 事业001有效历史数据，计发月份已留空待核`
+              : `前月有此人但后月缺失（状态：${statusRemark}），计发月份已留空，填上月数后公式将自动计算小计与全年金额`
       })
       continue
     }
@@ -865,6 +984,12 @@ function buildPerformancePlan(
 
   sortPersonGroups(groups)
   const outputRows = groups.flatMap((group) => group.rows)
+
+  if (secondMissingCount > 0 && missingYearMonths.length > 0) {
+    warnings.push(
+      `${targetYear}年缺少 ${missingYearMonths.map((m) => `${m}月`).join('、')} 事业001有效历史工资数据，相关退休/调出人员计发月份已留空待核。`
+    )
+  }
 
   if (priorDecMismatchCount > 0) {
     if (preferArchivePriorDec) {
@@ -2042,19 +2167,31 @@ function findHeaderIndex(headersRow: string[], labels: string[]): number {
   throw new Error(`工资表缺少字段：${labels[0]}`)
 }
 
+function amountSignature(person: {
+  jobSalary: number
+  salaryLevel: number
+  postAllowance: number
+  livingAllowance: number
+}): string {
+  return [
+    Math.round(person.jobSalary * 100),
+    Math.round(person.salaryLevel * 100),
+    Math.round(person.postAllowance * 100),
+    Math.round(person.livingAllowance * 100)
+  ].join('|')
+}
+
 function normalizeDataset(
   dataset: IntegratedHistorySalaryDataset,
   label: string,
-  warnings: string[]
-): IntegratedHistorySalaryPerson[] {
-  const byId = new Map<string, IntegratedHistorySalaryPerson>()
+  warnings: string[],
+  diffLogs: DiffLogEntry[]
+): { people: IntegratedHistorySalaryPerson[]; conflictedIds: Set<string> } {
+  const grouped = new Map<string, IntegratedHistorySalaryPerson[]>()
   for (const person of dataset.people) {
     const idCard = normalizeIdCard(person.idCard)
     if (!idCard) continue
-    if (byId.has(idCard)) {
-      warnings.push(`${label}：${person.name || idCard} 证件号码重复，已保留最后一条`)
-    }
-    byId.set(idCard, {
+    const normalized: IntegratedHistorySalaryPerson = {
       ...person,
       idCard,
       name: text(person.name),
@@ -2062,9 +2199,73 @@ function normalizeDataset(
       salaryLevel: roundMoney(num(person.salaryLevel)),
       postAllowance: roundMoney(num(person.postAllowance)),
       livingAllowance: roundMoney(num(person.livingAllowance))
+    }
+    const list = grouped.get(idCard) ?? []
+    list.push(normalized)
+    grouped.set(idCard, list)
+  }
+
+  const people: IntegratedHistorySalaryPerson[] = []
+  const conflictedIds = new Set<string>()
+  const conflictEntries: Array<{ idCard: string; name: string; summary: string }> = []
+
+  for (const [idCard, list] of grouped.entries()) {
+    if (list.length === 1) {
+      people.push(list[0])
+      continue
+    }
+    const bySignature = new Map<string, IntegratedHistorySalaryPerson>()
+    for (const item of list) {
+      const sig = amountSignature(item)
+      if (!bySignature.has(sig)) bySignature.set(sig, item)
+    }
+    const names = Array.from(new Set(list.map((item) => item.name).filter(Boolean))).sort((a, b) => a.localeCompare(b, 'zh-CN'))
+    const displayName = names[0] || idCard
+    if (bySignature.size === 1) {
+      // 同证金额完全一致时确定性去重，不依赖输入行顺序。
+      const seqs = list
+        .map((item) => item.departmentSequence)
+        .filter((seq): seq is number => seq !== undefined && Number.isFinite(seq))
+        .sort((a, b) => a - b)
+      const base = bySignature.values().next().value!
+      people.push({
+        ...base,
+        name: displayName,
+        departmentSequence: seqs[0]
+      })
+      warnings.push(`${label}：${displayName}（${idCard}）证件号码重复且金额一致，已确定性去重`)
+      continue
+    }
+    // 同证金额不同：移入冲突清单，不静默按输入顺序取最后一条。
+    conflictedIds.add(idCard)
+    const distinctDescriptions = Array.from(bySignature.values())
+      .sort((a, b) => amountSignature(a).localeCompare(amountSignature(b)))
+      .map(
+        (item) =>
+          `岗${item.jobSalary.toFixed(2)}/薪${item.salaryLevel.toFixed(2)}/津${item.postAllowance.toFixed(2)}/补${item.livingAllowance.toFixed(2)}`
+      )
+    conflictEntries.push({
+      idCard,
+      name: displayName,
+      summary: distinctDescriptions.join('；')
     })
   }
-  return Array.from(byId.values())
+
+  conflictEntries.sort((a, b) => a.idCard.localeCompare(b.idCard))
+  for (const conflict of conflictEntries) {
+    const desc = `${label} 存在同证不同金额冲突（${conflict.summary}），已移入冲突清单且不参与自动计算，请清理重复记录后重试`
+    warnings.push(`${conflict.name}（${conflict.idCard}）：${desc}`)
+    diffLogs.push({
+      category: '同证金额冲突',
+      name: conflict.name,
+      idCard: conflict.idCard,
+      briefName: '',
+      appointmentYm: '',
+      description: desc
+    })
+  }
+
+  return { people, conflictedIds }
 }
 
 function formatMonthRange(m1: number, m2: number): string {

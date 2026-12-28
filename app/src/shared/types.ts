@@ -517,6 +517,8 @@ export type PerformancePayrollGenerateInput = {
     rowNumber: number
     personCode: string
     name: string
+    /** 可选：来自工资档案已绑定人员的身份证 SHA-256 哈希，用于精确匹配并防止同名异证误合并。 */
+    identityHash?: string
     workStartYm: string
     appointmentYm: string
     /** true 表示 appointmentYm 已是花名册「起薪年月」（当月执行）；false/省略表示简表「任职时间」（次月执行）。 */

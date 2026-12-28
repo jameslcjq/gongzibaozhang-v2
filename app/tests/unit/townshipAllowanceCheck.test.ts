@@ -54,7 +54,15 @@ describe('乡镇补贴核对规则', () => {
   })
 })
 
-const state = vi.hoisted(() => ({ db: undefined as DatabaseSync | undefined, root: '', mode: 'integrated' as 'integrated' | 'salary-workbook' }))
+const state = vi.hoisted(() => ({
+  db: undefined as DatabaseSync | undefined,
+  root: '',
+  mode: 'integrated' as 'integrated' | 'salary-workbook',
+  remoteStandard: 180,
+  period: { year: 2026, month: 10 },
+  unitImportCode: 'U001',
+  unitFullName: '测试学校甲'
+}))
 
 vi.mock('../../src/main/db/connection', () => ({
   getDatabase: async () => state.db,
@@ -80,9 +88,12 @@ vi.mock('../../src/main/services/worksheetTable', () => ({
 }))
 vi.mock('../../src/main/config/paths', () => ({ getUniqueDataOutputPath: (fileName: string) => join(state.root, fileName) }))
 vi.mock('../../src/main/services/monthly-payroll/monthlyPayrollSettings', () => ({
-  readMonthlyPayrollSettings: async () => ({ dataSourceMode: state.mode, remoteTownshipAllowance: 180 })
+  readMonthlyPayrollSettings: async () => ({ dataSourceMode: state.mode, remoteTownshipAllowance: state.remoteStandard })
 }))
-vi.mock('../../src/main/services/localSalaryCycle', () => ({ resolveCurrentSalaryPeriod: async () => ({ year: 2026, month: 10 }) }))
+vi.mock('../../src/main/services/unitSettings', () => ({
+  readUnitSettings: async () => ({ unitImportCode: state.unitImportCode, unitFullName: state.unitFullName })
+}))
+vi.mock('../../src/main/services/localSalaryCycle', () => ({ resolveCurrentSalaryPeriod: async () => state.period }))
 
 import { applyTownshipCheck, previewTownshipCheck, revertLastTownshipCheck } from '../../src/main/services/township-allowance/townshipAllowanceCheck'
 
@@ -92,6 +103,10 @@ const otherOne = (idCard: string) =>
 beforeEach(() => {
   state.root = mkdtempSync(join(tmpdir(), 'gzbz-township-'))
   state.mode = 'integrated'
+  state.remoteStandard = 180
+  state.period = { year: 2026, month: 10 }
+  state.unitImportCode = 'U001'
+  state.unitFullName = '测试学校甲'
   state.db = new DatabaseSync(':memory:')
   state.db.exec(`
     CREATE TABLE "在职工资" (id INTEGER PRIMARY KEY, "姓名" TEXT, "证件号码" TEXT, "工资批次编码" TEXT, "业务年度" TEXT DEFAULT '2026', "月份" TEXT DEFAULT '10', "其他一" REAL, "备注一" TEXT, md_updated_at TEXT); ALTER TABLE "在职工资" ADD COLUMN sync_uid TEXT; CREATE TRIGGER "uid_在职工资" AFTER INSERT ON "在职工资" BEGIN UPDATE "在职工资" SET sync_uid='test-'||NEW.id WHERE id=NEW.id; END;
@@ -150,4 +165,139 @@ describe('乡镇补贴核对写入', () => {
     expect(rows[0]).toContain('农村教师补贴（应发）')
     expect(rows[1].slice(0, 7)).toEqual(['A', '甲', 980, 180, 1100, 1160, 60])
   })
+})
+
+describe('第二批（01）：乡镇补贴双模式复核矩阵（附录 01 真实 preview -> apply）', () => {
+  function seedAppendixScenario() {
+    state.remoteStandard = 0
+    state.db!.exec(`DELETE FROM "在职工资"; DELETE FROM "乡镇补贴";`)
+    state.db!.exec(`
+      INSERT INTO "在职工资" ("姓名","证件号码","工资批次编码","其他一","备注一") VALUES ('甲','ID-A','001',100,'乡镇补贴');
+      INSERT INTO "乡镇补贴" ("姓名","身份证号","新标准","人员状态") VALUES ('甲','ID-A',200,'在职');
+    `)
+  }
+
+  for (const mode of ['integrated', 'salary-workbook'] as const) {
+    it(`[${mode}] 场景1-4：金额不变只处理甲；消失变0不写不导；仅剩乙不处理乙；新增未选乙只处理甲`, async () => {
+      state.mode = mode
+
+      // 场景1：甲金额不变 -> 只处理甲
+      seedAppendixScenario()
+      const p1 = await previewTownshipCheck()
+      const aKey1 = p1.changes.filter((c) => c.idCard === 'ID-A').map((c) => c.key)
+      expect(aKey1).toHaveLength(1)
+      const r1 = await applyTownshipCheck({ selectedKeys: aKey1 })
+      if (mode === 'integrated') {
+        expect(r1.updatedRows).toBe(1)
+        expect(otherOne('ID-A').v).toBe(200)
+      } else {
+        expect(r1.updatedRows).toBe(0)
+        expect(r1.exportPath && existsSync(r1.exportPath)).toBe(true)
+        const rows = XLSX.utils.sheet_to_json<unknown[]>(XLSX.readFile(r1.exportPath!).Sheets['乡镇补贴差异'], { header: 1 })
+        expect(rows).toHaveLength(2)
+        expect(rows[1][0]).toBe('ID-A')
+      }
+
+      // 场景2：甲从补贴表消失，应发变 0 -> 两种模式均提示失效，不写入、不导出
+      seedAppendixScenario()
+      const p2 = await previewTownshipCheck()
+      const aKey2 = p2.changes.filter((c) => c.idCard === 'ID-A').map((c) => c.key)
+      state.db!.exec(`DELETE FROM "乡镇补贴" WHERE "身份证号"='ID-A'`)
+      const r2 = await applyTownshipCheck({ selectedKeys: aKey2 })
+      expect(r2.updatedRows).toBe(0)
+      expect(r2.exportPath).toBeUndefined()
+      expect(r2.messages.join('')).toContain('重新预览')
+      expect(otherOne('ID-A').v).toBe(100)
+
+      // 场景3：当前差异仅剩乙 -> 两种模式均不得处理乙
+      seedAppendixScenario()
+      const p3 = await previewTownshipCheck()
+      const aKey3 = p3.changes.filter((c) => c.idCard === 'ID-A').map((c) => c.key)
+      state.db!.exec(`
+        UPDATE "在职工资" SET "其他一"=200 WHERE "证件号码"='ID-A';
+        INSERT INTO "在职工资" ("姓名","证件号码","工资批次编码","其他一","备注一") VALUES ('乙','ID-B','001',0,'');
+        INSERT INTO "乡镇补贴" ("姓名","身份证号","新标准","人员状态") VALUES ('乙','ID-B',300,'在职');
+      `)
+      const r3 = await applyTownshipCheck({ selectedKeys: aKey3 })
+      expect(r3.updatedRows).toBe(0)
+      expect(r3.exportPath).toBeUndefined()
+      expect(otherOne('ID-B').v).toBe(0)
+
+      // 场景4：甲仍有效，新增未选乙 -> 只处理甲
+      seedAppendixScenario()
+      const p4 = await previewTownshipCheck()
+      const aKey4 = p4.changes.filter((c) => c.idCard === 'ID-A').map((c) => c.key)
+      state.db!.exec(`
+        INSERT INTO "在职工资" ("姓名","证件号码","工资批次编码","其他一","备注一") VALUES ('乙','ID-B','001',0,'');
+        INSERT INTO "乡镇补贴" ("姓名","身份证号","新标准","人员状态") VALUES ('乙','ID-B',300,'在职');
+      `)
+      const r4 = await applyTownshipCheck({ selectedKeys: aKey4 })
+      if (mode === 'integrated') {
+        expect(r4.updatedRows).toBe(1)
+        expect(otherOne('ID-A').v).toBe(200)
+        expect(otherOne('ID-B').v).toBe(0)
+      } else {
+        expect(r4.exportPath && existsSync(r4.exportPath)).toBe(true)
+        const rows = XLSX.utils.sheet_to_json<unknown[]>(XLSX.readFile(r4.exportPath!).Sheets['乡镇补贴差异'], { header: 1 })
+        expect(rows).toHaveLength(2)
+        expect(rows[1][0]).toBe('ID-A')
+      }
+    })
+
+    it(`[${mode}] 部分勾选失效、跨期、切换模式、跨单位保护`, async () => {
+      state.mode = mode
+      seedAppendixScenario()
+      state.db!.exec(`
+        INSERT INTO "在职工资" ("姓名","证件号码","工资批次编码","其他一","备注一") VALUES ('丙','ID-C','001',50,'乡镇补贴');
+        INSERT INTO "乡镇补贴" ("姓名","身份证号","新标准","人员状态") VALUES ('丙','ID-C',150,'在职');
+      `)
+      const pPartial = await previewTownshipCheck()
+      const allKeys = pPartial.changes.map((c) => c.key)
+      expect(allKeys).toHaveLength(2)
+      // 丙金额变化失效，甲仍有效 -> 只处理甲并提示另有 1 人失效
+      state.db!.exec(`UPDATE "乡镇补贴" SET "新标准"=180 WHERE "身份证号"='ID-C'`)
+      const rPartial = await applyTownshipCheck({ selectedKeys: allKeys })
+      expect(rPartial.messages.join('')).toContain('1 人勾选的内容已变化')
+      if (mode === 'integrated') {
+        expect(rPartial.updatedRows).toBe(1)
+        expect(otherOne('ID-A').v).toBe(200)
+        expect(otherOne('ID-C').v).toBe(50)
+      } else {
+        expect(rPartial.exportPath && existsSync(rPartial.exportPath)).toBe(true)
+        const rows = XLSX.utils.sheet_to_json<unknown[]>(XLSX.readFile(rPartial.exportPath!).Sheets['乡镇补贴差异'], { header: 1 })
+        expect(rows).toHaveLength(2)
+        expect(rows[1][0]).toBe('ID-A')
+      }
+
+      // 跨期失效
+      seedAppendixScenario()
+      const pPeriod = await previewTownshipCheck()
+      const keysPeriod = pPeriod.changes.map((c) => c.key)
+      state.period = { year: 2026, month: 11 }
+      const rPeriod = await applyTownshipCheck({ selectedKeys: keysPeriod })
+      expect(rPeriod.updatedRows).toBe(0)
+      expect(rPeriod.exportPath).toBeUndefined()
+      state.period = { year: 2026, month: 10 }
+
+      // 切换模式失效
+      seedAppendixScenario()
+      const pSwitch = await previewTownshipCheck()
+      const keysSwitch = pSwitch.changes.map((c) => c.key)
+      state.mode = mode === 'integrated' ? 'salary-workbook' : 'integrated'
+      const rSwitch = await applyTownshipCheck({ selectedKeys: keysSwitch })
+      expect(rSwitch.updatedRows).toBe(0)
+      expect(rSwitch.exportPath).toBeUndefined()
+      state.mode = mode
+
+      // 跨单位失效
+      seedAppendixScenario()
+      const pUnit = await previewTownshipCheck()
+      const keysUnit = pUnit.changes.map((c) => c.key)
+      state.unitImportCode = 'U002'
+      state.unitFullName = '测试学校乙'
+      const rUnit = await applyTownshipCheck({ selectedKeys: keysUnit })
+      expect(rUnit.updatedRows).toBe(0)
+      expect(rUnit.exportPath).toBeUndefined()
+    })
+  }
 })
