@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync } from 'node:fs'
+import { accessSync, constants, existsSync, mkdirSync, statSync } from 'node:fs'
 import { copyFile, readdir, rename, rmdir, unlink } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
 import { all, getDatabase } from '../../db/connection'
@@ -94,6 +94,19 @@ export async function copyArchiveFileAndRemoveSource(
 }
 
 
+export function inspectArchiveFileHealth(filePath: string): { ok: true; size: number } | { ok: false; reason: string } {
+  if (!existsSync(filePath)) return { ok: false, reason: '文件不存在' }
+  try {
+    const fileStat = statSync(filePath)
+    if (!fileStat.isFile()) return { ok: false, reason: '不是普通文件' }
+    if (fileStat.size <= 0) return { ok: false, reason: '文件为空（0 字节）' }
+    accessSync(filePath, constants.R_OK)
+    return { ok: true, size: fileStat.size }
+  } catch {
+    return { ok: false, reason: '文件不可读' }
+  }
+}
+
 export async function moveArchiveFile(
   database: Awaited<ReturnType<typeof getDatabase>>,
   batchId: number,
@@ -109,10 +122,16 @@ export async function moveArchiveFile(
   assertDevelopmentFilePath(targetDir)
   if (completedTargetPath) assertDevelopmentFilePath(completedTargetPath)
   if (!existsSync(sourcePath)) {
-    if (completedTargetPath && existsSync(completedTargetPath)) {
-      return completedTargetPath
+    if (completedTargetPath) {
+      const completedHealth = inspectArchiveFileHealth(completedTargetPath)
+      if (completedHealth.ok) return completedTargetPath
+      throw new Error(`月结归档缺件：「${label}」已归档文件无效（${completedHealth.reason}：${completedTargetPath}），请补齐或重新生成报表后再月结`)
     }
     throw new Error(`月结归档缺件：「${label}」文件缺失（${sourcePath}），请补齐或重新生成报表后再月结`)
+  }
+  const sourceHealth = inspectArchiveFileHealth(sourcePath)
+  if (!sourceHealth.ok) {
+    throw new Error(`月结归档文件无效：「${label}」${sourceHealth.reason}（${sourcePath}），请补齐或重新生成报表后再月结`)
   }
   mkdirSync(developmentCheckedPath(targetDir), { recursive: true })
   const targetPath = uniqueArchivePath(

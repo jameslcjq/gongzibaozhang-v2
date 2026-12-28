@@ -56,6 +56,7 @@ vi.mock('../../src/main/services/historySalary', () => ({
 import {
   generatePerformancePayrollAsync,
   generatePerformancePayrollFromHistory,
+  generatePerformancePayrollFromLocal,
   mergeExcelAndArchiveBriefRecords
 } from '../../src/main/services/performancePayroll'
 
@@ -260,5 +261,63 @@ describe('第二批（03、07）：绩效缺月判定、同证冲突顺序无关
     ])
     expect(diffRows.some((r) => String(r[0]) === '同名异证未自动关联' && String(r[2]) === id2)).toBe(true)
     expect(diffRows.some((r) => String(r[0]) === '同名异证未自动关联' && String(r[2]) === id1)).toBe(false)
+  })
+
+  it('发版复核P1: 历史与本地入口遇到非空非法金额（如"880元"、"错误金额"）不得静默变为0，真零与千分位正常计算', async () => {
+    // 1) 历史入口：区分合法数字、真零、千分位与非法非空文本
+    const rec = (name: string, idCard: string, postAllowance: unknown) =>
+      makeHistoryRec({ name, idCard, postAllowance: postAllowance as number })
+    state.historyByPeriod.set('2025-12', [
+      rec('正常甲', '321322199001014001', 880),
+      rec('真零乙', '321322199001014002', 0),
+      rec('千分位丙', '321322199001014003', '1,280.50'),
+      rec('非法丁', '321322199001014004', '880元'),
+      rec('非法戊', '321322199001014005', '错误金额')
+    ])
+    state.historyByPeriod.set('2026-12', [
+      rec('正常甲', '321322199001014001', 880),
+      rec('真零乙', '321322199001014002', 0),
+      rec('千分位丙', '321322199001014003', '1,280.50'),
+      rec('非法丁', '321322199001014004', '880元'),
+      rec('非法戊', '321322199001014005', '错误金额')
+    ])
+
+    const histRes = await generatePerformancePayrollFromHistory({
+      firstPeriod: { year: 2025, month: 12 },
+      secondPeriod: { year: 2026, month: 12 }
+    })
+    const histSheets = readGeneratedSheets(histRes.filePath)
+    // 正常甲、真零乙、千分位丙正常计算；非法丁、非法戊不得按 0 进入主表
+    expect(histSheets.mainRows.find((r) => String(r[1]) === '正常甲')?.[5]).toBe(880)
+    expect(histSheets.mainRows.find((r) => String(r[1]) === '真零乙')?.[5]).toBe(0)
+    expect(histSheets.mainRows.find((r) => String(r[1]) === '千分位丙')?.[5]).toBe(1280.5)
+    expect(histSheets.mainRows.some((r) => String(r[1]) === '非法丁')).toBe(false)
+    expect(histSheets.mainRows.some((r) => String(r[1]) === '非法戊')).toBe(false)
+    expect(histSheets.diffRows.some((r) => String(r[0]) === '非法金额待核' && String(r[1]) === '非法丁' && String(r[5]).includes('880元'))).toBe(true)
+    expect(histSheets.diffRows.some((r) => String(r[0]) === '非法金额待核' && String(r[1]) === '非法戊' && String(r[5]).includes('错误金额'))).toBe(true)
+
+    // 2) 本地工作簿入口：同样拦截非空非法文本，不静默按 0 自动定额
+    const makeLocalXlsx = (fileName: string) => {
+      const wb = XLSX.utils.book_new()
+      const aoa = [
+        ['姓名', '证件号码', '岗位工资', '薪级工资', '岗位津贴', '生活补贴'],
+        ['正常甲', '321322199001014001', 2200, 1000, 880, 400],
+        ['非法丁', '321322199001014004', 2200, 1000, '880元', 400]
+      ]
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(aoa), 'Sheet1')
+      const path = join(state.root, fileName)
+      XLSX.writeFile(wb, path)
+      return path
+    }
+    const localRes = await generatePerformancePayrollFromLocal({
+      firstWorkbookPath: makeLocalXlsx('local-2025-12.xlsx'),
+      secondWorkbookPath: makeLocalXlsx('local-2026-12.xlsx'),
+      firstPeriod: { year: 2025, month: 12 },
+      secondPeriod: { year: 2026, month: 12 }
+    })
+    const localSheets = readGeneratedSheets(localRes.filePath)
+    expect(localSheets.mainRows.some((r) => String(r[1]) === '正常甲')).toBe(true)
+    expect(localSheets.mainRows.some((r) => String(r[1]) === '非法丁')).toBe(false)
+    expect(localSheets.diffRows.some((r) => String(r[0]) === '非法金额待核' && String(r[1]) === '非法丁' && String(r[5]).includes('880元'))).toBe(true)
   })
 })

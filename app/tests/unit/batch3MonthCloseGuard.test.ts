@@ -110,18 +110,45 @@ afterEach(() => {
 })
 
 describe('第三批（04）：正式月结缺件阻断、可选件区分与重试不重复推进/不清下月调整', () => {
-  it('必办社保件在磁盘缺失时直接阻断，不得静默丢失或推进三张表', async () => {
+  function historyRecordCount(): number {
+    if (!state.db!.prepare("SELECT 1 FROM sqlite_master WHERE name='history_salary_records'").get()) return 0
+    return Number((state.db!.prepare('SELECT COUNT(*) AS n FROM history_salary_records').get() as { n: number }).n)
+  }
+  function batchCount(): number {
+    return Number((state.db!.prepare('SELECT COUNT(*) AS n FROM operation_batches').get() as { n: number }).n)
+  }
+
+  it('必办社保件在磁盘缺失时直接阻断，不提前结转历史、不新增批次、不推进三张表', async () => {
     unlinkSync(files.insurance)
-    await expect(archiveMonthlyPayrollRun(1)).rejects.toThrow('必办社保文件缺失')
+    await expect(archiveMonthlyPayrollRun(1)).rejects.toThrow('必办社保文件缺失或无效')
     expect(activeRow()).toEqual({ y: '2026', m: '8', bp: '100', bd: '20' })
+    expect(historyRecordCount()).toBe(0)
+    expect(batchCount()).toBe(0)
     const run = state.db!.prepare('SELECT archived_at FROM monthly_payroll_runs WHERE id=1').get() as { archived_at: string | null }
     expect(run.archived_at).toBeNull()
   })
 
-  it('已登记的报账文件（如凭证）在磁盘缺失时直接阻断，不得静默丢弃', async () => {
-    unlinkSync(files.voucher)
-    await expect(archiveMonthlyPayrollRun(1)).rejects.toThrow('已登记的报账文件缺失')
+  it('发版复核P1: 必办社保源文件或保险导入文件为 0 字节时直接阻断，不得归档或推进三张表', async () => {
+    writeFileSync(files.social, '')
+    await expect(archiveMonthlyPayrollRun(1)).rejects.toThrow('0 字节')
     expect(activeRow()).toEqual({ y: '2026', m: '8', bp: '100', bd: '20' })
+    expect(historyRecordCount()).toBe(0)
+    expect(batchCount()).toBe(0)
+
+    writeFileSync(files.social, 'valid-social-content')
+    writeFileSync(files.insurance, '')
+    await expect(archiveMonthlyPayrollRun(1)).rejects.toThrow('0 字节')
+    expect(activeRow()).toEqual({ y: '2026', m: '8', bp: '100', bd: '20' })
+    expect(historyRecordCount()).toBe(0)
+    expect(batchCount()).toBe(0)
+  })
+
+  it('已登记的报账文件（如凭证）在磁盘缺失时直接阻断，不得静默丢弃或提前封存历史', async () => {
+    unlinkSync(files.voucher)
+    await expect(archiveMonthlyPayrollRun(1)).rejects.toThrow('已登记的报账文件缺失或无效')
+    expect(activeRow()).toEqual({ y: '2026', m: '8', bp: '100', bd: '20' })
+    expect(historyRecordCount()).toBe(0)
+    expect(batchCount()).toBe(0)
     expect(existsSync(files.social)).toBe(true)
     expect(existsSync(files.insurance)).toBe(true)
   })

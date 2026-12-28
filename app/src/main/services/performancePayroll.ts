@@ -366,6 +366,41 @@ async function readBriefRecordsFromFile(briefPath: string): Promise<BriefLiteRec
   })
 }
 
+type InvalidAmountField = {
+  field: '岗位工资' | '薪级工资' | '岗位津贴' | '生活补贴'
+  rawValue: string
+}
+
+type ParsedPerformancePerson = IntegratedHistorySalaryPerson & {
+  invalidAmountFields?: InvalidAmountField[]
+}
+
+function parseStrictMoneyField(
+  raw: unknown,
+  field: InvalidAmountField['field'],
+  invalidFields: InvalidAmountField[]
+): number {
+  if (raw === null || raw === undefined) return 0
+  if (typeof raw === 'number') {
+    if (Number.isFinite(raw)) return roundMoney(raw)
+    invalidFields.push({ field, rawValue: String(raw) })
+    return 0
+  }
+  const str = String(raw).trim()
+  if (!str) return 0
+  const cleaned = str.replace(/,/g, '')
+  if (!/^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$/.test(cleaned)) {
+    invalidFields.push({ field, rawValue: str })
+    return 0
+  }
+  const parsed = Number(cleaned)
+  if (!Number.isFinite(parsed)) {
+    invalidFields.push({ field, rawValue: str })
+    return 0
+  }
+  return roundMoney(parsed)
+}
+
 /** 绩效工资只读取已经同步的本地历史工资信息表。 */
 async function loadLocalHistoryDataset(
   period: IntegratedHistorySalaryPeriod, readPeriod: PeriodReader
@@ -383,15 +418,20 @@ async function loadLocalHistoryDataset(
     saltypeName: first.salaryCategory,
     salbatchId: first.batchId,
     salbatchName: first.batchName,
-    people: eligibleRecords.map((record) => ({
-      name: record.name,
-      idCard: record.idCard,
-      jobSalary: roundMoney(num(record.values['岗位工资'])),
-      salaryLevel: roundMoney(num(record.values['薪级工资'])),
-      postAllowance: roundMoney(num(record.values['岗位津贴'])),
-      livingAllowance: roundMoney(num(record.values['生活补贴'])),
-      departmentSequence: sequenceNumber(record.values['部门内序号'])
-    })),
+    people: eligibleRecords.map((record): ParsedPerformancePerson => {
+      const invalidAmountFields: InvalidAmountField[] = []
+      const person: ParsedPerformancePerson = {
+        name: record.name,
+        idCard: record.idCard,
+        jobSalary: parseStrictMoneyField(record.values['岗位工资'], '岗位工资', invalidAmountFields),
+        salaryLevel: parseStrictMoneyField(record.values['薪级工资'], '薪级工资', invalidAmountFields),
+        postAllowance: parseStrictMoneyField(record.values['岗位津贴'], '岗位津贴', invalidAmountFields),
+        livingAllowance: parseStrictMoneyField(record.values['生活补贴'], '生活补贴', invalidAmountFields),
+        departmentSequence: sequenceNumber(record.values['部门内序号'])
+      }
+      if (invalidAmountFields.length) person.invalidAmountFields = invalidAmountFields
+      return person
+    }),
     sourceRecordCount: records.length,
     warnings: [
       `${periodLabel(period)} 已使用本地历史工资信息表：工资类别为“事业”的001基本工资批次 ${eligibleRecords.length} 人，排除 ${records.length - eligibleRecords.length} 条其他类别或批次记录`
@@ -2086,9 +2126,9 @@ async function readLocalHistoryWorkbook(
   }
 }
 
-function parseLocalSalaryRows(rows: Array<Array<string | number | null>>): IntegratedHistorySalaryPerson[] {
+function parseLocalSalaryRows(rows: Array<Array<string | number | null>>): ParsedPerformancePerson[] {
   const headerIndex = findLocalHeaderRow(rows)
-  const people: IntegratedHistorySalaryPerson[] = []
+  const people: ParsedPerformancePerson[] = []
   const startIndex = headerIndex >= 0 ? headerIndex + 1 : 1
   const indexes = headerIndex >= 0
     ? buildLocalHeaderIndexes(rows[headerIndex].map((cell) => text(cell)))
@@ -2098,15 +2138,18 @@ function parseLocalSalaryRows(rows: Array<Array<string | number | null>>): Integ
     const row = rows[index]
     const idCard = normalizeIdCard(row[indexes.idCard])
     if (!idCard) continue
-    people.push({
+    const invalidAmountFields: InvalidAmountField[] = []
+    const person: ParsedPerformancePerson = {
       name: text(row[indexes.name]),
       idCard,
-      jobSalary: roundMoney(num(row[indexes.jobSalary])),
-      salaryLevel: roundMoney(num(row[indexes.salaryLevel])),
-      postAllowance: roundMoney(num(row[indexes.postAllowance])),
-      livingAllowance: roundMoney(num(row[indexes.livingAllowance])),
+      jobSalary: parseStrictMoneyField(row[indexes.jobSalary], '岗位工资', invalidAmountFields),
+      salaryLevel: parseStrictMoneyField(row[indexes.salaryLevel], '薪级工资', invalidAmountFields),
+      postAllowance: parseStrictMoneyField(row[indexes.postAllowance], '岗位津贴', invalidAmountFields),
+      livingAllowance: parseStrictMoneyField(row[indexes.livingAllowance], '生活补贴', invalidAmountFields),
       departmentSequence: indexes.sequence >= 0 ? sequenceNumber(row[indexes.sequence]) : undefined
-    })
+    }
+    if (invalidAmountFields.length) person.invalidAmountFields = invalidAmountFields
+    people.push(person)
   }
   return people
 }
@@ -2187,18 +2230,20 @@ function normalizeDataset(
   warnings: string[],
   diffLogs: DiffLogEntry[]
 ): { people: IntegratedHistorySalaryPerson[]; conflictedIds: Set<string> } {
-  const grouped = new Map<string, IntegratedHistorySalaryPerson[]>()
-  for (const person of dataset.people) {
-    const idCard = normalizeIdCard(person.idCard)
+  const grouped = new Map<string, ParsedPerformancePerson[]>()
+  for (const rawPerson of dataset.people as ParsedPerformancePerson[]) {
+    const idCard = normalizeIdCard(rawPerson.idCard)
     if (!idCard) continue
-    const normalized: IntegratedHistorySalaryPerson = {
-      ...person,
+    const invalidAmountFields: InvalidAmountField[] = [...(rawPerson.invalidAmountFields ?? [])]
+    const normalized: ParsedPerformancePerson = {
+      ...rawPerson,
       idCard,
-      name: text(person.name),
-      jobSalary: roundMoney(num(person.jobSalary)),
-      salaryLevel: roundMoney(num(person.salaryLevel)),
-      postAllowance: roundMoney(num(person.postAllowance)),
-      livingAllowance: roundMoney(num(person.livingAllowance))
+      name: text(rawPerson.name),
+      jobSalary: parseStrictMoneyField(rawPerson.jobSalary, '岗位工资', invalidAmountFields),
+      salaryLevel: parseStrictMoneyField(rawPerson.salaryLevel, '薪级工资', invalidAmountFields),
+      postAllowance: parseStrictMoneyField(rawPerson.postAllowance, '岗位津贴', invalidAmountFields),
+      livingAllowance: parseStrictMoneyField(rawPerson.livingAllowance, '生活补贴', invalidAmountFields),
+      ...(invalidAmountFields.length ? { invalidAmountFields } : {})
     }
     const list = grouped.get(idCard) ?? []
     list.push(normalized)
@@ -2208,8 +2253,24 @@ function normalizeDataset(
   const people: IntegratedHistorySalaryPerson[] = []
   const conflictedIds = new Set<string>()
   const conflictEntries: Array<{ idCard: string; name: string; summary: string }> = []
+  const invalidAmountEntries: Array<{ idCard: string; name: string; detail: string }> = []
 
   for (const [idCard, list] of grouped.entries()) {
+    const invalidList = list.flatMap((item) => item.invalidAmountFields ?? [])
+    if (invalidList.length > 0) {
+      conflictedIds.add(idCard)
+      const names = Array.from(new Set(list.map((item) => item.name).filter(Boolean))).sort((a, b) => a.localeCompare(b, 'zh-CN'))
+      const displayName = names[0] || idCard
+      const uniqDetails = Array.from(
+        new Set(invalidList.map((entry) => `${entry.field}="${entry.rawValue}"`))
+      ).sort((a, b) => a.localeCompare(b, 'zh-CN'))
+      invalidAmountEntries.push({
+        idCard,
+        name: displayName,
+        detail: uniqDetails.join('、')
+      })
+      continue
+    }
     if (list.length === 1) {
       people.push(list[0])
       continue
@@ -2248,6 +2309,20 @@ function normalizeDataset(
       idCard,
       name: displayName,
       summary: distinctDescriptions.join('；')
+    })
+  }
+
+  invalidAmountEntries.sort((a, b) => a.idCard.localeCompare(b.idCard))
+  for (const entry of invalidAmountEntries) {
+    const desc = `${label} 存在非空非法金额（${entry.detail}），不得按 0 自动定额，已移入异常清单待核实`
+    warnings.push(`${entry.name}（${entry.idCard}）：${desc}`)
+    diffLogs.push({
+      category: '非法金额待核',
+      name: entry.name,
+      idCard: entry.idCard,
+      briefName: '',
+      appointmentYm: '',
+      description: desc
     })
   }
 

@@ -629,4 +629,38 @@ describe('第一批回归（02、06）：校聘凭证状态保留、双文件摘
     expect(count('temporary_payroll_outputs')).toBe(1)
     expect(readdirSync(state.root)).toEqual([basename(first.voucherFilePath)])
   })
+
+  it('发版复核P0: 重建后旧输出A失去推送资格，B在queued/unknown/success下均禁止经A重复入队；不同报账期保持独立', async () => {
+    await schoolHireSeed()
+    const fs = await vi.importActual<typeof import('node:fs')>('node:fs')
+
+    // 1) 生成 A，仅篡改工资报表（保留完好凭证），再重建生成 B
+    const a = await generateTemporaryPayrollAccounting({ ...request, reportPeriod: '2026-11' })
+    fs.appendFileSync(a.salaryFilePath, 'salary-tampered')
+    const b = await generateTemporaryPayrollAccounting({ ...request, reportPeriod: '2026-11' })
+    expect(b.outputId).not.toBe(a.outputId)
+
+    // 旧输出 A 已被标为 outdated=1，无法绕过 B 直接入队（反向对照同样拦截）
+    await expect(setTemporaryPayrollVoucherPush({ outputId: a.outputId, status: 'queued' })).rejects.toThrow('已过期')
+
+    // 2) B 处于 queued / unknown / success 时，旧 ID A 均被拒绝
+    const qb = await setTemporaryPayrollVoucherPush({ outputId: b.outputId, status: 'queued' })
+    await expect(setTemporaryPayrollVoucherPush({ outputId: a.outputId, status: 'queued' })).rejects.toThrow('已过期')
+
+    await setTemporaryPayrollVoucherPush({ outputId: b.outputId, status: 'unknown', attemptId: qb.attemptId, error: '超时' })
+    await expect(setTemporaryPayrollVoucherPush({ outputId: a.outputId, status: 'queued' })).rejects.toThrow('已过期')
+    await expect(setTemporaryPayrollVoucherPush({ outputId: a.outputId, status: 'success', confirmRepeat: true })).rejects.toThrow('替代')
+
+    await setTemporaryPayrollVoucherPush({ outputId: b.outputId, status: 'success', confirmRepeat: true })
+    await expect(setTemporaryPayrollVoucherPush({ outputId: a.outputId, status: 'queued' })).rejects.toThrow('已过期')
+
+    // 3) 即使数据库中人为把旧记录 outdated 改回 0，按业务身份仍只允许最新输出且拦截同组已有 success
+    state.db!.prepare('UPDATE temporary_payroll_outputs SET outdated=0 WHERE id=?').run(a.outputId)
+    await expect(setTemporaryPayrollVoucherPush({ outputId: a.outputId, status: 'queued' })).rejects.toThrow('替代')
+
+    // 4) 不同报账期（2026-12）仍可合法独立生成并入队，不受 2026-11 已成功状态拦截
+    const dec = await generateTemporaryPayrollAccounting({ ...request, reportPeriod: '2026-12' })
+    const qDec = await setTemporaryPayrollVoucherPush({ outputId: dec.outputId, status: 'queued' })
+    expect(qDec.attemptId).toBeTruthy()
+  })
 })

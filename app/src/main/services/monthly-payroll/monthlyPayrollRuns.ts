@@ -68,6 +68,7 @@ import {
   copyArchiveFileAndRemoveSource,
   dateStamp,
   findCompletedArchiveTarget,
+  inspectArchiveFileHealth,
   isFileReferencedByOtherRuns,
   latestArchiveOperationBatch,
   monthlyPayrollArchiveDir,
@@ -541,10 +542,71 @@ async function archiveMonthlyPayrollRunExclusive(id: number): Promise<MonthlyPay
   }
   const closingPeriod = { year: finalRun.year, month: finalRun.month }
   // 普通工资月结不要求“验收比对”或额外按钮。只核对三张工资表没有混月；
-  // 在推进月份之前自动把本月三张表结转到历史工资信息表。
+  // 先做无副作用的文件有效性检查，确保缺件或 0 字节必办件在结转历史与创建批次前被拦截。
   const worksheetPeriodState = await inspectMonthCloseWorksheetPeriods(database, closingPeriod)
   const worksheetPeriodDecision = assertMonthCloseWorksheetState(worksheetPeriodState, closingPeriod)
   await readPayrollDeductionClassifications()
+  const completedArchiveMoves = await readCompletedArchiveMoves(
+    database,
+    finalRun.year,
+    finalRun.month
+  )
+  const moveSpecs: Array<{
+    sourcePath: string | null
+    label: string
+    required?: boolean
+    archiveNameSourcePath?: string
+  }> = [
+    {
+      sourcePath: finalRun.reportSnapshot?.sourceSalaryOriginalPath ?? null,
+      label: '原始工资表',
+      archiveNameSourcePath: finalRun.sourceSalaryPath ?? undefined
+    },
+    {
+      sourcePath: finalRun.sourceSalaryPath,
+      label: finalRun.reportSnapshot?.sourceSalaryOriginalPath ? '写入个税工资表' : '工资表'
+    },
+    { sourcePath: finalRun.sourceSocialPath, label: '社保', required: true },
+    { sourcePath: finalRun.sourceTaxPath, label: '个税' },
+    { sourcePath: finalRun.insuranceImportPath, label: '保险导入', required: true },
+    { sourcePath: finalRun.salaryImportPath, label: '工资导入' },
+    { sourcePath: finalRun.payrollBackpayPath, label: '补发工资' },
+    { sourcePath: finalRun.voucherImportPath, label: '凭证' },
+    { sourcePath: finalRun.retiredSalaryImportPath, label: '退休房补变动' },
+    { sourcePath: finalRun.retiredBackpayPath, label: '退休补发' }
+  ]
+  const missingRequiredLabels: string[] = []
+  const missingRegisteredLabels: string[] = []
+  for (const spec of moveSpecs) {
+    if (!spec.sourcePath) {
+      if (spec.required) missingRequiredLabels.push(spec.label)
+      continue
+    }
+    const sourceHealth = inspectArchiveFileHealth(spec.sourcePath)
+    if (sourceHealth.ok) continue
+    const completedTarget = findCompletedArchiveTarget(completedArchiveMoves, spec.sourcePath, spec.label)
+    if (completedTarget) {
+      const completedHealth = inspectArchiveFileHealth(completedTarget)
+      if (completedHealth.ok) continue
+      const issue = `${spec.label}（${basename(completedTarget)}：${completedHealth.reason}）`
+      if (spec.required) missingRequiredLabels.push(issue)
+      else missingRegisteredLabels.push(issue)
+      continue
+    }
+    const issue = `${spec.label}（${basename(spec.sourcePath)}：${sourceHealth.reason}）`
+    if (spec.required) missingRequiredLabels.push(issue)
+    else missingRegisteredLabels.push(issue)
+  }
+  if (missingRequiredLabels.length > 0) {
+    throw new Error(
+      `${finalRun.year}年${finalRun.month}月必办社保文件缺失或无效：${missingRequiredLabels.join('、')}，无法月结，请补齐或重新生成报表后再试。`
+    )
+  }
+  if (missingRegisteredLabels.length > 0) {
+    throw new Error(
+      `${finalRun.year}年${finalRun.month}月已登记的报账文件缺失或无效：${missingRegisteredLabels.join('、')}，为防止静默丢失已停止月结，请核实文件或重新生成报表后再试。`
+    )
+  }
   const { saveAutomaticMonthCloseHistory } = await import('../localSalarySnapshot')
   const automaticHistory = await saveAutomaticMonthCloseHistory(
     closingPeriod,
@@ -594,60 +656,6 @@ async function archiveMonthlyPayrollRunExclusive(id: number): Promise<MonthlyPay
   })
   await cleanupMonthlyPayrollGeneratedFiles(database, operationBatchId, outdatedRuns)
 
-  const completedArchiveMoves = await readCompletedArchiveMoves(
-    database,
-    finalRun.year,
-    finalRun.month
-  )
-  const moveSpecs: Array<{
-    sourcePath: string | null
-    label: string
-    required?: boolean
-    archiveNameSourcePath?: string
-  }> = [
-    {
-      sourcePath: finalRun.reportSnapshot?.sourceSalaryOriginalPath ?? null,
-      label: '原始工资表',
-      archiveNameSourcePath: finalRun.sourceSalaryPath ?? undefined
-    },
-    {
-      sourcePath: finalRun.sourceSalaryPath,
-      label: finalRun.reportSnapshot?.sourceSalaryOriginalPath ? '写入个税工资表' : '工资表'
-    },
-    { sourcePath: finalRun.sourceSocialPath, label: '社保', required: true },
-    { sourcePath: finalRun.sourceTaxPath, label: '个税' },
-    { sourcePath: finalRun.insuranceImportPath, label: '保险导入', required: true },
-    { sourcePath: finalRun.salaryImportPath, label: '工资导入' },
-    { sourcePath: finalRun.payrollBackpayPath, label: '补发工资' },
-    { sourcePath: finalRun.voucherImportPath, label: '凭证' },
-    { sourcePath: finalRun.retiredSalaryImportPath, label: '退休房补变动' },
-    { sourcePath: finalRun.retiredBackpayPath, label: '退休补发' }
-  ]
-  // 归档移动前预检：区分「无需生成的可选件（路径为空）」「已成功归档（重试复用）」与「缺件」，
-  // 必办社保或已登记报账文件在磁盘缺失时直接阻断，绝不静默丢失并推进三张表。
-  const missingRequiredLabels: string[] = []
-  const missingRegisteredLabels: string[] = []
-  for (const spec of moveSpecs) {
-    if (!spec.sourcePath) {
-      if (spec.required) missingRequiredLabels.push(spec.label)
-      continue
-    }
-    if (existsSync(spec.sourcePath)) continue
-    const completedTarget = findCompletedArchiveTarget(completedArchiveMoves, spec.sourcePath, spec.label)
-    if (completedTarget && existsSync(completedTarget)) continue
-    if (spec.required) missingRequiredLabels.push(`${spec.label}（${basename(spec.sourcePath)}）`)
-    else missingRegisteredLabels.push(`${spec.label}（${basename(spec.sourcePath)}）`)
-  }
-  if (missingRequiredLabels.length > 0) {
-    throw new Error(
-      `${finalRun.year}年${finalRun.month}月必办社保文件缺失：${missingRequiredLabels.join('、')}，无法月结，请补齐或重新生成报表后再试。`
-    )
-  }
-  if (missingRegisteredLabels.length > 0) {
-    throw new Error(
-      `${finalRun.year}年${finalRun.month}月已登记的报账文件缺失：${missingRegisteredLabels.join('、')}，为防止静默丢失已停止月结，请核实文件或重新生成报表后再试。`
-    )
-  }
   const movedPaths: Array<string | null> = []
   for (const spec of moveSpecs) {
     movedPaths.push(

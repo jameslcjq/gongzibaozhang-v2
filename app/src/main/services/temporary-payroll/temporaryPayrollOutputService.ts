@@ -217,7 +217,7 @@ async function loadReport(request: Request): Promise<Context> {
   assertCurrent(request, period.isCurrent)
   const saved = await get<{ id: number; report_json: string; outdated: number }>(await getDatabase(),
     `SELECT id,report_json,outdated FROM temporary_payroll_outputs
-     WHERE period_id=? AND kind IN ('ledger-excel','ledger-pdf','ledger-print') ORDER BY generated_at,id LIMIT 1`, [period.id])
+     WHERE period_id=? AND kind IN ('ledger-excel','ledger-pdf','ledger-print') ORDER BY outdated ASC,generated_at DESC,id DESC LIMIT 1`, [period.id])
   if (request.requireCurrent && saved?.outdated) throw new Error('本版本的临时工资输出已过期，请刷新并核实当前版本')
   const snapshot = saved
     ? parseTemporaryPayrollReportSnapshot(saved.report_json, request.period, request.version)
@@ -339,12 +339,24 @@ async function recordOutput(
     if (period.id !== context.periodId) throw new Error('临时工资所属版本发生变化，输出未保存')
     assertCurrent(context.request, period.isCurrent)
     let voucherJson = '{}'
+    let supersededOutputIds: number[] = []
     if (salaryFilePath && filePath && accountingHashes) {
       const existingRows = await all<{ id: number; report_json: string; voucher_json: string }>(
         database,
         'SELECT id,report_json,voucher_json FROM temporary_payroll_outputs WHERE period_id=? ORDER BY generated_at DESC,id DESC',
         [period.id]
       )
+      supersededOutputIds = existingRows
+        .filter((row) => {
+          const meta = parseJsonObject(row.voucher_json)
+          if (meta.accounting !== true) return false
+          const report = parseJsonObject(row.report_json)
+          const options = report.outputOptions && typeof report.outputOptions === 'object'
+            ? report.outputOptions as Record<string, unknown>
+            : {}
+          return options.reportPeriod === context.request.reportPeriod
+        })
+        .map((row) => row.id)
       const inherited = inheritAccountingPushState(existingRows, context.request.reportPeriod!)
       voucherJson = JSON.stringify({
         accounting: true,
@@ -365,6 +377,14 @@ async function recordOutput(
       [period.id, `ledger-${format}`, period.isCurrent ? 0 : 1,
         JSON.stringify({ ...context.snapshot, outputOptions: { format, ...(context.request.reportPeriod ? { reportPeriod: context.request.reportPeriod } : {}), ...(context.request.document === 'ledger' ? {} : { document: context.request.document }), includeEmployer: context.request.includeEmployer } }),
         voucherJson, filePath ? basename(filePath) : ''])
+    // 重建生成新输出后，同业务组旧输出保留记录、文件与尝试历史，但标记为已替代（outdated=1）以剥夺旧ID推送资格。
+    if (supersededOutputIds.length > 0) {
+      await run(
+        database,
+        `UPDATE temporary_payroll_outputs SET outdated=1 WHERE id IN (${supersededOutputIds.map(() => '?').join(',')})`,
+        supersededOutputIds
+      )
+    }
     if (filePath) await run(database,
       'INSERT INTO temporary_payroll_local_files (period_id,role,absolute_path) VALUES (?,?,?)',
       [period.id, `output:${inserted.lastId}`, filePath])
@@ -701,7 +721,7 @@ export async function recoverInterruptedTemporaryPayrollVoucherPushes(database?:
   }
 }
 
-/** 使用独立输出ID和尝试ID回写，不借用正式工资runId。 */
+/** 使用独立输出ID和尝试ID回写，不借用正式工资runId；按业务身份（单位、工资期、版本、报账期）防跨输出重复入队。 */
 export async function setTemporaryPayrollVoucherPush(input: TemporaryPayrollVoucherPushInput): Promise<TemporaryPayrollVoucherPushResult> {
   if (!input || !Number.isSafeInteger(input.outputId) || input.outputId < 1 || !['queued', 'success', 'failed', 'unknown'].includes(input.status)) throw new Error('校聘凭证状态参数无效')
   return withExclusiveBusinessOperation('登记校聘凭证推送', async () => {
@@ -711,77 +731,145 @@ export async function setTemporaryPayrollVoucherPush(input: TemporaryPayrollVouc
     const row = await get<{ period_id: number; year: number; month: number; import_version: number; is_current: number; outdated: number; voucher_json: string; report_json: string }>(db,
       'SELECT o.*,p.year,p.month,p.import_version,p.is_current FROM temporary_payroll_outputs o JOIN temporary_payroll_periods p ON p.id=o.period_id WHERE o.id=? AND p.unit_key=?', [input.outputId, unit.unitKey])
     if (!row) throw new Error('校聘凭证不存在或不属于当前单位')
-    const meta = parseJsonObject(row.voucher_json)
-    if (meta.accounting !== true) throw new Error('该输出不是可推送的记账凭证')
-    const currentStatus = normalizePushStatus(meta.pushStatus)
-    const attempts = normalizePushAttempts(meta.pushAttempts)
+    const initialMeta = parseJsonObject(row.voucher_json)
+    if (initialMeta.accounting !== true) throw new Error('该输出不是可推送的记账凭证')
     const local = await get<{ absolute_path: string }>(db, 'SELECT absolute_path FROM temporary_payroll_local_files WHERE period_id=? AND role=? ORDER BY id DESC LIMIT 1', [row.period_id, `output:${input.outputId}`])
+
+    // 入队所需的文件读取与 SHA-256 核验放在数据库写事务外执行。
     let fileBase64: string | undefined
     let fileSize: number | undefined
-    const now = new Date().toISOString()
-    const errorMessage = sanitizePushError(input.error)
     if (input.status === 'queued') {
       if (!row.is_current || row.outdated) throw new Error('校聘凭证已过期，请重新生成')
-      if (currentStatus === 'queued' && input.attemptId !== meta.attemptId) throw new Error('该校聘凭证正在推送，请先核实已有任务')
-      if (currentStatus === 'success' && input.confirmRepeat !== true) throw new Error('该校聘凭证已推送，须明确确认后才能重复推送')
-      if (currentStatus === 'unknown' && input.confirmRepeat !== true) throw new Error('该校聘凭证上次推送结果待人工核实，请先核对门户后再明确确认重推')
       if (!local || !existsSync(local.absolute_path)) throw new Error('本机没有校聘凭证文件，请重新生成')
-      const voucherHash = expectedVoucherHash(meta)
+      const voucherHash = expectedVoucherHash(initialMeta)
       const contents = readFileSync(local.absolute_path)
       if (!voucherHash || sha256Buffer(contents) !== voucherHash) throw new Error('校聘凭证文件内容已变化，请重新生成')
-      fileBase64 = contents.toString('base64'); fileSize = contents.length
-      if (currentStatus !== 'queued') {
-        const nextAttemptId = randomUUID()
-        meta.attemptId = nextAttemptId
-        attempts.push({ attemptId: nextAttemptId, outputId: input.outputId, status: 'queued', startedAt: now })
-        delete meta.lastError
-      }
-    } else if (currentStatus === 'unknown' && input.status === 'success' && input.confirmRepeat === true) {
-      // 人工到门户核实已生成后直接确认成功，不再重推。
-      const confirmAttemptId = typeof meta.attemptId === 'string' && meta.attemptId.trim() ? meta.attemptId.trim() : randomUUID()
-      meta.attemptId = confirmAttemptId
-      attempts.push({
-        attemptId: confirmAttemptId,
-        outputId: input.outputId,
-        status: 'success',
-        startedAt: now,
-        finishedAt: now,
-        confirmedManual: true
-      })
-      delete meta.lastError
-    } else {
-      if (!input.attemptId || input.attemptId !== meta.attemptId) throw new Error('校聘凭证推送尝试已变化，不能覆盖状态')
-      if (currentStatus === 'success' && (input.status === 'failed' || input.status === 'unknown')) {
-        return { attemptId: String(meta.attemptId ?? ''), filePath: local?.absolute_path ?? '', unitName: unit.unitName, unitImportCode: unit.unitCode }
-      }
-      if (currentStatus !== 'queued') throw new Error('该校聘凭证没有待回写推送')
-      const resolvedError = input.status === 'failed'
-        ? (errorMessage ?? '校聘凭证推送失败')
-        : input.status === 'unknown'
-          ? (errorMessage ?? '校聘凭证推送结果待人工核实')
-          : undefined
-      const activeAttempt = [...attempts].reverse().find((entry) => entry.attemptId === input.attemptId)
-      if (activeAttempt) {
-        activeAttempt.status = input.status
-        activeAttempt.finishedAt = now
-        if (resolvedError) activeAttempt.error = resolvedError
-      } else {
-        attempts.push({
-          attemptId: input.attemptId,
-          outputId: input.outputId,
-          status: input.status,
-          startedAt: typeof meta.updatedAt === 'string' && meta.updatedAt.trim() ? meta.updatedAt.trim() : now,
-          finishedAt: now,
-          ...(resolvedError ? { error: resolvedError } : {})
-        })
-      }
-      if (resolvedError) meta.lastError = resolvedError
-      else delete meta.lastError
+      fileBase64 = contents.toString('base64')
+      fileSize = contents.length
     }
-    meta.pushStatus = input.status
-    meta.updatedAt = now
-    if (attempts.length) meta.pushAttempts = attempts
-    await run(db, 'UPDATE temporary_payroll_outputs SET voucher_json=? WHERE id=?', [JSON.stringify(meta), input.outputId])
-    return { attemptId: String(meta.attemptId ?? ''), filePath: local?.absolute_path ?? '', unitName: unit.unitName, unitImportCode: unit.unitCode, fileBase64, fileSize }
+
+    const now = new Date().toISOString()
+    const errorMessage = sanitizePushError(input.error)
+    let resultAttemptId = ''
+
+    await run(db, 'BEGIN IMMEDIATE')
+    try {
+      const freshRow = await get<{ period_id: number; year: number; month: number; import_version: number; is_current: number; outdated: number; voucher_json: string; report_json: string }>(db,
+        'SELECT o.*,p.year,p.month,p.import_version,p.is_current FROM temporary_payroll_outputs o JOIN temporary_payroll_periods p ON p.id=o.period_id WHERE o.id=? AND p.unit_key=?', [input.outputId, unit.unitKey])
+      if (!freshRow) throw new Error('校聘凭证不存在或不属于当前单位')
+      const meta = parseJsonObject(freshRow.voucher_json)
+      if (meta.accounting !== true) throw new Error('该输出不是可推送的记账凭证')
+
+      const nextMonthFallback = new Date(Date.UTC(freshRow.year, freshRow.month, 1)).toISOString().slice(0, 7)
+      const resolveReportPeriod = (reportJson: string): string => {
+        const parsed = parseJsonObject(reportJson)
+        const opts = parsed.outputOptions && typeof parsed.outputOptions === 'object' ? parsed.outputOptions as Record<string, unknown> : {}
+        return typeof opts.reportPeriod === 'string' && opts.reportPeriod ? opts.reportPeriod : nextMonthFallback
+      }
+      const targetReportPeriod = resolveReportPeriod(freshRow.report_json)
+
+      const siblingRows = (await all<{ id: number; outdated: number; report_json: string; voucher_json: string }>(
+        db,
+        'SELECT id,outdated,report_json,voucher_json FROM temporary_payroll_outputs WHERE period_id=? ORDER BY generated_at DESC,id DESC',
+        [freshRow.period_id]
+      ))
+        .map((item) => ({
+          id: item.id,
+          outdated: Boolean(item.outdated),
+          reportPeriod: resolveReportPeriod(item.report_json),
+          meta: parseJsonObject(item.voucher_json)
+        }))
+        .filter((item) => item.meta.accounting === true && item.reportPeriod === targetReportPeriod)
+
+      const activeOutput = siblingRows.find((item) => !item.outdated) ?? siblingRows[0]
+      const currentStatus = normalizePushStatus(meta.pushStatus)
+      const attempts = normalizePushAttempts(meta.pushAttempts)
+
+      if (input.status === 'queued') {
+        if (!freshRow.is_current || freshRow.outdated) throw new Error('校聘凭证已过期，请重新生成')
+        if (activeOutput && activeOutput.id !== input.outputId) {
+          throw new Error('该校聘凭证已被新生成输出替代，请刷新后使用最新输出推送')
+        }
+        // 按业务身份核对同组所有记录，防止经由旧ID或历史记录绕过 queued / unknown / success 保护。
+        for (const sibling of siblingRows) {
+          const siblingStatus = normalizePushStatus(sibling.meta.pushStatus)
+          if (siblingStatus === 'queued' && (sibling.id !== input.outputId || input.attemptId !== sibling.meta.attemptId)) {
+            throw new Error('该校聘凭证正在推送，请先核实已有任务')
+          }
+          if (siblingStatus === 'success' && input.confirmRepeat !== true) {
+            throw new Error('该校聘凭证已推送，须明确确认后才能重复推送')
+          }
+          if (siblingStatus === 'unknown' && input.confirmRepeat !== true) {
+            throw new Error('该校聘凭证上次推送结果待人工核实，请先核对门户后再明确确认重推')
+          }
+        }
+        if (currentStatus !== 'queued') {
+          const nextAttemptId = randomUUID()
+          meta.attemptId = nextAttemptId
+          attempts.push({ attemptId: nextAttemptId, outputId: input.outputId, status: 'queued', startedAt: now })
+          delete meta.lastError
+        }
+      } else if (currentStatus === 'unknown' && input.status === 'success' && input.confirmRepeat === true) {
+        if (freshRow.outdated || (activeOutput && activeOutput.id !== input.outputId)) {
+          throw new Error('该校聘凭证已被新生成输出替代，请在最新输出上核实并登记结果')
+        }
+        // 人工到门户核实已生成后直接确认成功，不再重推。
+        const confirmAttemptId = typeof meta.attemptId === 'string' && meta.attemptId.trim() ? meta.attemptId.trim() : randomUUID()
+        meta.attemptId = confirmAttemptId
+        attempts.push({
+          attemptId: confirmAttemptId,
+          outputId: input.outputId,
+          status: 'success',
+          startedAt: now,
+          finishedAt: now,
+          confirmedManual: true
+        })
+        delete meta.lastError
+      } else {
+        if (freshRow.outdated || (activeOutput && activeOutput.id !== input.outputId)) {
+          throw new Error('该校聘凭证已被新生成输出替代，不能回写过期输出状态')
+        }
+        if (!input.attemptId || input.attemptId !== meta.attemptId) throw new Error('校聘凭证推送尝试已变化，不能覆盖状态')
+        if (currentStatus === 'success' && (input.status === 'failed' || input.status === 'unknown')) {
+          resultAttemptId = String(meta.attemptId ?? '')
+          await run(db, 'COMMIT')
+          return { attemptId: resultAttemptId, filePath: local?.absolute_path ?? '', unitName: unit.unitName, unitImportCode: unit.unitCode }
+        }
+        if (currentStatus !== 'queued') throw new Error('该校聘凭证没有待回写推送')
+        const resolvedError = input.status === 'failed'
+          ? (errorMessage ?? '校聘凭证推送失败')
+          : input.status === 'unknown'
+            ? (errorMessage ?? '校聘凭证推送结果待人工核实')
+            : undefined
+        const activeAttempt = [...attempts].reverse().find((entry) => entry.attemptId === input.attemptId)
+        if (activeAttempt) {
+          activeAttempt.status = input.status
+          activeAttempt.finishedAt = now
+          if (resolvedError) activeAttempt.error = resolvedError
+        } else {
+          attempts.push({
+            attemptId: input.attemptId,
+            outputId: input.outputId,
+            status: input.status,
+            startedAt: typeof meta.updatedAt === 'string' && meta.updatedAt.trim() ? meta.updatedAt.trim() : now,
+            finishedAt: now,
+            ...(resolvedError ? { error: resolvedError } : {})
+          })
+        }
+        if (resolvedError) meta.lastError = resolvedError
+        else delete meta.lastError
+      }
+
+      meta.pushStatus = input.status
+      meta.updatedAt = now
+      if (attempts.length) meta.pushAttempts = attempts
+      await run(db, 'UPDATE temporary_payroll_outputs SET voucher_json=? WHERE id=?', [JSON.stringify(meta), input.outputId])
+      resultAttemptId = String(meta.attemptId ?? '')
+      await run(db, 'COMMIT')
+    } catch (error) {
+      try { await run(db, 'ROLLBACK') } catch { /* ignore */ }
+      throw error
+    }
+    return { attemptId: resultAttemptId, filePath: local?.absolute_path ?? '', unitName: unit.unitName, unitImportCode: unit.unitCode, fileBase64, fileSize }
   })
 }

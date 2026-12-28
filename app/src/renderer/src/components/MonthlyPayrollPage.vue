@@ -2485,6 +2485,62 @@ function voucherUsagePrintText(row: unknown[]): string {
     .join('\n')
 }
 
+function estimateVoucherUsageLineWidthEm(line: string): number {
+  let em = 0
+  for (const ch of line) {
+    em += ch.charCodeAt(0) > 127 ? 1 : 0.56
+  }
+  return em
+}
+
+/**
+ * 保持套打绝对定位不变，仅在用途明细行数较多（如 12 行工资 / 14 行保险 / 补缴加行 / 长金额）
+ * 且叠加推荐偏移时，自适应收缩用途栏字号与行距，避免右下角金额或末两行越出 230×132mm 纸面被裁切。
+ */
+function computeVoucherUsageLayout(row: unknown[]): { fontSizePt: number; lineHeight: number; widthMm: number; overflow: boolean } {
+  const text = voucherUsagePrintText(row)
+  const lines = text ? text.split('\n') : []
+  const offsetX = Math.max(0, Number(voucherPrintProfile.value.offsetXmm) || 0)
+  const offsetY = Math.max(0, Number(voucherPrintProfile.value.offsetYmm) || 0)
+  const fontScale = Number(voucherPrintProfile.value.fontScale) || 1
+  const baseFontPt = 10.5 * fontScale
+  const availWidthMm = Math.max(12, 229 - 180.34 - offsetX)
+  const availHeightMm = Math.max(12, 130.5 - 70.35 - offsetY)
+  if (!lines.length) {
+    return { fontSizePt: baseFontPt, lineHeight: 1.08, widthMm: availWidthMm, overflow: false }
+  }
+  const ptToMm = 25.4 / 72
+  const maxEm = Math.max(...lines.map(estimateVoucherUsageLineWidthEm), 1)
+  const fitHeightPt = availHeightMm / (lines.length * 1.04 * ptToMm)
+  const fitWidthPt = availWidthMm / (maxEm * ptToMm)
+  const idealPt = Math.min(baseFontPt, fitHeightPt, fitWidthPt)
+  const minReadablePt = 6.2
+  const fontSizePt = Math.max(minReadablePt, Math.floor(idealPt * 10) / 10)
+  const lineHeight = fontSizePt < baseFontPt ? 1.03 : 1.08
+  const actualHeightMm = lines.length * fontSizePt * ptToMm * lineHeight
+  const actualWidthMm = maxEm * fontSizePt * ptToMm
+  const overflow = actualHeightMm > availHeightMm + 0.5 || actualWidthMm > availWidthMm + 0.5
+  return { fontSizePt, lineHeight, widthMm: availWidthMm, overflow }
+}
+
+function voucherUsagePrintStyle(row: unknown[]): Record<string, string> {
+  const layout = computeVoucherUsageLayout(row)
+  return {
+    fontSize: `${layout.fontSizePt}pt`,
+    lineHeight: String(layout.lineHeight),
+    width: `${layout.widthMm.toFixed(2)}mm`,
+    height: 'auto'
+  }
+}
+
+const voucherPrintOverflowWarning = computed(() => {
+  if (activeSheet.value?.name !== '报销凭证') return ''
+  const overflowed = activeSheet.value.rows.some((row) => computeVoucherUsageLayout(row).overflow)
+  return overflowed
+    ? '当前报销凭证偏移或字号过大，用途明细可能超出 230×132mm 纸面边缘，请适当减小 X/Y 偏移或字号后再打印'
+    : ''
+})
+
 function formatVoucherCell(row: unknown[], value: unknown, colIndex: number): string {
   if (value === '' || value === null || value === undefined) return ''
   if (colIndex === 8 && voucherPrintTotalPages.value !== null) {
@@ -3379,6 +3435,14 @@ function formatVoucherCell(row: unknown[], value: unknown, colIndex: number): st
       </div>
 
       <div v-else-if="activeSheet?.name === '报销凭证'" class="voucher-stack">
+        <el-alert
+          v-if="voucherPrintOverflowWarning"
+          :title="voucherPrintOverflowWarning"
+          type="warning"
+          show-icon
+          :closable="false"
+          class="voucher-overflow-alert"
+        />
         <article
           v-for="(row, index) in activeSheet.rows"
           :key="index"
@@ -3409,7 +3473,7 @@ function formatVoucherCell(row: unknown[], value: unknown, colIndex: number): st
           >
             {{ voucherPrintTotalPagesForRow(row) }}
           </span>
-          <span class="voucher-item voucher-usage-print">{{ voucherUsagePrintText(row) }}</span>
+          <span class="voucher-item voucher-usage-print" :style="voucherUsagePrintStyle(row)">{{ voucherUsagePrintText(row) }}</span>
         </article>
       </div>
 
@@ -4692,7 +4756,8 @@ function formatVoucherCell(row: unknown[], value: unknown, colIndex: number): st
     margin: 0;
   }
 
-  .voucher-table-wrap {
+  .voucher-table-wrap,
+  .voucher-overflow-alert {
     display: none !important;
   }
 
@@ -4781,8 +4846,7 @@ function formatVoucherCell(row: unknown[], value: unknown, colIndex: number): st
     page: voucher-slip;
     width: 230mm;
     height: 131mm;
-    max-height: 131mm;
-    overflow: hidden;
+    overflow: visible;
     margin: 0;
     break-inside: avoid;
     page-break-inside: avoid;
