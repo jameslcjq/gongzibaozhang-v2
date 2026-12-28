@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, 'codex/**']
+    branches: [main, 'codex/**', 'fix/**']
   pull_request:
 
 # 这些用例启动真实 Chromium 并检查 PDF，在 Windows 桌面环境执行。

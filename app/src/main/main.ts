@@ -27,6 +27,7 @@ import {
   dataRootResolution,
   ensureBusinessFolders,
   ensureImportFolderDesktopShortcut,
+  getUniqueDataOutputPath,
   portalDownloadPendingFolder,
   portalDownloadStagingFolder
 } from './config/paths'
@@ -155,18 +156,15 @@ function localDownloadTimestamp(now = new Date()): string {
   return `${yyyy}${mm}${dd}_${hh}${mi}${ss}_${ms}`
 }
 
-// 静默存盘到“数据输出”，绕开“另存为”对话框（项目全程无弹窗约定）。不自动打开。
+// 静默存盘到“数据输出/YYYY-MM-DD”，使用 getUniqueDataOutputPath 按本地当天日期归档且不覆盖，绕开“另存为”对话框。
 function saveMergedVoucherPdf(item: DownloadItem, filename: string): void {
   try {
-    const dir = dataOutputRoot
-    if (!existsSync(dir)) mkdirSync(dir, { recursive: true })
-
     const safe = filename.replace(/[\\/:*?"<>|]/g, '_')
     const ts = localDownloadTimestamp()
     const dotIdx = safe.lastIndexOf('.')
     const stem = dotIdx > 0 ? safe.slice(0, dotIdx) : safe
     const ext = dotIdx > 0 ? safe.slice(dotIdx) : '.pdf'
-    const fullPath = join(dir, `${stem}_${ts}${ext}`)
+    const fullPath = getUniqueDataOutputPath(`${stem}_${ts}${ext}`)
 
     // setSavePath 必须同步调用，否则 Electron 会先弹出另存为对话框
     item.setSavePath(fullPath)

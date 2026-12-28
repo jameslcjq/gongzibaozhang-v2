@@ -1627,6 +1627,8 @@ export type PayrollAnnualReportGenerateResult = {
 export type PayrollAnnualReportSaveRowsInput = {
   year: number
   rows: AnnualReportRow[]
+  /** 可选：乐观锁版本（页面加载或上次保存时的 updatedAt），不一致时拒绝覆盖。 */
+  expectedUpdatedAt?: string
 }
 
 export type PayrollAnnualReportExportFormat = 'standard42' | 'official75'

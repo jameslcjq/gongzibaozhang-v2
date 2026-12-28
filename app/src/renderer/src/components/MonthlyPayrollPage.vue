@@ -4780,8 +4780,12 @@ function formatVoucherCell(row: unknown[], value: unknown, colIndex: number): st
   .voucher-page {
     page: voucher-slip;
     width: 230mm;
-    height: 132mm;
+    height: 131mm;
+    max-height: 131mm;
+    overflow: hidden;
     margin: 0;
+    break-inside: avoid;
+    page-break-inside: avoid;
     page-break-after: always;
   }
 

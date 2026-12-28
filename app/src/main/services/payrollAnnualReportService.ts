@@ -273,6 +273,13 @@ export async function generatePayrollAnnualReport(
   }
 }
 
+function nextMonotonicTimestamp(previous?: string): string {
+  const nowMs = Date.now()
+  const prevMs = previous ? Date.parse(previous) : Number.NaN
+  const nextMs = Number.isFinite(prevMs) && prevMs >= nowMs ? prevMs + 1 : nowMs
+  return new Date(nextMs).toISOString()
+}
+
 export async function savePayrollAnnualReportRows(
   input: PayrollAnnualReportSaveRowsInput
 ): Promise<PayrollAnnualReportDetail> {
@@ -281,20 +288,53 @@ export async function savePayrollAnnualReportRows(
 
   const database = await getDatabase()
   await ensurePayrollAnnualReportSchema(database)
-  const existing = await get<StoredAnnualReportRow>(
-    database,
-    `SELECT * FROM payroll_annual_reports WHERE year = ?`,
-    [year]
-  )
-  if (!existing) throw new Error(`${year} 年度工资年报尚未生成，请先点击“生成工资年报”`)
-
   const sanitized = sanitizeAnnualReportRows(input.rows as Array<Record<string, unknown>>)
-  const now = new Date().toISOString()
-  await run(
-    database,
-    `UPDATE payroll_annual_reports SET rows_json = ?, updated_at = ? WHERE year = ?`,
-    [JSON.stringify(sanitized), now, year]
-  )
+  const expectedUpdatedAt =
+    typeof input.expectedUpdatedAt === 'string' && input.expectedUpdatedAt.trim()
+      ? input.expectedUpdatedAt.trim()
+      : undefined
+
+  await run(database, 'BEGIN IMMEDIATE')
+  try {
+    const existing = await get<StoredAnnualReportRow>(
+      database,
+      `SELECT * FROM payroll_annual_reports WHERE year = ?`,
+      [year]
+    )
+    if (!existing) throw new Error(`${year} 年度工资年报尚未生成，请先点击“生成工资年报”`)
+    if (expectedUpdatedAt && existing.updated_at !== expectedUpdatedAt) {
+      throw new Error(
+        `${year} 年度工资年报已在其他页面或同步后更新，为防止旧页面覆盖最新数据已取消保存（当前未保存编辑已保留，请先刷新核对后再保存）`
+      )
+    }
+    const now = nextMonotonicTimestamp(existing.updated_at)
+    if (expectedUpdatedAt) {
+      const updated = await run(
+        database,
+        `UPDATE payroll_annual_reports SET rows_json = ?, updated_at = ? WHERE year = ? AND updated_at = ?`,
+        [JSON.stringify(sanitized), now, year, expectedUpdatedAt]
+      )
+      if ((updated as unknown as { changes?: number } | undefined)?.changes === 0) {
+        throw new Error(
+          `${year} 年度工资年报已在其他页面或同步后更新，为防止旧页面覆盖最新数据已取消保存（当前未保存编辑已保留，请先刷新核对后再保存）`
+        )
+      }
+    } else {
+      await run(
+        database,
+        `UPDATE payroll_annual_reports SET rows_json = ?, updated_at = ? WHERE year = ?`,
+        [JSON.stringify(sanitized), now, year]
+      )
+    }
+    await run(database, 'COMMIT')
+  } catch (error) {
+    try {
+      await run(database, 'ROLLBACK')
+    } catch {
+      // ignore rollback error and surface original error
+    }
+    throw error
+  }
   return (await getPayrollAnnualReport(year))!
 }
 

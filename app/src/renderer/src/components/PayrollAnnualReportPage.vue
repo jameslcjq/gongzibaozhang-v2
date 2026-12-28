@@ -341,7 +341,8 @@ async function saveRows(): Promise<void> {
     const plainRows = editableRows.value.map((row) => ({ ...row }))
     const saved = await window.salaryApi.savePayrollAnnualReportRows({
       year,
-      rows: plainRows
+      rows: plainRows,
+      expectedUpdatedAt: reportDetail.value?.updatedAt
     })
     if (saved.year !== year) throw new Error('保存的工资年报年度不一致')
     loadedYear = year

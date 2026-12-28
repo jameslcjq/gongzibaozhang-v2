@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { serialize, deserialize } from 'node:v8'
-import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { extname, join } from 'node:path'
 import { promisify } from 'node:util'
@@ -658,6 +658,85 @@ async function writeDifferenceWorkbook(
   await wb.xlsx.writeFile(outputPath)
 }
 
+function moveTempFileToTarget(tempPath: string, targetPath: string): void {
+  try {
+    renameSync(tempPath, targetPath)
+  } catch {
+    copyFileSync(tempPath, targetPath)
+    unlinkSync(tempPath)
+  }
+}
+
+async function verifyWrittenXlsxFile(filePath: string, label: string): Promise<void> {
+  if (!existsSync(filePath)) {
+    throw new Error(`${label}临时文件未生成`)
+  }
+  const fileStat = statSync(filePath)
+  if (!fileStat.isFile() || fileStat.size <= 0) {
+    throw new Error(`${label}临时文件为空`)
+  }
+  const checkWb = new ExcelJS.Workbook()
+  await checkWb.xlsx.readFile(filePath)
+  if (!checkWb.worksheets.length) {
+    throw new Error(`${label}临时文件缺少工作表`)
+  }
+}
+
+/**
+ * 预算双文件先写入临时文件并校验可读与非空，再依次落位到最终输出路径；
+ * 若第二份写入、校验或落位失败，自动回退已落位的第一份并清理临时文件；
+ * 如回退清理也失败，则在错误中明确标明已生成文件路径。
+ */
+export async function commitBudgetDualOutputFiles(params: {
+  budgetOutputPath: string
+  differenceOutputPath: string
+  writeBudget: (tempPath: string) => Promise<void>
+  writeDifference: (tempPath: string) => Promise<void>
+}): Promise<void> {
+  const token = `${Date.now()}-${Math.random().toString(16).slice(2)}`
+  const tempBudgetPath = `${params.budgetOutputPath}.tmp-${token}.xlsx`
+  const tempDiffPath = `${params.differenceOutputPath}.tmp-${token}.xlsx`
+  let committedBudget = false
+  let committedDiff = false
+
+  try {
+    await params.writeBudget(tempBudgetPath)
+    await verifyWrittenXlsxFile(tempBudgetPath, '预算人员表')
+    await params.writeDifference(tempDiffPath)
+    await verifyWrittenXlsxFile(tempDiffPath, '核对差异表')
+
+    moveTempFileToTarget(tempBudgetPath, params.budgetOutputPath)
+    committedBudget = true
+    moveTempFileToTarget(tempDiffPath, params.differenceOutputPath)
+    committedDiff = true
+  } catch (error) {
+    const cleanupErrors: string[] = []
+    const remainingFiles: string[] = []
+    for (const tempPath of [tempBudgetPath, tempDiffPath]) {
+      if (existsSync(tempPath)) {
+        try { unlinkSync(tempPath) } catch (err) {
+          cleanupErrors.push(`临时文件 ${tempPath} 清理失败：${err instanceof Error ? err.message : String(err)}`)
+        }
+      }
+    }
+    if (committedBudget && !committedDiff && existsSync(params.budgetOutputPath)) {
+      try {
+        unlinkSync(params.budgetOutputPath)
+      } catch (err) {
+        remainingFiles.push(params.budgetOutputPath)
+        cleanupErrors.push(`已落位第一份文件回退失败：${err instanceof Error ? err.message : String(err)}`)
+      }
+    }
+    const baseMessage = error instanceof Error ? error.message : String(error)
+    if (remainingFiles.length || cleanupErrors.length) {
+      throw new Error(
+        `预算双文件导出未完成：${baseMessage}；${remainingFiles.length ? `以下文件已生成且未能自动回退，请人工核实：${remainingFiles.join('、')}` : ''}${cleanupErrors.length ? `（${cleanupErrors.join('；')}）` : ''}`
+      )
+    }
+    throw new Error(`预算双文件导出失败，已回退本次输出（未残留半套文件）：${baseMessage}`)
+  }
+}
+
 export async function exportBudgetPersonnelReconcile(
   input: BudgetPersonnelRunInput
 ): Promise<BudgetPersonnelExportResult> {
@@ -696,8 +775,12 @@ export async function exportBudgetPersonnelReconcile(
     const budgetOutputPath = getUniqueDataOutputPath(`预算人员表_${output.summary.periodDigits}_核对后.xlsx`)
     const differenceOutputPath = getUniqueDataOutputPath(`核对差异_${output.summary.periodDigits}.xlsx`)
 
-    await workbook.xlsx.writeFile(budgetOutputPath)
-    await writeDifferenceWorkbook(differenceOutputPath, output)
+    await commitBudgetDualOutputFiles({
+      budgetOutputPath,
+      differenceOutputPath,
+      writeBudget: (tempPath) => workbook.xlsx.writeFile(tempPath),
+      writeDifference: (tempPath) => writeDifferenceWorkbook(tempPath, output)
+    })
 
     return {
       budgetOutputPath,
