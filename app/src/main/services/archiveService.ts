@@ -423,61 +423,20 @@ export function setArchivePagesDiscarded(
   return { updatedCount }
 }
 
+/**
+ * 方案 A（逻辑弃用与恢复）：工资档案原件、复核与审计记录受数据库不可篡改触发器保护，
+ * 不允许物理删除；如需移出待办请使用逻辑弃用（setArchivePagesDiscarded），随时可恢复。
+ */
 export function deleteArchivePages(
-  db: Database,
-  unitId: string,
-  originalsRoot: string,
-  pageIdsRaw: string[],
+  _db: Database,
+  _unitId: string,
+  _originalsRoot: string,
+  _pageIdsRaw: string[],
   actor: string,
-  forbiddenRoots: readonly string[] = []
+  _forbiddenRoots: readonly string[] = []
 ): ArchiveDeletePagesResult {
-  const cleanActor = requireActor(actor)
-  const pageIds = [...new Set((pageIdsRaw ?? []).map((id) => String(id ?? '').trim()).filter(Boolean))]
-  if (!pageIds.length) return { deletedPageCount: 0 }
-  const orphanFiles: Array<{ fileId: string; sha256: string; ext: string }> = []
-  let deletedPageCount = 0
-  db.transaction(() => {
-    for (const pageId of pageIds) {
-      const page = db.prepare(
-        `SELECT p.batch_id, p.file_id, f.sha256, COALESCE(fl.ext, 'jpg') AS ext
-         FROM archive_pages p
-         JOIN archive_files f ON f.unit_id = p.unit_id AND f.file_id = p.file_id
-         LEFT JOIN archive_file_locations fl ON fl.unit_id = f.unit_id AND fl.file_id = f.file_id
-         WHERE p.unit_id = ? AND p.page_id = ?`
-      ).get(unitId, pageId) as { batch_id: string; file_id: string; sha256: string; ext: string } | undefined
-      if (!page) continue
-      db.prepare('DELETE FROM archive_bindings WHERE unit_id = ? AND page_id = ?').run(unitId, pageId)
-      db.prepare('DELETE FROM archive_revisions WHERE unit_id = ? AND page_id = ?').run(unitId, pageId)
-      db.prepare('DELETE FROM archive_rows WHERE unit_id = ? AND page_id = ?').run(unitId, pageId)
-      db.prepare('DELETE FROM archive_runs WHERE unit_id = ? AND page_id = ?').run(unitId, pageId)
-      db.prepare(
-        'DELETE FROM archive_jobs WHERE unit_id = ? AND target_ref IN (?, ?, ?)'
-      ).run(unitId, pageId, PAGE_YEAR_TARGET_PREFIX + pageId, PAGE_DISCARD_TARGET_PREFIX + pageId)
-      db.prepare('DELETE FROM archive_pages WHERE unit_id = ? AND page_id = ?').run(unitId, pageId)
-      const refCount = (db.prepare('SELECT COUNT(*) AS n FROM archive_pages WHERE unit_id = ? AND file_id = ?').get(unitId, page.file_id) as { n: number }).n
-      if (refCount === 0) {
-        db.prepare('DELETE FROM archive_file_locations WHERE unit_id = ? AND file_id = ?').run(unitId, page.file_id)
-        db.prepare('DELETE FROM archive_files WHERE unit_id = ? AND file_id = ?').run(unitId, page.file_id)
-        orphanFiles.push({ fileId: page.file_id, sha256: page.sha256, ext: page.ext })
-      }
-      recordActivity(db, unitId, 'delete_page', cleanActor, 'page', pageId, page.batch_id, { fileId: page.file_id })
-      deletedPageCount += 1
-    }
-  })()
-  // 清理不再被引用的原件文件（忽略磁盘清理非致命错误）
-  if (orphanFiles.length && originalsRoot) {
-    try {
-      const safeRoot = validateArchiveStorageRoot(originalsRoot, forbiddenRoots)
-      for (const f of orphanFiles) {
-        const ext = f.ext === 'png' ? 'png' : 'jpg'
-        const p = join(safeRoot, unitId, f.sha256.slice(0, 2), f.sha256.slice(2, 4), `${f.sha256}.${ext}`)
-        if (existsSync(p)) rmSync(p, { force: true })
-      }
-    } catch {
-      // ignore non-fatal file cleanup errors
-    }
-  }
-  return { deletedPageCount }
+  requireActor(actor)
+  throw new Error('工资档案实行逻辑弃用与恢复制度，受数据库不可篡改保护，不允许物理删除原件、复核与审计记录')
 }
 
 function parsePageYearOverride(row: Pick<LatestJob, 'payload_json'> | undefined): number | undefined {
@@ -1419,49 +1378,129 @@ export function createArchivePerson(
   }
 }
 
+type ArchivePersonSummaryRow = {
+  person_id: string
+  archive_no: string
+  person_uid: string | null
+  latest_name: string | null
+  latest_personnel_no: string | null
+  position_count: number
+  binding_count: number
+  event_count: number
+}
+
+function mapArchivePersonSummary(r: ArchivePersonSummaryRow): ArchivePersonSummary {
+  return {
+    personId: r.person_id,
+    archiveNo: r.archive_no,
+    personUid: r.person_uid ?? null,
+    latestName: r.latest_name ?? '',
+    latestPersonnelNo: r.latest_personnel_no ?? '',
+    positionCount: Number(r.position_count ?? 0),
+    bindingCount: Number(r.binding_count ?? 0),
+    eventCount: Number(r.event_count ?? 0)
+  }
+}
+
+export const LIST_ARCHIVE_PEOPLE_SQL = `
+  WITH pos_ranked AS (
+    SELECT person_id, historical_name, personnel_no,
+           ROW_NUMBER() OVER (PARTITION BY person_id ORDER BY first_month DESC, rowid ASC) AS rn,
+           COUNT(*) OVER (PARTITION BY person_id) AS position_count
+    FROM archive_positions
+    WHERE unit_id = ?
+  ),
+  bind_agg AS (
+    SELECT person_id, COUNT(*) AS binding_count
+    FROM archive_bindings
+    WHERE unit_id = ? AND revoked_at IS NULL
+    GROUP BY person_id
+  ),
+  event_agg AS (
+    SELECT person_id, COUNT(*) AS event_count
+    FROM archive_events
+    WHERE unit_id = ? AND revoked_at IS NULL
+    GROUP BY person_id
+  )
+  SELECT p.person_id, p.archive_no, p.person_uid,
+         pr.historical_name AS latest_name,
+         pr.personnel_no AS latest_personnel_no,
+         COALESCE(pr.position_count, 0) AS position_count,
+         COALESCE(ba.binding_count, 0) AS binding_count,
+         COALESCE(ea.event_count, 0) AS event_count
+  FROM archive_people p
+  LEFT JOIN pos_ranked pr ON pr.person_id = p.person_id AND pr.rn = 1
+  LEFT JOIN bind_agg ba ON ba.person_id = p.person_id
+  LEFT JOIN event_agg ea ON ea.person_id = p.person_id
+  WHERE p.unit_id = ?
+  ORDER BY p.archive_no ASC
+`
+
+/** 按单位与人员 ID 精确读取单人汇总，避免为查看单人详情扫描全单位名单。 */
+export function getArchivePersonSummary(db: Database, unitId: string, personId: string): ArchivePersonSummary | null {
+  const base = db
+    .prepare<[string, string], { person_id: string; archive_no: string; person_uid: string | null }>(
+      `SELECT person_id, archive_no, person_uid
+       FROM archive_people
+       WHERE unit_id = ? AND person_id = ?`
+    )
+    .get(unitId, personId)
+  if (!base) return null
+
+  const latestPos = db
+    .prepare<[string, string], { historical_name: string; personnel_no: string }>(
+      `SELECT historical_name, personnel_no
+       FROM archive_positions
+       WHERE unit_id = ? AND person_id = ?
+       ORDER BY first_month DESC, rowid ASC
+       LIMIT 1`
+    )
+    .get(unitId, personId)
+
+  const posCount = (
+    db
+      .prepare<[string, string], { n: number }>(
+        `SELECT COUNT(*) AS n FROM archive_positions WHERE unit_id = ? AND person_id = ?`
+      )
+      .get(unitId, personId) ?? { n: 0 }
+  ).n
+
+  const bindCount = (
+    db
+      .prepare<[string, string], { n: number }>(
+        `SELECT COUNT(*) AS n FROM archive_bindings WHERE unit_id = ? AND person_id = ? AND revoked_at IS NULL`
+      )
+      .get(unitId, personId) ?? { n: 0 }
+  ).n
+
+  const eventCount = (
+    db
+      .prepare<[string, string], { n: number }>(
+        `SELECT COUNT(*) AS n FROM archive_events WHERE unit_id = ? AND person_id = ? AND revoked_at IS NULL`
+      )
+      .get(unitId, personId) ?? { n: 0 }
+  ).n
+
+  return mapArchivePersonSummary({
+    person_id: base.person_id,
+    archive_no: base.archive_no,
+    person_uid: base.person_uid,
+    latest_name: latestPos?.historical_name ?? null,
+    latest_personnel_no: latestPos?.personnel_no ?? null,
+    position_count: posCount,
+    binding_count: bindCount,
+    event_count: eventCount
+  })
+}
+
 export function listArchivePeople(db: Database, unitId: string, keyword = ''): ArchivePersonSummary[] {
   const rows = db
-    .prepare<
-      [string],
-      {
-        person_id: string
-        archive_no: string
-        person_uid: string | null
-        latest_name: string | null
-        latest_personnel_no: string | null
-        position_count: number
-        binding_count: number
-        event_count: number
-      }
-    >(
-      `SELECT p.person_id, p.archive_no, p.person_uid,
-              (SELECT pos.historical_name FROM archive_positions pos
-               WHERE pos.unit_id = p.unit_id AND pos.person_id = p.person_id
-               ORDER BY pos.first_month DESC LIMIT 1) AS latest_name,
-              (SELECT pos.personnel_no FROM archive_positions pos
-               WHERE pos.unit_id = p.unit_id AND pos.person_id = p.person_id
-               ORDER BY pos.first_month DESC LIMIT 1) AS latest_personnel_no,
-              (SELECT COUNT(*) FROM archive_positions pos WHERE pos.unit_id = p.unit_id AND pos.person_id = p.person_id) AS position_count,
-              (SELECT COUNT(*) FROM archive_bindings b WHERE b.unit_id = p.unit_id AND b.person_id = p.person_id AND b.revoked_at IS NULL) AS binding_count,
-              (SELECT COUNT(*) FROM archive_events e WHERE e.unit_id = p.unit_id AND e.person_id = p.person_id AND e.revoked_at IS NULL) AS event_count
-       FROM archive_people p
-       WHERE p.unit_id = ?
-       ORDER BY p.archive_no ASC`
-    )
-    .all(unitId)
+    .prepare<[string, string, string, string], ArchivePersonSummaryRow>(LIST_ARCHIVE_PEOPLE_SQL)
+    .all(unitId, unitId, unitId, unitId)
 
   const needle = String(keyword ?? '').trim().toLowerCase()
   return rows
-    .map((r) => ({
-      personId: r.person_id,
-      archiveNo: r.archive_no,
-      personUid: r.person_uid ?? null,
-      latestName: r.latest_name ?? '',
-      latestPersonnelNo: r.latest_personnel_no ?? '',
-      positionCount: Number(r.position_count ?? 0),
-      bindingCount: Number(r.binding_count ?? 0),
-      eventCount: Number(r.event_count ?? 0)
-    }))
+    .map(mapArchivePersonSummary)
     .filter(
       (item) =>
         !needle ||
@@ -1611,7 +1650,7 @@ export function recordArchiveEvent(
 }
 
 export function getArchivePersonTimeline(db: Database, unitId: string, personId: string): ArchivePersonTimeline {
-  const person = listArchivePeople(db, unitId).find((p) => p.personId === personId)
+  const person = getArchivePersonSummary(db, unitId, personId)
   if (!person) throw new Error(`未找到人员档案：${personId}`)
 
   const positions: ArchivePositionItem[] = db

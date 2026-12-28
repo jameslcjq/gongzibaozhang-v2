@@ -6,6 +6,7 @@ import ts from 'typescript'
 import * as Vue from 'vue'
 import * as previewCache from '../../src/renderer/src/archivePreviewCache'
 import * as jpegCache from '../../src/renderer/src/archiveJpegEncodingCache'
+import * as archiveBatchDate from '../../src/shared/archiveBatchDate'
 import type { Component } from 'vue'
 
 type HostNode = {
@@ -87,6 +88,7 @@ function compileArchivePage(confirm = vi.fn()): Component {
     if (id === 'vue') return Vue
     if (id === '../archivePreviewCache') return previewCache
     if (id === '../archiveJpegEncodingCache') return jpegCache
+    if (id === '@shared/archiveBatchDate') return archiveBatchDate
     if (id === 'element-plus') {
       return {
         ElMessage: { error: vi.fn(), warning: vi.fn(), success: vi.fn(), info: vi.fn() },

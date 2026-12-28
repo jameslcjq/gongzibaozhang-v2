@@ -9,6 +9,7 @@ import type {
   ArchiveImportWatcherLog,
   ArchiveImportWatcherStatus
 } from '../../shared/archiveTypes'
+import { formatLocalArchiveBatchId } from '../../shared/archiveBatchDate'
 import { isIsolatedDevelopment } from '../config/developmentIsolation'
 import {
   archiveImportFailedFolder,
@@ -131,10 +132,7 @@ function finishImportedImage(filePath:string, targetDir:string, db:Database, uni
 }
 
 function defaultAutoBatchId(now = new Date()): string {
-  const y = now.getFullYear()
-  const m = String(now.getMonth() + 1).padStart(2, '0')
-  const d = String(now.getDate()).padStart(2, '0')
-  return `${y}-${m}-${d} 自动采集`
+  return formatLocalArchiveBatchId(now)
 }
 
 function parseTrailingPageNo(fileName: string): number | undefined {
