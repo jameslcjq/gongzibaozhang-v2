@@ -79,6 +79,19 @@ export interface PayrollCombinedExportRequest {
   document: '报销凭证' | '凭证'
 }
 
+export type TemporaryPayrollVoucherPushStatus = 'pending' | 'queued' | 'success' | 'failed' | 'unknown'
+
+export interface TemporaryPayrollVoucherPushAttempt {
+  attemptId: string
+  outputId: number
+  status: 'queued' | 'success' | 'failed' | 'unknown'
+  startedAt: string
+  finishedAt?: string
+  error?: string
+  confirmedManual?: boolean
+  recoveredFromRestart?: boolean
+}
+
 export interface TemporaryPayrollOutputHistory {
   monthClosed?: boolean
   id: number
@@ -93,7 +106,9 @@ export interface TemporaryPayrollOutputHistory {
   filePath: string
   salaryFilePath?: string
   hasAccountingVoucher?: boolean
-  pushStatus?: 'pending' | 'queued' | 'success' | 'failed' | 'unknown'
+  pushStatus?: TemporaryPayrollVoucherPushStatus
+  pushError?: string
+  pushAttempts?: TemporaryPayrollVoucherPushAttempt[]
   peopleCount?: number
   grossPay?: number
   personalDeduction?: number
@@ -139,6 +154,7 @@ export interface TemporaryPayrollVoucherPushInput {
   status: 'queued' | 'success' | 'failed' | 'unknown'
   attemptId?: string
   confirmRepeat?: boolean
+  error?: string
 }
 export interface TemporaryPayrollVoucherPushResult {
   attemptId: string

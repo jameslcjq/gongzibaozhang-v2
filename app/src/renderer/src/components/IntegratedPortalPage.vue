@@ -731,10 +731,15 @@ async function recordSalaryImportFileResult(
   }
 }
 
-async function markPushStatus(step: PushStep, status: MonthlyPayrollPushStatus): Promise<void> {
+async function markPushStatus(step: PushStep, status: MonthlyPayrollPushStatus, errorMessage?: string): Promise<void> {
   if (step.kind === 'voucher' && step.schoolHireOutputId) {
     if (status !== 'queued' && status !== 'success' && status !== 'failed' && status !== 'unknown') throw new Error('校聘推送状态无效')
-    await window.salaryApi.setTemporaryPayrollVoucherPush({ outputId: step.schoolHireOutputId, attemptId: step.schoolHireAttemptId, status })
+    await window.salaryApi.setTemporaryPayrollVoucherPush({
+      outputId: step.schoolHireOutputId,
+      attemptId: step.schoolHireAttemptId,
+      status,
+      ...(errorMessage ? { error: errorMessage } : {})
+    })
     logPush(currentPushRunId, 'info', '状态回写', `校聘凭证 → ${status}（输出 ${step.schoolHireOutputId}）`)
     return
   }
@@ -1111,10 +1116,10 @@ async function processPushQueue(): Promise<void> {
       } catch (error) {
 	        const isUnknown = (error as { outcome?: string }).outcome === 'unknown'
 	        const failureStatus = pushStatusAggregation.finish(step, isUnknown ? 'unknown' : 'failed')
-	        if (step.kind === 'voucher' && step.schoolHireOutputId) {
-              try { await markPushStatus(step, isUnknown ? 'unknown' : 'failed'); schoolHireCompleted.add(step.schoolHireOutputId) } catch (writeError) { logPush(runId, 'warn', '状态回写', String(writeError)) }
+	        const msg = error instanceof Error ? error.message : String(error)
+        if (step.kind === 'voucher' && step.schoolHireOutputId) {
+              try { await markPushStatus(step, isUnknown ? 'unknown' : 'failed', msg); schoolHireCompleted.add(step.schoolHireOutputId) } catch (writeError) { logPush(runId, 'warn', '状态回写', String(writeError)) }
             } else if (failureStatus) await markPushStatus(step, failureStatus)
-        const msg = error instanceof Error ? error.message : String(error)
         failed.push({ name, msg })
         stoppedMessage = isFullAutomation ? `${name}：推送失败，流水线已停止：${msg}` : ''
         logPush(

@@ -12,6 +12,7 @@ const state = vi.hoisted(() => ({
   windows: [] as Array<{ html: string; path: string; options: any; destroyed: boolean; printOptions?: any;
     events: Map<string, (event: { preventDefault(): void }) => void>; open?: () => { action: string } }>,
   cancelPrint: false, failPrint: false, failLoad: false, failCommit: false, failFileWrite: false, failFileCleanup: false,
+  inWriteTransaction: false, readFileSyncInsideTx: 0, onBeginImmediate: undefined as (() => void) | undefined,
   pdfWait: undefined as Promise<void> | undefined, pdfStarted: undefined as (() => void) | undefined
 }))
 vi.mock('../../src/main/db/connection', () => ({
@@ -19,8 +20,16 @@ vi.mock('../../src/main/db/connection', () => ({
   all: async (_db: unknown, sql: string, params: unknown[] = []) => state.db!.prepare(sql).all(...params as []),
   get: async (_db: unknown, sql: string, params: unknown[] = []) => state.db!.prepare(sql).get(...params as []),
   run: async (_db: unknown, sql: string, params: unknown[] = []) => {
-    if (state.failCommit && /^COMMIT/.test(sql)) throw new Error('虚构提交失败')
+    if (/^BEGIN\s+IMMEDIATE/i.test(sql)) {
+      state.onBeginImmediate?.()
+      state.inWriteTransaction = true
+    }
+    if (state.failCommit && /^COMMIT/.test(sql)) {
+      state.inWriteTransaction = false
+      throw new Error('虚构提交失败')
+    }
     state.db!.prepare(sql).run(...params as [])
+    if (/^(COMMIT|ROLLBACK)/i.test(sql)) state.inWriteTransaction = false
   },
   runWithLastId: async (_db: unknown, sql: string, params: unknown[] = []) => {
     const result = state.db!.prepare(sql).run(...params as [])
@@ -44,6 +53,10 @@ vi.mock('../../src/main/services/temporary-payroll/activeSideTotals', () => ({
 vi.mock('node:fs', async (importActual) => {
   const original = await importActual<typeof import('node:fs')>()
   return { ...original,
+    readFileSync: (...args: Parameters<typeof original.readFileSync>) => {
+      if (state.inWriteTransaction) state.readFileSyncInsideTx += 1
+      return original.readFileSync(...args)
+    },
     writeFileSync: (...args: Parameters<typeof original.writeFileSync>) => {
       if (state.failFileWrite && typeof args[0] === 'number') throw new Error('虚构写文件失败')
       return original.writeFileSync(...args)
@@ -86,6 +99,7 @@ import { saveTemporaryPayrollLedger } from '../../src/main/services/temporary-pa
 import { ensureHistorySalarySchema } from '../../src/main/db/historySalarySchema'
 import {
   generateTemporaryPayrollAccounting,
+  recoverInterruptedTemporaryPayrollVoucherPushes,
   deleteTemporaryPayrollOutputs,
   getTemporaryPayrollOutputBundle,
   exportCombinedPayrollReport,
@@ -119,6 +133,9 @@ beforeEach(async () => {
   state.db.exec('PRAGMA foreign_keys=ON')
   state.windows = []
   state.cancelPrint = state.failPrint = state.failLoad = state.failCommit = state.failFileWrite = state.failFileCleanup = false
+  state.inWriteTransaction = false
+  state.readFileSyncInsideTx = 0
+  state.onBeginImmediate = undefined
   state.pdfWait = state.pdfStarted = undefined
   await seed()
 })
@@ -471,6 +488,145 @@ it('R-SCHOOLHIRE-ACCOUNTING-20261019: 已推送后重建丢失文件仍保留成
   fs.unlinkSync(first.voucherFilePath)
   const rebuilt = await generateTemporaryPayrollAccounting(request)
   expect(rebuilt.outputId).not.toBe(first.outputId)
-  expect((await listTemporaryPayrollOutputs()).find(row => row.id === rebuilt.outputId)?.pushStatus).toBe('success')
+  const latest = (await listTemporaryPayrollOutputs()).find(row => row.id === rebuilt.outputId)
+  expect(latest?.pushStatus).toBe('success')
+  expect(latest?.pushAttempts).toHaveLength(1)
+  expect(latest?.pushAttempts?.[0]).toMatchObject({ attemptId: queued.attemptId, status: 'success', outputId: first.outputId })
   await expect(setTemporaryPayrollVoucherPush({ outputId: rebuilt.outputId, status: 'queued' })).rejects.toThrow('重复')
+})
+
+describe('第一批回归（02、06）：校聘凭证状态保留、双文件摘要校验与事务外计算', () => {
+  it('02: unknown 待核实状态在凭证或报表缺失/篡改重建后完整保留，需人工核实确认成功或授权重推', async () => {
+    await schoolHireSeed()
+    const first = await generateTemporaryPayrollAccounting({ ...request, reportPeriod: '2026-11' })
+    const queued = await setTemporaryPayrollVoucherPush({ outputId: first.outputId, status: 'queued' })
+    await setTemporaryPayrollVoucherPush({ outputId: first.outputId, status: 'unknown', attemptId: queued.attemptId, error: '门户上传超时' })
+
+    const fs = await vi.importActual<typeof import('node:fs')>('node:fs')
+    fs.appendFileSync(first.salaryFilePath, 'tampered-salary')
+    const rebuilt = await generateTemporaryPayrollAccounting({ ...request, reportPeriod: '2026-11' })
+    expect(rebuilt.outputId).not.toBe(first.outputId)
+    expect(existsSync(first.salaryFilePath)).toBe(true)
+    expect(existsSync(first.voucherFilePath)).toBe(true)
+
+    const outputs = await listTemporaryPayrollOutputs()
+    expect(outputs).toHaveLength(2)
+    const latest = outputs.find(row => row.id === rebuilt.outputId)!
+    expect(latest.pushStatus).toBe('unknown')
+    expect(latest.pushError).toContain('门户上传超时')
+    expect(latest.pushAttempts).toHaveLength(1)
+    expect(latest.pushAttempts?.[0]).toMatchObject({ attemptId: queued.attemptId, status: 'unknown', error: '门户上传超时' })
+
+    // 未经明确授权不能直接重推
+    await expect(setTemporaryPayrollVoucherPush({ outputId: rebuilt.outputId, status: 'queued' })).rejects.toThrow('待人工核实')
+
+    // 确认门户已生成可直接登记成功，且保留原 unknown 尝试历史
+    await setTemporaryPayrollVoucherPush({ outputId: rebuilt.outputId, status: 'success', confirmRepeat: true })
+    const afterConfirm = (await listTemporaryPayrollOutputs()).find(row => row.id === rebuilt.outputId)!
+    expect(afterConfirm.pushStatus).toBe('success')
+    expect(afterConfirm.pushError).toBeUndefined()
+    expect(afterConfirm.pushAttempts).toHaveLength(2)
+    expect(afterConfirm.pushAttempts?.[0].status).toBe('unknown')
+    expect(afterConfirm.pushAttempts?.[1]).toMatchObject({ status: 'success', confirmedManual: true })
+  })
+
+  it('02: unknown 重建后经明确授权可重推；failed 明确失败重建保留失败原因与尝试历史', async () => {
+    await schoolHireSeed()
+    const first = await generateTemporaryPayrollAccounting({ ...request, reportPeriod: '2026-11' })
+    const q1 = await setTemporaryPayrollVoucherPush({ outputId: first.outputId, status: 'queued' })
+    await setTemporaryPayrollVoucherPush({ outputId: first.outputId, status: 'failed', attemptId: q1.attemptId, error: '凭证借贷不平' })
+
+    const fs = await vi.importActual<typeof import('node:fs')>('node:fs')
+    fs.unlinkSync(first.salaryFilePath)
+    const rebuiltAfterFailed = await generateTemporaryPayrollAccounting({ ...request, reportPeriod: '2026-11' })
+    expect(rebuiltAfterFailed.outputId).not.toBe(first.outputId)
+    const failedRow = (await listTemporaryPayrollOutputs()).find(row => row.id === rebuiltAfterFailed.outputId)!
+    expect(failedRow.pushStatus).toBe('failed')
+    expect(failedRow.pushError).toBe('凭证借贷不平')
+    expect(failedRow.pushAttempts).toHaveLength(1)
+    expect(failedRow.pushAttempts?.[0]).toMatchObject({ attemptId: q1.attemptId, status: 'failed', error: '凭证借贷不平' })
+
+    // 失败后重推进入 unknown，再重建并经明确授权重推
+    const q2 = await setTemporaryPayrollVoucherPush({ outputId: rebuiltAfterFailed.outputId, status: 'queued' })
+    await setTemporaryPayrollVoucherPush({ outputId: rebuiltAfterFailed.outputId, status: 'unknown', attemptId: q2.attemptId, error: '网络中断' })
+    fs.appendFileSync(rebuiltAfterFailed.voucherFilePath, 'tampered-voucher')
+    const rebuiltAfterUnknown = await generateTemporaryPayrollAccounting({ ...request, reportPeriod: '2026-11' })
+    const q3 = await setTemporaryPayrollVoucherPush({ outputId: rebuiltAfterUnknown.outputId, status: 'queued', confirmRepeat: true })
+    expect(q3.attemptId).not.toBe(q2.attemptId)
+    await setTemporaryPayrollVoucherPush({ outputId: rebuiltAfterUnknown.outputId, status: 'success', attemptId: q3.attemptId })
+    const finalRow = (await listTemporaryPayrollOutputs()).find(row => row.id === rebuiltAfterUnknown.outputId)!
+    expect(finalRow.pushStatus).toBe('success')
+    expect(finalRow.pushAttempts?.map(a => a.status)).toEqual(['failed', 'unknown', 'success'])
+  })
+
+  it('02: queued 推送中禁止重建和绕过原任务；模拟重启后自动恢复为 unknown 且保留历史', async () => {
+    await schoolHireSeed()
+    const first = await generateTemporaryPayrollAccounting({ ...request, reportPeriod: '2026-11' })
+    const queued = await setTemporaryPayrollVoucherPush({ outputId: first.outputId, status: 'queued' })
+
+    // 推送中即使文件被删除也不允许重建或用新任务绕过
+    const fs = await vi.importActual<typeof import('node:fs')>('node:fs')
+    fs.unlinkSync(first.salaryFilePath)
+    await expect(generateTemporaryPayrollAccounting({ ...request, reportPeriod: '2026-11' })).rejects.toThrow('正在推送')
+    await expect(setTemporaryPayrollVoucherPush({ outputId: first.outputId, status: 'queued' })).rejects.toThrow('正在推送')
+
+    // 模拟程序重启：queued 恢复为 unknown 待人工核实
+    const recovered = await recoverInterruptedTemporaryPayrollVoucherPushes(state.db as never)
+    expect(recovered).toBe(1)
+    const afterRestart = (await listTemporaryPayrollOutputs()).find(row => row.id === first.outputId)!
+    expect(afterRestart.pushStatus).toBe('unknown')
+    expect(afterRestart.pushError).toContain('程序重启')
+    expect(afterRestart.pushAttempts?.[0]).toMatchObject({ attemptId: queued.attemptId, status: 'unknown', recoveredFromRestart: true })
+
+    // 重启后因文件缺失重建，依然保留 unknown 待核实状态
+    const rebuilt = await generateTemporaryPayrollAccounting({ ...request, reportPeriod: '2026-11' })
+    const latest = (await listTemporaryPayrollOutputs()).find(row => row.id === rebuilt.outputId)!
+    expect(latest.pushStatus).toBe('unknown')
+    expect(latest.pushAttempts?.[0].recoveredFromRestart).toBe(true)
+    await expect(setTemporaryPayrollVoucherPush({ outputId: rebuilt.outputId, status: 'queued' })).rejects.toThrow('待人工核实')
+  })
+
+  it('06: 报表与凭证分别保存与核验 SHA-256，兼容历史输出缺少 salaryFileHash 的情形', async () => {
+    await schoolHireSeed()
+    const first = await generateTemporaryPayrollAccounting({ ...request, reportPeriod: '2026-11' })
+    const savedRow = state.db!.prepare('SELECT voucher_json FROM temporary_payroll_outputs WHERE id=?').get(first.outputId) as { voucher_json: string }
+    const savedMeta = JSON.parse(savedRow.voucher_json)
+    expect(savedMeta.voucherFileHash).toMatch(/^[a-f0-9]{64}$/)
+    expect(savedMeta.fileHash).toBe(savedMeta.voucherFileHash)
+    expect(savedMeta.salaryFileHash).toMatch(/^[a-f0-9]{64}$/)
+
+    // 模拟历史旧输出缺少 salaryFileHash 且曾推送失败：不盲目复用，重建双摘要新套并保留旧件与失败历史
+    const legacyMeta = { accounting: true, numberingVersion: 2, pushStatus: 'failed', lastError: '历史失败说明', fileHash: savedMeta.fileHash }
+    state.db!.prepare('UPDATE temporary_payroll_outputs SET voucher_json=? WHERE id=?').run(JSON.stringify(legacyMeta), first.outputId)
+    const upgraded = await generateTemporaryPayrollAccounting({ ...request, reportPeriod: '2026-11' })
+    expect(upgraded.outputId).not.toBe(first.outputId)
+    expect(existsSync(first.salaryFilePath)).toBe(true)
+    expect(existsSync(first.voucherFilePath)).toBe(true)
+    const upgradedMeta = JSON.parse((state.db!.prepare('SELECT voucher_json FROM temporary_payroll_outputs WHERE id=?').get(upgraded.outputId) as { voucher_json: string }).voucher_json)
+    expect(upgradedMeta.salaryFileHash).toMatch(/^[a-f0-9]{64}$/)
+    expect(upgradedMeta.voucherFileHash).toMatch(/^[a-f0-9]{64}$/)
+    expect(upgradedMeta.pushStatus).toBe('failed')
+    expect(upgradedMeta.lastError).toBe('历史失败说明')
+    expect(upgradedMeta.pushAttempts).toHaveLength(1)
+  })
+
+  it('06: 文件摘要严格在写事务外计算，落库前复核当前工资版本变化则回滚并清理新文件', async () => {
+    await schoolHireSeed()
+    state.readFileSyncInsideTx = 0
+    const first = await generateTemporaryPayrollAccounting({ ...request, reportPeriod: '2026-11' })
+    expect(state.readFileSyncInsideTx).toBe(0)
+
+    // 模拟在落库 BEGIN IMMEDIATE 瞬间，当前工资期间版本已被置为非当前版本
+    const fs = await vi.importActual<typeof import('node:fs')>('node:fs')
+    fs.unlinkSync(first.salaryFilePath)
+    state.onBeginImmediate = () => {
+      state.db!.prepare("UPDATE temporary_payroll_periods SET is_current=0 WHERE year=2026 AND month=10 AND import_version=1").run()
+      state.onBeginImmediate = undefined
+    }
+    await expect(generateTemporaryPayrollAccounting({ ...request, reportPeriod: '2026-11' })).rejects.toThrow('新版本')
+    expect(state.readFileSyncInsideTx).toBe(0)
+    // 仅保留旧输出记录和旧凭证文件，本次新建文件已清理
+    expect(count('temporary_payroll_outputs')).toBe(1)
+    expect(readdirSync(state.root)).toEqual([basename(first.voucherFilePath)])
+  })
 })

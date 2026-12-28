@@ -4,7 +4,7 @@ import { composePayrollReportSheets, type SchoolHireReportBundle } from '../../.
 import type { TemporaryPayrollOutputDeleteRequest, PayrollCombinedExportRequest } from '../../../shared/temporaryPayrollReport'
 import { createOperationBatch, logRecordSnapshots } from '../operationLog'
 import { readExternalWorkbook } from '../readExternalWorkbook'
-import type { TemporaryPayrollAccountingResult, TemporaryPayrollVoucherPushInput, TemporaryPayrollVoucherPushResult } from '../../../shared/temporaryPayrollReport'
+import type { TemporaryPayrollAccountingResult, TemporaryPayrollVoucherPushAttempt, TemporaryPayrollVoucherPushInput, TemporaryPayrollVoucherPushResult, TemporaryPayrollVoucherPushStatus } from '../../../shared/temporaryPayrollReport'
 import type { TemporaryPayrollOutputHistory } from '../../../shared/temporaryPayrollReport'
 import { readTemporaryPayrollUnitContext } from './temporaryPayrollLedgerService'
 import { ensureTemporaryPayrollSchema } from '../../db/temporaryPayrollSchema'
@@ -13,7 +13,7 @@ import { app, BrowserWindow } from 'electron'
 import { existsSync, readFileSync, unlinkSync, closeSync, mkdtempSync, openSync, rmSync, writeFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import * as XLSX from 'xlsx'
-import { all, get, getDatabase, run, runWithLastId } from '../../db/connection'
+import { all, get, getDatabase, run, runWithLastId, type DatabaseConnection } from '../../db/connection'
 import { getUniqueDataOutputPath } from '../../config/paths'
 import { withBusinessOperation, withExclusiveBusinessOperation } from '../businessOperationGate'
 import { safeExcelSheetName } from '../excelIo'
@@ -50,6 +50,130 @@ type Context = {
   report: TemporaryPayrollRenderedReport
 }
 const MAX_HTML_BYTES = 20 * 1024 * 1024
+const RESTART_RECOVERY_ERROR = '上次推送未完成或程序重启，请先核对门户凭证列表'
+
+type AccountingHashes = { voucherFileHash: string; salaryFileHash: string }
+
+function sha256Buffer(data: Buffer): string {
+  return createHash('sha256').update(data).digest('hex')
+}
+
+function sha256File(filePath: string): string {
+  return sha256Buffer(readFileSync(filePath))
+}
+
+function sanitizePushError(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  return trimmed ? trimmed.slice(0, 500) : undefined
+}
+
+function normalizePushStatus(value: unknown): TemporaryPayrollVoucherPushStatus {
+  if (value === 'queued' || value === 'success' || value === 'failed' || value === 'unknown') return value
+  return 'pending'
+}
+
+function normalizePushAttempts(value: unknown): TemporaryPayrollVoucherPushAttempt[] {
+  if (!Array.isArray(value)) return []
+  const result: TemporaryPayrollVoucherPushAttempt[] = []
+  for (const item of value) {
+    if (!item || typeof item !== 'object') continue
+    const record = item as Record<string, unknown>
+    const status = record.status
+    if (status !== 'queued' && status !== 'success' && status !== 'failed' && status !== 'unknown') continue
+    const attemptId = typeof record.attemptId === 'string' && record.attemptId.trim() ? record.attemptId.trim() : ''
+    const startedAt = typeof record.startedAt === 'string' && record.startedAt.trim() ? record.startedAt.trim() : ''
+    const outputId = Number(record.outputId)
+    if (!attemptId || !startedAt || !Number.isSafeInteger(outputId) || outputId < 1) continue
+    const normalized: TemporaryPayrollVoucherPushAttempt = { attemptId, outputId, status, startedAt }
+    if (typeof record.finishedAt === 'string' && record.finishedAt.trim()) normalized.finishedAt = record.finishedAt.trim()
+    const error = sanitizePushError(record.error)
+    if (error) normalized.error = error
+    if (record.confirmedManual === true) normalized.confirmedManual = true
+    if (record.recoveredFromRestart === true) normalized.recoveredFromRestart = true
+    result.push(normalized)
+  }
+  return result
+}
+
+function parseJsonObject(raw: string): Record<string, unknown> {
+  try {
+    const parsed = JSON.parse(raw)
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {}
+  } catch {
+    return {}
+  }
+}
+
+function expectedVoucherHash(meta: Record<string, unknown>): string {
+  if (typeof meta.voucherFileHash === 'string' && meta.voucherFileHash.trim()) return meta.voucherFileHash.trim()
+  if (typeof meta.fileHash === 'string' && meta.fileHash.trim()) return meta.fileHash.trim()
+  return ''
+}
+
+function expectedSalaryHash(meta: Record<string, unknown>): string {
+  if (typeof meta.salaryFileHash === 'string' && meta.salaryFileHash.trim()) return meta.salaryFileHash.trim()
+  return ''
+}
+
+function inheritAccountingPushState(
+  existingRows: Array<{ id: number; report_json: string; voucher_json: string }>,
+  reportPeriod: string
+): {
+  pushStatus: TemporaryPayrollVoucherPushStatus
+  attemptId?: string
+  updatedAt?: string
+  lastError?: string
+  pushAttempts: TemporaryPayrollVoucherPushAttempt[]
+} {
+  const matching = existingRows
+    .map((row) => ({
+      id: row.id,
+      report: parseJsonObject(row.report_json),
+      meta: parseJsonObject(row.voucher_json)
+    }))
+    .filter(({ report, meta }) => {
+      if (meta.accounting !== true) return false
+      const options = report.outputOptions && typeof report.outputOptions === 'object' ? report.outputOptions as Record<string, unknown> : {}
+      return options.reportPeriod === reportPeriod
+    })
+
+  if (matching.some(({ meta }) => normalizePushStatus(meta.pushStatus) === 'queued')) {
+    throw new Error('已有校聘凭证正在推送，请先核实结果')
+  }
+
+  const latest = matching[0]
+  if (!latest) return { pushStatus: 'pending', pushAttempts: [] }
+
+  const latestStatus = normalizePushStatus(latest.meta.pushStatus)
+  if (latestStatus === 'success' && latest.meta.numberingVersion !== 2) {
+    throw new Error('该版本旧校聘凭证已经推送，不能自动更换编号；请先核实外部凭证')
+  }
+
+  const attemptId = typeof latest.meta.attemptId === 'string' && latest.meta.attemptId.trim() ? latest.meta.attemptId.trim() : undefined
+  const updatedAt = typeof latest.meta.updatedAt === 'string' && latest.meta.updatedAt.trim() ? latest.meta.updatedAt.trim() : undefined
+  const lastError = sanitizePushError(latest.meta.lastError)
+  let pushAttempts = normalizePushAttempts(latest.meta.pushAttempts)
+  if (!pushAttempts.length && latestStatus !== 'pending') {
+    const fallbackAt = updatedAt ?? new Date().toISOString()
+    pushAttempts = [{
+      attemptId: attemptId ?? `legacy-${latest.id}`,
+      outputId: latest.id,
+      status: latestStatus,
+      startedAt: fallbackAt,
+      finishedAt: fallbackAt,
+      ...(lastError ? { error: lastError } : {})
+    }]
+  }
+
+  return {
+    pushStatus: latestStatus,
+    attemptId,
+    updatedAt,
+    lastError: latestStatus === 'failed' || latestStatus === 'unknown' ? lastError : undefined,
+    pushAttempts
+  }
+}
 
 function normalizeRequest(input: TemporaryPayrollReportRequest, excel = false): Request {
   if (!input || typeof input !== 'object' || typeof input.period !== 'string' ||
@@ -201,19 +325,46 @@ export async function printTemporaryPayrollReport(input: TemporaryPayrollReportR
   })
 }
 
-async function recordOutput(context: Context, format: Format, filePath?: string, salaryFilePath?: string, previousPushStatus?: string): Promise<number> {
+async function recordOutput(
+  context: Context,
+  format: Format,
+  filePath?: string,
+  salaryFilePath?: string,
+  accountingHashes?: AccountingHashes
+): Promise<number> {
   const database = await getDatabase()
   await run(database, 'BEGIN IMMEDIATE')
   try {
     const period = await resolveTemporaryPayrollLedgerPeriod(context.request.period, context.request.version)
     if (period.id !== context.periodId) throw new Error('临时工资所属版本发生变化，输出未保存')
     assertCurrent(context.request, period.isCurrent)
+    let voucherJson = '{}'
+    if (salaryFilePath && filePath && accountingHashes) {
+      const existingRows = await all<{ id: number; report_json: string; voucher_json: string }>(
+        database,
+        'SELECT id,report_json,voucher_json FROM temporary_payroll_outputs WHERE period_id=? ORDER BY generated_at DESC,id DESC',
+        [period.id]
+      )
+      const inherited = inheritAccountingPushState(existingRows, context.request.reportPeriod!)
+      voucherJson = JSON.stringify({
+        accounting: true,
+        numberingVersion: 2,
+        pushStatus: inherited.pushStatus,
+        ...(inherited.attemptId ? { attemptId: inherited.attemptId } : {}),
+        ...(inherited.updatedAt ? { updatedAt: inherited.updatedAt } : {}),
+        ...(inherited.lastError ? { lastError: inherited.lastError } : {}),
+        ...(inherited.pushAttempts.length ? { pushAttempts: inherited.pushAttempts } : {}),
+        fileHash: accountingHashes.voucherFileHash,
+        voucherFileHash: accountingHashes.voucherFileHash,
+        salaryFileHash: accountingHashes.salaryFileHash
+      })
+    }
     const inserted = await runWithLastId(database,
       `INSERT INTO temporary_payroll_outputs (period_id,kind,outdated,report_json,voucher_json,output_file_name)
        VALUES (?,?,?,?,?,?)`,
       [period.id, `ledger-${format}`, period.isCurrent ? 0 : 1,
         JSON.stringify({ ...context.snapshot, outputOptions: { format, ...(context.request.reportPeriod ? { reportPeriod: context.request.reportPeriod } : {}), ...(context.request.document === 'ledger' ? {} : { document: context.request.document }), includeEmployer: context.request.includeEmployer } }),
-        salaryFilePath && filePath ? JSON.stringify({ accounting: true, numberingVersion: 2, pushStatus: previousPushStatus === 'success' ? 'success' : 'pending', fileHash: createHash('sha256').update(readFileSync(filePath)).digest('hex') }) : '{}', filePath ? basename(filePath) : ''])
+        voucherJson, filePath ? basename(filePath) : ''])
     if (filePath) await run(database,
       'INSERT INTO temporary_payroll_local_files (period_id,role,absolute_path) VALUES (?,?,?)',
       [period.id, `output:${inserted.lastId}`, filePath])
@@ -305,16 +456,22 @@ export async function listTemporaryPayrollOutputs(): Promise<TemporaryPayrollOut
     const period = `${row.year}-${String(row.month).padStart(2, '0')}`
     const data = JSON.parse(row.report_json)
     const options = data.outputOptions ?? {}
-    const accounting = JSON.parse(row.voucher_json)
+    const accounting = parseJsonObject(row.voucher_json)
     const figures = accounting.accounting === true ? schoolHireSalaryFigures(parseTemporaryPayrollReportSnapshot(row.report_json, period, row.import_version)) : undefined
     const document = options.document ?? 'ledger'
     if (!['ledger', 'salary-package', 'salary-sheet', 'salary-voucher'].includes(document)) throw new Error('校聘历史报表类型无效')
     const next = new Date(Date.UTC(row.year, row.month, 1)).toISOString().slice(0, 7)
+    const pushAttempts = accounting.accounting === true ? normalizePushAttempts(accounting.pushAttempts) : []
+    const pushError = accounting.accounting === true ? sanitizePushError(accounting.lastError) : undefined
     return { id: row.id, monthClosed: row.status === 'archived', period, reportPeriod: options.reportPeriod ?? (document === 'ledger' ? period : next),
       version: row.import_version, document, format: row.kind.replace(/^ledger-/, ''), generatedAt: row.generated_at,
       outdated: Boolean(row.outdated), fileName: row.output_file_name, filePath: row.absolute_path && existsSync(row.absolute_path) ? row.absolute_path : '',
       salaryFilePath: row.salary_path && existsSync(row.salary_path) ? row.salary_path : '',
-      hasAccountingVoucher: accounting.accounting === true, pushStatus: accounting.pushStatus, peopleCount: figures?.rows.length, grossPay: figures?.grossTotal, personalDeduction: figures?.personalDeductionTotal, netPay: figures?.totals.netPay }
+      hasAccountingVoucher: accounting.accounting === true,
+      pushStatus: accounting.accounting === true ? normalizePushStatus(accounting.pushStatus) : undefined,
+      ...(pushError ? { pushError } : {}),
+      ...(pushAttempts.length ? { pushAttempts } : {}),
+      peopleCount: figures?.rows.length, grossPay: figures?.grossTotal, personalDeduction: figures?.personalDeductionTotal, netPay: figures?.totals.netPay }
   })
   })
 }
@@ -353,15 +510,16 @@ export async function getTemporaryPayrollOutputBundle(outputId: number): Promise
     if (!item?.hasAccountingVoucher) throw new Error('本校聘记录尚未生成完整记账凭证')
     const row = await get<{ report_json: string; voucher_json: string }>(await getDatabase(), 'SELECT report_json,voucher_json FROM temporary_payroll_outputs WHERE id=?', [outputId])
     if (!row) throw new Error('校聘记录已变化')
-    const meta = JSON.parse(row.voucher_json)
+    const meta = parseJsonObject(row.voucher_json)
+    const voucherHash = expectedVoucherHash(meta)
     if (meta.numberingVersion !== 2) throw new Error('校聘凭证仍为旧编号，请重新生成后合并；原文件保留')
-    if (!item.filePath || !existsSync(item.filePath) || createHash('sha256').update(readFileSync(item.filePath)).digest('hex') !== meta.fileHash) throw new Error('校聘记账凭证缺失或已变化，请核实后重新生成')
+    if (!item.filePath || !existsSync(item.filePath) || !voucherHash || sha256File(item.filePath) !== voucherHash) throw new Error('校聘记账凭证缺失或已变化，请核实后重新生成')
     const book = await readExternalWorkbook(item.filePath)
     if (!book.Sheets['凭证']) throw new Error('校聘记账凭证缺少标准工作表')
     const rows = XLSX.utils.sheet_to_json<Array<string | number>>(book.Sheets['凭证'], { header: 1, defval: '', raw: true })
     const columns = rows.shift()?.map(String)
     if (!columns || columns[2] !== '凭证号' || !rows.length || rows.some(entry => String(entry[2]) !== '2')) throw new Error('校聘凭证编号或结构不符，请重新生成')
-    if (createHash('sha256').update(readFileSync(item.filePath)).digest('hex') !== meta.fileHash) throw new Error('读取时校聘凭证文件发生变化')
+    if (sha256File(item.filePath) !== voucherHash) throw new Error('读取时校聘凭证文件发生变化')
     const snapshot = parseTemporaryPayrollReportSnapshot(row.report_json, item.period, item.version)
     const unit = await readTemporaryPayrollUnitContext()
     return { outputId, period: item.period, reportPeriod: item.reportPeriod, version: item.version,
@@ -406,14 +564,34 @@ export async function generateTemporaryPayrollAccounting(input: TemporaryPayroll
     const reportPeriod = context.request.reportPeriod!
     context.request.reportPeriod = reportPeriod
     const accounting = buildSchoolHireAccountingVoucher(context.snapshot, reportPeriod)
-    const existing = (await listTemporaryPayrollOutputs()).find(row => row.period === input.period && row.version === input.version && row.reportPeriod === reportPeriod && !row.outdated && row.hasAccountingVoucher)
+    const matchingOutputs = (await listTemporaryPayrollOutputs()).filter(
+      row => row.period === input.period && row.version === input.version && row.reportPeriod === reportPeriod && !row.outdated && row.hasAccountingVoucher
+    )
+    if (matchingOutputs.some(row => row.pushStatus === 'queued')) {
+      throw new Error('已有校聘凭证正在推送，请先核实结果')
+    }
+    const existing = matchingOutputs[0]
     if (existing) {
       const saved = await get<{ voucher_json: string }>(await getDatabase(), 'SELECT voucher_json FROM temporary_payroll_outputs WHERE id=?', [existing.id])
-      if (saved && JSON.parse(saved.voucher_json).numberingVersion === 2 && existing.filePath && existing.salaryFilePath && existsSync(existing.filePath) && existsSync(existing.salaryFilePath) && createHash('sha256').update(readFileSync(existing.filePath)).digest('hex') === JSON.parse(saved.voucher_json).fileHash) {
-        return { outputId: existing.id, voucherFilePath: existing.filePath, salaryFilePath: existing.salaryFilePath! }
+      const meta = saved ? parseJsonObject(saved.voucher_json) : {}
+      const savedPushStatus = normalizePushStatus(meta.pushStatus)
+      if (savedPushStatus === 'queued') throw new Error('已有校聘凭证正在推送，请先核实结果')
+      if (savedPushStatus === 'success' && meta.numberingVersion !== 2) throw new Error('该版本旧校聘凭证已经推送，不能自动更换编号；请先核实外部凭证')
+      const voucherHash = expectedVoucherHash(meta)
+      const salaryHash = expectedSalaryHash(meta)
+      if (
+        meta.numberingVersion === 2 &&
+        voucherHash &&
+        salaryHash &&
+        existing.filePath &&
+        existing.salaryFilePath &&
+        existsSync(existing.filePath) &&
+        existsSync(existing.salaryFilePath) &&
+        sha256File(existing.filePath) === voucherHash &&
+        sha256File(existing.salaryFilePath) === salaryHash
+      ) {
+        return { outputId: existing.id, voucherFilePath: existing.filePath, salaryFilePath: existing.salaryFilePath }
       }
-      if (existing.pushStatus === 'queued') throw new Error('已有校聘凭证正在推送，请先核实结果')
-      if (existing.pushStatus === 'success' && (!saved || JSON.parse(saved.voucher_json).numberingVersion !== 2)) throw new Error('该版本旧校聘凭证已经推送，不能自动更换编号；请先核实外部凭证')
     }
     const stamp = new Date().toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15)
     const stem = `报账${reportPeriod.replace('-', '')}_工资${input.period.replace('-', '')}_v${input.version}_${stamp}`
@@ -442,7 +620,12 @@ export async function generateTemporaryPayrollAccounting(input: TemporaryPayroll
     try {
       save(salaryFilePath, context.report.sheets)
       save(voucherFilePath, [accounting], true)
-      const outputId = await recordOutput(context, 'excel', voucherFilePath, salaryFilePath, existing?.pushStatus)
+      // 在数据库写事务外分别计算报表与凭证 SHA-256，避免持有 SQLite 写锁期间执行磁盘读。
+      const accountingHashes: AccountingHashes = {
+        salaryFileHash: sha256File(salaryFilePath),
+        voucherFileHash: sha256File(voucherFilePath)
+      }
+      const outputId = await recordOutput(context, 'excel', voucherFilePath, salaryFilePath, accountingHashes)
       return { outputId, salaryFilePath, voucherFilePath }
     } catch (error) {
       const cleanup: unknown[] = []
@@ -451,6 +634,71 @@ export async function generateTemporaryPayrollAccounting(input: TemporaryPayroll
       throw error
     }
   })
+}
+
+/** 进程重启后，将遗留的推送中（queued）校聘凭证恢复为待核实（unknown），避免永久卡死且防止未经核实重推。 */
+export async function recoverInterruptedTemporaryPayrollVoucherPushes(database?: DatabaseConnection): Promise<number> {
+  const db = database ?? await getDatabase()
+  const table = await get<{ name: string }>(
+    db,
+    "SELECT name FROM sqlite_master WHERE type='table' AND name='temporary_payroll_outputs'"
+  )
+  if (!table) return 0
+  const candidates = await all<{ id: number; voucher_json: string }>(
+    db,
+    "SELECT id,voucher_json FROM temporary_payroll_outputs WHERE voucher_json LIKE '%queued%'"
+  )
+  const toRecover: Array<{ id: number; meta: Record<string, unknown> }> = []
+  for (const row of candidates) {
+    const meta = parseJsonObject(row.voucher_json)
+    if (meta.accounting === true && normalizePushStatus(meta.pushStatus) === 'queued') {
+      toRecover.push({ id: row.id, meta })
+    }
+  }
+  if (!toRecover.length) return 0
+  const now = new Date().toISOString()
+  await run(db, 'BEGIN IMMEDIATE')
+  try {
+    let recovered = 0
+    for (const item of toRecover) {
+      const current = await get<{ voucher_json: string }>(db, 'SELECT voucher_json FROM temporary_payroll_outputs WHERE id=?', [item.id])
+      if (!current) continue
+      const meta = parseJsonObject(current.voucher_json)
+      if (meta.accounting !== true || normalizePushStatus(meta.pushStatus) !== 'queued') continue
+      const attempts = normalizePushAttempts(meta.pushAttempts)
+      const activeAttemptId = typeof meta.attemptId === 'string' && meta.attemptId.trim() ? meta.attemptId.trim() : `restart-${item.id}`
+      const matchingAttempt = attempts.find((entry) => entry.attemptId === activeAttemptId)
+      if (matchingAttempt) {
+        matchingAttempt.status = 'unknown'
+        matchingAttempt.finishedAt = now
+        matchingAttempt.error = RESTART_RECOVERY_ERROR
+        matchingAttempt.recoveredFromRestart = true
+      } else {
+        attempts.push({
+          attemptId: activeAttemptId,
+          outputId: item.id,
+          status: 'unknown',
+          startedAt: typeof meta.updatedAt === 'string' && meta.updatedAt.trim() ? meta.updatedAt.trim() : now,
+          finishedAt: now,
+          error: RESTART_RECOVERY_ERROR,
+          recoveredFromRestart: true
+        })
+      }
+      meta.pushStatus = 'unknown'
+      meta.updatedAt = now
+      meta.lastError = RESTART_RECOVERY_ERROR
+      meta.pushAttempts = attempts
+      await run(db, 'UPDATE temporary_payroll_outputs SET voucher_json=? WHERE id=?', [JSON.stringify(meta), item.id])
+      recovered += 1
+    }
+    await run(db, 'COMMIT')
+    return recovered
+  } catch (error) {
+    try { await run(db, 'ROLLBACK') } catch (rollbackError) {
+      throw new AggregateError([error, rollbackError], '恢复中断的校聘凭证推送状态及回滚失败')
+    }
+    throw error
+  }
 }
 
 /** 使用独立输出ID和尝试ID回写，不借用正式工资runId。 */
@@ -463,30 +711,77 @@ export async function setTemporaryPayrollVoucherPush(input: TemporaryPayrollVouc
     const row = await get<{ period_id: number; year: number; month: number; import_version: number; is_current: number; outdated: number; voucher_json: string; report_json: string }>(db,
       'SELECT o.*,p.year,p.month,p.import_version,p.is_current FROM temporary_payroll_outputs o JOIN temporary_payroll_periods p ON p.id=o.period_id WHERE o.id=? AND p.unit_key=?', [input.outputId, unit.unitKey])
     if (!row) throw new Error('校聘凭证不存在或不属于当前单位')
-    const meta = JSON.parse(row.voucher_json)
+    const meta = parseJsonObject(row.voucher_json)
     if (meta.accounting !== true) throw new Error('该输出不是可推送的记账凭证')
+    const currentStatus = normalizePushStatus(meta.pushStatus)
+    const attempts = normalizePushAttempts(meta.pushAttempts)
     const local = await get<{ absolute_path: string }>(db, 'SELECT absolute_path FROM temporary_payroll_local_files WHERE period_id=? AND role=? ORDER BY id DESC LIMIT 1', [row.period_id, `output:${input.outputId}`])
     let fileBase64: string | undefined
     let fileSize: number | undefined
+    const now = new Date().toISOString()
+    const errorMessage = sanitizePushError(input.error)
     if (input.status === 'queued') {
       if (!row.is_current || row.outdated) throw new Error('校聘凭证已过期，请重新生成')
-      if (meta.pushStatus === 'queued' && input.attemptId !== meta.attemptId) throw new Error('该校聘凭证正在推送，请先核实已有任务')
-      if (meta.pushStatus === 'success' && input.confirmRepeat !== true) throw new Error('该校聘凭证已推送，须明确确认后才能重复推送')
-      if (meta.pushStatus === 'unknown' && input.confirmRepeat !== true) throw new Error('该校聘凭证上次推送结果待人工核实，请先核对门户后再明确确认重推')
+      if (currentStatus === 'queued' && input.attemptId !== meta.attemptId) throw new Error('该校聘凭证正在推送，请先核实已有任务')
+      if (currentStatus === 'success' && input.confirmRepeat !== true) throw new Error('该校聘凭证已推送，须明确确认后才能重复推送')
+      if (currentStatus === 'unknown' && input.confirmRepeat !== true) throw new Error('该校聘凭证上次推送结果待人工核实，请先核对门户后再明确确认重推')
       if (!local || !existsSync(local.absolute_path)) throw new Error('本机没有校聘凭证文件，请重新生成')
+      const voucherHash = expectedVoucherHash(meta)
       const contents = readFileSync(local.absolute_path)
-      if (createHash('sha256').update(contents).digest('hex') !== meta.fileHash) throw new Error('校聘凭证文件内容已变化，请重新生成')
+      if (!voucherHash || sha256Buffer(contents) !== voucherHash) throw new Error('校聘凭证文件内容已变化，请重新生成')
       fileBase64 = contents.toString('base64'); fileSize = contents.length
-      if (meta.pushStatus !== 'queued') meta.attemptId = randomUUID()
-    } else if (meta.pushStatus === 'unknown' && input.status === 'success' && input.confirmRepeat === true) {
+      if (currentStatus !== 'queued') {
+        const nextAttemptId = randomUUID()
+        meta.attemptId = nextAttemptId
+        attempts.push({ attemptId: nextAttemptId, outputId: input.outputId, status: 'queued', startedAt: now })
+        delete meta.lastError
+      }
+    } else if (currentStatus === 'unknown' && input.status === 'success' && input.confirmRepeat === true) {
       // 人工到门户核实已生成后直接确认成功，不再重推。
+      const confirmAttemptId = typeof meta.attemptId === 'string' && meta.attemptId.trim() ? meta.attemptId.trim() : randomUUID()
+      meta.attemptId = confirmAttemptId
+      attempts.push({
+        attemptId: confirmAttemptId,
+        outputId: input.outputId,
+        status: 'success',
+        startedAt: now,
+        finishedAt: now,
+        confirmedManual: true
+      })
+      delete meta.lastError
     } else {
       if (!input.attemptId || input.attemptId !== meta.attemptId) throw new Error('校聘凭证推送尝试已变化，不能覆盖状态')
-      if (meta.pushStatus === 'success' && (input.status === 'failed' || input.status === 'unknown')) return { attemptId: meta.attemptId, filePath: local?.absolute_path ?? '', unitName: unit.unitName, unitImportCode: unit.unitCode }
-      if (meta.pushStatus !== 'queued') throw new Error('该校聘凭证没有待回写推送')
+      if (currentStatus === 'success' && (input.status === 'failed' || input.status === 'unknown')) {
+        return { attemptId: String(meta.attemptId ?? ''), filePath: local?.absolute_path ?? '', unitName: unit.unitName, unitImportCode: unit.unitCode }
+      }
+      if (currentStatus !== 'queued') throw new Error('该校聘凭证没有待回写推送')
+      const resolvedError = input.status === 'failed'
+        ? (errorMessage ?? '校聘凭证推送失败')
+        : input.status === 'unknown'
+          ? (errorMessage ?? '校聘凭证推送结果待人工核实')
+          : undefined
+      const activeAttempt = [...attempts].reverse().find((entry) => entry.attemptId === input.attemptId)
+      if (activeAttempt) {
+        activeAttempt.status = input.status
+        activeAttempt.finishedAt = now
+        if (resolvedError) activeAttempt.error = resolvedError
+      } else {
+        attempts.push({
+          attemptId: input.attemptId,
+          outputId: input.outputId,
+          status: input.status,
+          startedAt: typeof meta.updatedAt === 'string' && meta.updatedAt.trim() ? meta.updatedAt.trim() : now,
+          finishedAt: now,
+          ...(resolvedError ? { error: resolvedError } : {})
+        })
+      }
+      if (resolvedError) meta.lastError = resolvedError
+      else delete meta.lastError
     }
-    meta.pushStatus = input.status; meta.updatedAt = new Date().toISOString()
+    meta.pushStatus = input.status
+    meta.updatedAt = now
+    if (attempts.length) meta.pushAttempts = attempts
     await run(db, 'UPDATE temporary_payroll_outputs SET voucher_json=? WHERE id=?', [JSON.stringify(meta), input.outputId])
-    return { attemptId: meta.attemptId, filePath: local?.absolute_path ?? '', unitName: unit.unitName, unitImportCode: unit.unitCode, fileBase64, fileSize }
+    return { attemptId: String(meta.attemptId ?? ''), filePath: local?.absolute_path ?? '', unitName: unit.unitName, unitImportCode: unit.unitCode, fileBase64, fileSize }
   })
 }

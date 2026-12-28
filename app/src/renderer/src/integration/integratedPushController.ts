@@ -440,6 +440,7 @@ export async function pushSchoolHireVoucher(output: import('@shared/temporaryPay
   if (schoolHirePreparing || queueHandoffPending || pushInProgress.value || pendingPushQueue.value.length || pendingPushAutomation.value) throw new Error('已有推送任务，请等待完成')
   if (output.outdated) throw new Error('该校聘凭证已过期，请重新生成')
   if (!output.hasAccountingVoucher) throw new Error('尚未生成校聘记账凭证')
+  if (output.pushStatus === 'queued') throw new Error('该校聘凭证正在推送，请先核实已有任务，不能绕过原任务')
   schoolHirePreparing = true
   try {
     let confirmRepeat = output.pushStatus === 'success'
@@ -472,7 +473,8 @@ export async function pushSchoolHireVoucher(output: import('@shared/temporaryPay
         confirmRepeat = true
       }
     } else {
-      await ElMessageBox.confirm(output.pushStatus === 'success' ? '此校聘凭证已成功推送。确认仍要重复推送吗？' : output.pushStatus === 'failed' ? '上次校聘凭证未确认成功，请先核对门户中是否已入账，避免重复。确认推送吗？' : `推送${output.period.replace('-', '')}校聘工资第${output.version}版记账凭证？`, '推送校聘凭证', { type: 'warning', confirmButtonText: '确认推送', cancelButtonText: '取消' })
+      const failDetail = output.pushStatus === 'failed' && output.pushError ? `（上次失败：${output.pushError}）` : ''
+      await ElMessageBox.confirm(output.pushStatus === 'success' ? '此校聘凭证已成功推送。确认仍要重复推送吗？' : output.pushStatus === 'failed' ? `上次校聘凭证推送失败${failDetail}，请先核对门户中是否已入账，避免重复。确认重新推送吗？` : `推送${output.period.replace('-', '')}校聘工资第${output.version}版记账凭证？`, '推送校聘凭证', { type: 'warning', confirmButtonText: '确认推送', cancelButtonText: '取消' })
     }
     const prepared = await window.salaryApi.setTemporaryPayrollVoucherPush({ outputId: output.id, status: 'queued', confirmRepeat })
     try {
@@ -485,7 +487,12 @@ export async function pushSchoolHireVoucher(output: import('@shared/temporaryPay
         schoolHireOutputId: output.id, schoolHireAttemptId: prepared.attemptId }], [`校聘凭证 ${(prepared.fileSize / 1024).toFixed(1)} KB`], '校聘凭证推送')
       if (!accepted) throw new Error('校聘凭证没有加入推送队列，请重试')
     } catch (error) {
-      await window.salaryApi.setTemporaryPayrollVoucherPush({ outputId: output.id, status: 'failed', attemptId: prepared.attemptId })
+      await window.salaryApi.setTemporaryPayrollVoucherPush({
+        outputId: output.id,
+        status: 'failed',
+        attemptId: prepared.attemptId,
+        error: error instanceof Error ? error.message : String(error)
+      })
       throw error
     }
   } finally { schoolHirePreparing = false }

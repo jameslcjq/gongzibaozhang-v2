@@ -41,6 +41,7 @@ import {
 import { applyAnnualTownshipYearIncreaseIfNeeded } from './services/township-allowance/townshipAllowance'
 import { appendMainLog, installMainProcessLogging } from './services/mainLog'
 import { offerEmergencyRestore, runDailyAutoBackup, runScheduledRestoreAtStartup } from './services/backup'
+import { recoverInterruptedTemporaryPayrollVoucherPushes } from './services/temporary-payroll/temporaryPayrollOutputService'
 import { readRestoreMaintenanceRequired } from './services/restoreMarker'
 import { ensureSyncTableRegistry } from './services/sync/syncRegistryStore'
 import { ensureSyncSchema } from './services/sync/syncSchema'
@@ -592,6 +593,14 @@ app.whenReady().then(async () => {
     await offerEmergencyRestore(`工资数据库无法打开：${error instanceof Error ? error.message : String(error)}`)
     app.quit()
     return
+  }
+  try {
+    const recoveredCount = await recoverInterruptedTemporaryPayrollVoucherPushes(await dbReady)
+    if (recoveredCount > 0) {
+      appendMainLog('warn', 'startup', `已将 ${recoveredCount} 条中断的校聘凭证推送恢复为待核实（unknown）`)
+    }
+  } catch (error) {
+    appendMainLog('warn', 'startup', '恢复中断的校聘凭证推送状态失败', error)
   }
   // 每日自动备份（保留最近 14 份），失败只记日志不打扰启动
   runDailyAutoBackup().catch((error) => {

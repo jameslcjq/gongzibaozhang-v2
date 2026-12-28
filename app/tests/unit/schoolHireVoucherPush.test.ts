@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs'
 import { transformSync } from 'esbuild'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import type { TemporaryPayrollOutputHistory } from '../../src/shared/temporaryPayrollReport'
-vi.mock('element-plus', () => ({ ElMessage: { info: vi.fn(), warning: vi.fn() }, ElMessageBox: { confirm: vi.fn() } }))
+vi.mock('element-plus', () => ({ ElMessage: { info: vi.fn(), warning: vi.fn(), success: vi.fn() }, ElMessageBox: { confirm: vi.fn() } }))
 import { ElMessageBox } from 'element-plus'
 import { pushSchoolHireVoucher } from '../../src/renderer/src/integration/integratedPushController'
 import { pendingPushQueue, pendingPushAutomation, pushInProgress, setSwitchToIntegration } from '../../src/renderer/src/integration/insurancePushQueue'
@@ -46,4 +46,24 @@ it('校聘结果回写只命中独立输出，不改正式工资的状态；开�
   expect(formal).not.toHaveBeenCalled()
   setStatus.mockRejectedValueOnce(new Error('已过期'))
   await expect(mark(step, 'queued')).rejects.toThrow('已过期')
+  setStatus.mockResolvedValueOnce({})
+  await mark(step, 'failed', '门户返回借贷不平')
+  expect(setStatus).toHaveBeenCalledWith({ outputId: 8, attemptId: 'attempt', status: 'failed', error: '门户返回借贷不平' })
+})
+it('推送中(queued)前端直接拦停，不得绕过原任务；待核实(unknown)支持人工确认成功或二次确认重推', async () => {
+  await expect(pushSchoolHireVoucher({ ...output, pushStatus: 'queued' })).rejects.toThrow('正在推送')
+  expect(setStatus).not.toHaveBeenCalled()
+
+  // unknown -> 门户已生成，直接登记 success，不入队
+  vi.mocked(ElMessageBox.confirm).mockResolvedValueOnce('confirm')
+  await pushSchoolHireVoucher({ ...output, pushStatus: 'unknown' })
+  expect(setStatus).toHaveBeenCalledWith({ outputId: 8, status: 'success', confirmRepeat: true })
+  expect(pendingPushQueue.value).toHaveLength(0)
+
+  // unknown -> 门户未生成 + 二次确认重推，携带 confirmRepeat: true 入队
+  vi.mocked(ElMessageBox.confirm)
+    .mockRejectedValueOnce('cancel')
+    .mockResolvedValueOnce('confirm')
+  await pushSchoolHireVoucher({ ...output, pushStatus: 'unknown' })
+  expect(setStatus).toHaveBeenLastCalledWith({ outputId: 8, status: 'queued', confirmRepeat: true })
 })
