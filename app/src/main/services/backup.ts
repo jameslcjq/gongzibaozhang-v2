@@ -2,7 +2,7 @@ import { guardArchiveRestore } from './archiveRestoreGuard'
 import { assertDevelopmentFilePath, assertDevelopmentExternalAction } from '../config/developmentIsolation'
 import { app, dialog } from 'electron'
 import { createHash } from 'node:crypto'
-import { createWriteStream, existsSync, mkdirSync, readdirSync, statSync } from 'node:fs'
+import { closeSync, createWriteStream, existsSync, mkdirSync, openSync, readSync, readdirSync, statSync } from 'node:fs'
 import {
   copyFile,
   cp,
@@ -102,6 +102,104 @@ export function getBackupFolder(): string {
   return folder
 }
 
+const SQLITE_HEADER_MAGIC = Buffer.from('SQLite format 3\0', 'ascii')
+const ISO_STAMP_PATTERN = '\\d{4}-\\d{2}-\\d{2}T\\d{2}-\\d{2}-\\d{2}-\\d{3}Z'
+
+function escapeRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+export function isManagedSingleDbBackupFileName(fileName: string, instanceId = payrollInstance.id): boolean {
+  const safeId = escapeRegex(String(instanceId || 'default').trim() || 'default')
+  const instancePattern = new RegExp(`^salary-system-${safeId}-${ISO_STAMP_PATTERN}\\.sqlite$`)
+  if (instancePattern.test(fileName)) return true
+  // 兼容旧版未带实例标识的本目录单库备份；带其他实例标识的文件名不会被此规则命中。
+  const legacyPattern = new RegExp(`^salary-system-${ISO_STAMP_PATTERN}\\.sqlite$`)
+  return legacyPattern.test(fileName)
+}
+
+function hasSqliteMagicHeader(filePath: string): boolean {
+  let fd: number | undefined
+  try {
+    const fileStat = statSync(filePath)
+    if (!fileStat.isFile() || fileStat.size < 100) return false
+    const header = Buffer.alloc(SQLITE_HEADER_MAGIC.length)
+    fd = openSync(filePath, 'r')
+    const bytesRead = readSync(fd, header, 0, header.length, 0)
+    return bytesRead === header.length && header.equals(SQLITE_HEADER_MAGIC)
+  } catch {
+    return false
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd) } catch { /* ignore */ }
+    }
+  }
+}
+
+function readSqliteTableNamesReadOnly(filePath: string): Set<string> | null {
+  try {
+    const req = createRequire(import.meta.url)
+    try {
+      const BetterSqlite = req('better-sqlite3') as new (
+        path: string,
+        opts: { readonly: boolean; fileMustExist: boolean }
+      ) => { prepare: (sql: string) => { all: () => Array<{ name: string }> }; close: () => void }
+      const db = new BetterSqlite(filePath, { readonly: true, fileMustExist: true })
+      try {
+        return new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map((r) => String(r.name)))
+      } finally {
+        db.close()
+      }
+    } catch {
+      const { DatabaseSync } = req('node:sqlite') as {
+        DatabaseSync: new (path: string, opts: { readOnly: boolean }) => {
+          prepare: (sql: string) => { all: () => Array<{ name: string }> }
+          close: () => void
+        }
+      }
+      const db = new DatabaseSync(filePath, { readOnly: true })
+      try {
+        return new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map((r) => String(r.name)))
+      } finally {
+        db.close()
+      }
+    }
+  } catch {
+    return null
+  }
+}
+
+function isConfirmedAppInstanceSingleDbBackup(filePath: string, fileName: string, instanceId = payrollInstance.id): boolean {
+  if (!isManagedSingleDbBackupFileName(fileName, instanceId)) return false
+  if (!hasSqliteMagicHeader(filePath)) return false
+  const tables = readSqliteTableNamesReadOnly(filePath)
+  if (!tables) return false
+  return tables.has('app_settings')
+}
+
+/** 仅列出能确认属于本程序、本实例的单库备份（供每日 24 小时判断与 14 份轮换使用）。 */
+export function listManagedSingleDbBackups(instanceId = payrollInstance.id): BackupSummary[] {
+  const folder = getBackupFolder()
+  if (!existsSync(folder)) return []
+
+  return readdirSync(folder)
+    .filter((name) => {
+      const filePath = join(folder, name)
+      return isConfirmedAppInstanceSingleDbBackup(filePath, name, instanceId)
+    })
+    .map((name) => {
+      const filePath = join(folder, name)
+      const stat = statSync(filePath)
+      return {
+        fileName: name,
+        filePath,
+        sizeBytes: stat.size,
+        createdAt: stat.mtime.toISOString()
+      }
+    })
+    .sort((left, right) => right.createdAt.localeCompare(left.createdAt))
+}
+
 export function listBackups(): BackupSummary[] {
   const folder = getBackupFolder()
   if (!existsSync(folder)) return []
@@ -143,7 +241,8 @@ export function listFullBackups(): BackupSummary[] {
 export async function createBackup(): Promise<BackupSummary> {
   const folder = getBackupFolder()
   const stamp = buildTimestamp()
-  const fileName = `salary-system-${stamp}.sqlite`
+  const instanceId = String(payrollInstance.id || 'default').trim() || 'default'
+  const fileName = `salary-system-${instanceId}-${stamp}.sqlite`
   const filePath = join(folder, fileName)
   await withDatabaseSnapshot((snapshotPath) => copyFile(snapshotPath, filePath))
   const fileStat = await stat(filePath)
@@ -156,10 +255,10 @@ export async function createBackup(): Promise<BackupSummary> {
   }
 }
 
-// 每日自动备份（R-10）：启动时检查，最近 24 小时内没有备份就自动建一份；
-// 并把数据库备份裁剪到最近 keep 份（手动备份与自动备份同等对待，只按时间排序）。
+// 每日自动备份（R-10）：启动时检查，最近 24 小时内没有能确认属于本程序、本实例的单库备份就自动建一份；
+// 并仅对本程序、本实例的单库备份裁剪到最近 keep 份；无关 .sqlite 与 .ljgzbackup 全量包绝不进入清理名单。
 export async function runDailyAutoBackup(keep = 14): Promise<BackupSummary | null> {
-  const backups = listBackups()
+  const backups = listManagedSingleDbBackups()
   const newest = backups[0]
   const dayMs = 24 * 60 * 60 * 1000
   let created: BackupSummary | null = null
@@ -167,7 +266,7 @@ export async function runDailyAutoBackup(keep = 14): Promise<BackupSummary | nul
     created = await createBackup()
     console.info(`每日自动备份完成：${created.fileName}`)
   }
-  const afterList = listBackups()
+  const afterList = listManagedSingleDbBackups()
   for (const extra of afterList.slice(keep)) {
     try {
       await rm(extra.filePath, { force: true })

@@ -109,7 +109,10 @@ export async function moveArchiveFile(
   assertDevelopmentFilePath(targetDir)
   if (completedTargetPath) assertDevelopmentFilePath(completedTargetPath)
   if (!existsSync(sourcePath)) {
-    return completedTargetPath && existsSync(completedTargetPath) ? completedTargetPath : null
+    if (completedTargetPath && existsSync(completedTargetPath)) {
+      return completedTargetPath
+    }
+    throw new Error(`月结归档缺件：「${label}」文件缺失（${sourcePath}），请补齐或重新生成报表后再月结`)
   }
   mkdirSync(developmentCheckedPath(targetDir), { recursive: true })
   const targetPath = uniqueArchivePath(

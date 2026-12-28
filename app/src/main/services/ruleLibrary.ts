@@ -1,6 +1,7 @@
 import { assertDevelopmentFilePath } from '../config/developmentIsolation'
 import { dialog } from 'electron'
 import { readFile, writeFile } from 'node:fs/promises'
+import { getDatabase, run } from '../db/connection'
 import {
   createDefaultUnifiedRuleLibrary,
   isUnifiedRuleLibraryInput,
@@ -10,12 +11,12 @@ import {
   type UnifiedRuleLibraryFileResult
 } from '../../shared/ruleLibrary'
 import {
-  readVoucherCheckRuleLibrary,
-  writeVoucherCheckRuleLibrary
+  persistVoucherCheckRuleLibraryInTx,
+  readVoucherCheckRuleLibrary
 } from './voucherCheckRules'
 import {
-  readAutoVoucherGenerateRuleLibrary,
-  writeAutoVoucherGenerateRuleLibrary
+  persistAutoVoucherGenerateRuleLibraryInTx,
+  readAutoVoucherGenerateRuleLibrary
 } from './autoVoucherGenerateRules'
 
 export async function readUnifiedRuleLibrary(): Promise<UnifiedRuleLibrary> {
@@ -28,18 +29,37 @@ export async function readUnifiedRuleLibrary(): Promise<UnifiedRuleLibrary> {
 }
 
 export async function writeUnifiedRuleLibrary(library: UnifiedRuleLibrary): Promise<UnifiedRuleLibrary> {
+  if (!isUnifiedRuleLibraryInput(library)) {
+    throw new Error('规则库格式无效，已中止保存，原有规则保持不变')
+  }
+  const now = new Date().toISOString()
   const normalized = normalizeUnifiedRuleLibrary({
     ...library,
-    updatedAt: new Date().toISOString()
+    updatedAt: now
   })
-  const voucherCheckRules = await writeVoucherCheckRuleLibrary(normalized.voucherCheckRules)
-  const autoVoucherGenerateRules = await writeAutoVoucherGenerateRuleLibrary(normalized.autoVoucherGenerateRules)
-  return normalizeUnifiedRuleLibrary({
-    ...normalized,
-    voucherCheckRules,
-    autoVoucherGenerateRules,
-    updatedAt: new Date().toISOString()
-  })
+  const database = await getDatabase()
+  await run(database, 'BEGIN IMMEDIATE')
+  try {
+    const voucherCheckRules = await persistVoucherCheckRuleLibraryInTx(database, normalized.voucherCheckRules)
+    const autoVoucherGenerateRules = await persistAutoVoucherGenerateRuleLibraryInTx(
+      database,
+      normalized.autoVoucherGenerateRules
+    )
+    await run(database, 'COMMIT')
+    return normalizeUnifiedRuleLibrary({
+      ...normalized,
+      voucherCheckRules,
+      autoVoucherGenerateRules,
+      updatedAt: now
+    })
+  } catch (error) {
+    try {
+      await run(database, 'ROLLBACK')
+    } catch (rollbackError) {
+      throw new AggregateError([error, rollbackError], '规则库保存失败且事务回滚失败')
+    }
+    throw error
+  }
 }
 
 export async function resetUnifiedRuleLibrary(): Promise<UnifiedRuleLibrary> {
