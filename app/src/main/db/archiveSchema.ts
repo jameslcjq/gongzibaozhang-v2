@@ -193,6 +193,13 @@ CREATE UNIQUE INDEX IF NOT EXISTS archive_jobs_idempotency_unique
 -- Exact unit/kind/target lookup also supports latest rowid without a temp sort.
 CREATE INDEX IF NOT EXISTS idx_archive_jobs_unit_kind_target
   ON archive_jobs(unit_id,job_kind,target_ref);
+-- Targeted indexes for person list and single-person detail queries (Batch 4 #14).
+CREATE INDEX IF NOT EXISTS idx_archive_positions_unit_person_month
+  ON archive_positions(unit_id,person_id,first_month DESC);
+CREATE INDEX IF NOT EXISTS idx_archive_bindings_unit_person_active
+  ON archive_bindings(unit_id,person_id) WHERE revoked_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_archive_events_unit_person_active
+  ON archive_events(unit_id,person_id) WHERE revoked_at IS NULL;
 
 -- 仅记录设备标识与可用性，禁止存入本机绝对路径。
 CREATE TABLE IF NOT EXISTS archive_file_locations(

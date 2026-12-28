@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { archivePreviewBytes, createArchivePreviewCache } from '../archivePreviewCache'
 import { createArchiveJpegEncodingCache } from '../archiveJpegEncodingCache'
+import { resolveArchiveImportBatchId } from '@shared/archiveBatchDate'
 import type { PermissionId } from '@shared/permissions'
 import type { ExcelImportLog } from '@shared/types'
 import type {
@@ -938,28 +939,7 @@ async function restoreDiscardedPagesAction(targets: ArchivePageSummary[], runOcr
   }
 }
 
-async function deleteDiscardedPagesAction(targets: ArchivePageSummary[]): Promise<void> {
-  const ids = [...new Set(targets.map((p) => p.pageId).filter(Boolean))]
-  if (!ids.length || issueActionBusy.value) return
-  try {
-    await ElMessageBox.confirm(
-      `彻底删除选中的 ${ids.length} 张弃用图片及其原件记录？此操作不可撤销。`,
-      '彻底删除弃用档案',
-      { type: 'warning', confirmButtonText: '彻底删除', cancelButtonText: '取消' }
-    )
-  } catch { return }
-  issueActionBusy.value = true
-  try {
-    const res = await window.salaryApi.payrollArchive.deletePages(ids)
-    ElMessage.success(`已彻底删除 ${res.deletedPageCount} 张弃用档案`)
-    discardedSelected.value = []
-    await refreshAll()
-  } catch (err) {
-    ElMessage.error(err instanceof Error ? err.message : String(err))
-  } finally {
-    issueActionBusy.value = false
-  }
-}
+// 方案 A（逻辑弃用与恢复）：保留数据库不可篡改保护，收起物理删除入口。
 async function loadGlobalIssues(reuseSelected=false):Promise<void>{
   if(!hasPerm('archive.view')) return
   const req=++globalIssuesRequest, scope=archiveScope
@@ -1539,7 +1519,7 @@ const pageDetail = ref<ArchivePageDetail | null>(null)
 const maskLayout = ref<ArchivePageWhitelistMaskLayout | null>(null)
 const teachers = ref<ArchiveTeacherCandidate[]>([])
 
-const importBatchId = ref(`${new Date().toISOString().slice(0, 10)} 自动采集`)
+const importBatchId = ref('')
 const isDraggingFiles = ref(false)
 const lastImportResult = ref<ArchiveBatchImportResult | null>(null)
 const importProgressVisible=ref(false)
@@ -2363,7 +2343,7 @@ async function openWatchFolder(): Promise<void> {
 }
 
 async function pickAndImportFiles(): Promise<void> {
-  const batch = importBatchId.value.trim() || `${new Date().toISOString().slice(0, 10)} 自动采集`
+  const batch = resolveArchiveImportBatchId(importBatchId.value)
   try {
     const res = await window.salaryApi.payrollArchive.pickAndImport(batch)
     if ('cancelled' in res) return
@@ -2397,7 +2377,7 @@ async function handleFileDrop(event: DragEvent): Promise<void> {
     ElMessage.warning('请拖入 JPEG 或 PNG 扫描图片')
     return
   }
-  const batch = importBatchId.value.trim() || `${new Date().toISOString().slice(0, 10)} 自动采集`
+  const batch = resolveArchiveImportBatchId(importBatchId.value)
   loading.value = true
   try {
     const items: ArchiveDropImportItem[] = []
@@ -4381,10 +4361,9 @@ onBeforeUnmount(() => {
         </span>
       </div>
       <div v-if="issueFilter === 'discarded'" class="issues-toolbar simple-batch-toolbar">
-        <span>已选 {{ discardedSelected.length }} 张弃用档案（共 {{ discardedPages.length }} 张）</span>
+        <span>已选 {{ discardedSelected.length }} 张弃用档案（共 {{ discardedPages.length }} 张，原件与审计记录永久留存）</span>
         <el-button v-if="canCollect" :disabled="!discardedSelected.length || !ocrStatus?.available" size="small" type="primary" @click="restoreDiscardedPagesAction(discardedSelected, true)">移回并重新识别</el-button>
         <el-button v-if="canReview" :disabled="!discardedSelected.length" size="small" @click="restoreDiscardedPagesAction(discardedSelected, false)">移回待办</el-button>
-        <el-button v-if="canReview" :disabled="!discardedSelected.length" size="small" type="danger" plain @click="deleteDiscardedPagesAction(discardedSelected)">彻底删除</el-button>
       </div>
       <div v-else class="issues-toolbar simple-batch-toolbar">
         <span>已选 {{ selectedIssuePages.length }} 张图片（{{ selectedIssueCount }} 项问题）</span>
@@ -4541,7 +4520,7 @@ onBeforeUnmount(() => {
               <div class="issue-actions">
                 <el-button size="small" type="primary" link @click="jumpToArchiveRow(row.batchId, row.pageId, '')">查看原图</el-button>
                 <el-button v-if="canCollect" size="small" link :disabled="!ocrStatus?.available || issueActionBusy" @click="restoreDiscardedPagesAction([row], true)">重识</el-button>
-                <el-button v-if="canReview" size="small" type="danger" link :disabled="issueActionBusy" @click="deleteDiscardedPagesAction([row])">彻底删除</el-button>
+                <el-button v-if="canReview" size="small" link :disabled="issueActionBusy" @click="restoreDiscardedPagesAction([row], false)">移回待办</el-button>
               </div>
             </template>
           </el-table-column>
@@ -4549,7 +4528,7 @@ onBeforeUnmount(() => {
 
         <div v-else class="issues-empty">
           <strong>{{ issueFilter === 'discarded' ? '暂无弃用档案' : coreIssueCount === 0 ? '暂无待核问题' : '该分类下暂无问题' }}</strong>
-          <span>{{ issueFilter === 'discarded' ? '未识别为工资花名册或手动移入的图片会归集在此，可决定删除或重拍。' : '当前工资档案已核对完成。' }}</span>
+          <span>{{ issueFilter === 'discarded' ? '未识别为工资花名册或手动移入的图片会归集在此，原件、复核与审计记录永久留存，可随时移回待办或重新识别。' : '当前工资档案已核对完成。' }}</span>
         </div>
       </div>
     </div>
