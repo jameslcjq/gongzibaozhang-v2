@@ -263,8 +263,8 @@ describe('第二批（03、07）：绩效缺月判定、同证冲突顺序无关
     expect(diffRows.some((r) => String(r[0]) === '同名异证未自动关联' && String(r[2]) === id1)).toBe(false)
   })
 
-  it('发版复核P1: 历史与本地入口遇到非空非法金额（如"880元"、"错误金额"）不得静默变为0，真零与千分位正常计算', async () => {
-    // 1) 历史入口：区分合法数字、真零、千分位与非法非空文本
+  it('发版复核P1: 历史与本地入口遇到非空非法金额（含错位逗号如"88,00"、"8,80"、"1,23,4"、"880,"）不得静默变为0或放大，真零与合规千分位正常计算', async () => {
+    // 1) 历史入口：区分合法数字、真零、合规千分位与非法非空文本/错位逗号
     const rec = (name: string, idCard: string, postAllowance: unknown) =>
       makeHistoryRec({ name, idCard, postAllowance: postAllowance as number })
     state.historyByPeriod.set('2025-12', [
@@ -272,14 +272,22 @@ describe('第二批（03、07）：绩效缺月判定、同证冲突顺序无关
       rec('真零乙', '321322199001014002', 0),
       rec('千分位丙', '321322199001014003', '1,280.50'),
       rec('非法丁', '321322199001014004', '880元'),
-      rec('非法戊', '321322199001014005', '错误金额')
+      rec('非法戊', '321322199001014005', '错误金额'),
+      rec('错位己', '321322199001014006', '8,80'),
+      rec('错位庚', '321322199001014007', '1,23,4'),
+      rec('错位辛', '321322199001014008', '88,00'),
+      rec('错位壬', '321322199001014009', '880,')
     ])
     state.historyByPeriod.set('2026-12', [
       rec('正常甲', '321322199001014001', 880),
       rec('真零乙', '321322199001014002', 0),
       rec('千分位丙', '321322199001014003', '1,280.50'),
       rec('非法丁', '321322199001014004', '880元'),
-      rec('非法戊', '321322199001014005', '错误金额')
+      rec('非法戊', '321322199001014005', '错误金额'),
+      rec('错位己', '321322199001014006', '8,80'),
+      rec('错位庚', '321322199001014007', '1,23,4'),
+      rec('错位辛', '321322199001014008', '88,00'),
+      rec('错位壬', '321322199001014009', '880,')
     ])
 
     const histRes = await generatePerformancePayrollFromHistory({
@@ -287,22 +295,34 @@ describe('第二批（03、07）：绩效缺月判定、同证冲突顺序无关
       secondPeriod: { year: 2026, month: 12 }
     })
     const histSheets = readGeneratedSheets(histRes.filePath)
-    // 正常甲、真零乙、千分位丙正常计算；非法丁、非法戊不得按 0 进入主表
+    // 正常甲、真零乙、千分位丙正常计算；其余非法文本与错位逗号均不得进入主表
     expect(histSheets.mainRows.find((r) => String(r[1]) === '正常甲')?.[5]).toBe(880)
     expect(histSheets.mainRows.find((r) => String(r[1]) === '真零乙')?.[5]).toBe(0)
     expect(histSheets.mainRows.find((r) => String(r[1]) === '千分位丙')?.[5]).toBe(1280.5)
-    expect(histSheets.mainRows.some((r) => String(r[1]) === '非法丁')).toBe(false)
-    expect(histSheets.mainRows.some((r) => String(r[1]) === '非法戊')).toBe(false)
-    expect(histSheets.diffRows.some((r) => String(r[0]) === '非法金额待核' && String(r[1]) === '非法丁' && String(r[5]).includes('880元'))).toBe(true)
-    expect(histSheets.diffRows.some((r) => String(r[0]) === '非法金额待核' && String(r[1]) === '非法戊' && String(r[5]).includes('错误金额'))).toBe(true)
+    for (const [name, raw] of [
+      ['非法丁', '880元'],
+      ['非法戊', '错误金额'],
+      ['错位己', '8,80'],
+      ['错位庚', '1,23,4'],
+      ['错位辛', '88,00'],
+      ['错位壬', '880,']
+    ]) {
+      expect(histSheets.mainRows.some((r) => String(r[1]) === name), `历史入口不应放行 ${name}(${raw})`).toBe(false)
+      expect(histSheets.diffRows.some((r) => String(r[0]) === '非法金额待核' && String(r[1]) === name && String(r[5]).includes(raw)), `历史入口应记录 ${name}(${raw})`).toBe(true)
+    }
 
-    // 2) 本地工作簿入口：同样拦截非空非法文本，不静默按 0 自动定额
+    // 2) 本地工作簿入口：同样拦截非空非法文本及错位逗号，不静默按 0 或放大计发
     const makeLocalXlsx = (fileName: string) => {
       const wb = XLSX.utils.book_new()
       const aoa = [
         ['姓名', '证件号码', '岗位工资', '薪级工资', '岗位津贴', '生活补贴'],
         ['正常甲', '321322199001014001', 2200, 1000, 880, 400],
-        ['非法丁', '321322199001014004', 2200, 1000, '880元', 400]
+        ['千分位丙', '321322199001014003', 2200, 1000, '1,280.50', 400],
+        ['非法丁', '321322199001014004', 2200, 1000, '880元', 400],
+        ['错位己', '321322199001014006', 2200, 1000, '8,80', 400],
+        ['错位庚', '321322199001014007', 2200, 1000, '1,23,4', 400],
+        ['错位辛', '321322199001014008', 2200, 1000, '88,00', 400],
+        ['错位壬', '321322199001014009', 2200, 1000, '880,', 400]
       ]
       XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(aoa), 'Sheet1')
       const path = join(state.root, fileName)
@@ -316,8 +336,17 @@ describe('第二批（03、07）：绩效缺月判定、同证冲突顺序无关
       secondPeriod: { year: 2026, month: 12 }
     })
     const localSheets = readGeneratedSheets(localRes.filePath)
-    expect(localSheets.mainRows.some((r) => String(r[1]) === '正常甲')).toBe(true)
-    expect(localSheets.mainRows.some((r) => String(r[1]) === '非法丁')).toBe(false)
-    expect(localSheets.diffRows.some((r) => String(r[0]) === '非法金额待核' && String(r[1]) === '非法丁' && String(r[5]).includes('880元'))).toBe(true)
+    expect(localSheets.mainRows.find((r) => String(r[1]) === '正常甲')?.[5]).toBe(880)
+    expect(localSheets.mainRows.find((r) => String(r[1]) === '千分位丙')?.[5]).toBe(1280.5)
+    for (const [name, raw] of [
+      ['非法丁', '880元'],
+      ['错位己', '8,80'],
+      ['错位庚', '1,23,4'],
+      ['错位辛', '88,00'],
+      ['错位壬', '880,']
+    ]) {
+      expect(localSheets.mainRows.some((r) => String(r[1]) === name), `本地入口不应放行 ${name}(${raw})`).toBe(false)
+      expect(localSheets.diffRows.some((r) => String(r[0]) === '非法金额待核' && String(r[1]) === name && String(r[5]).includes(raw)), `本地入口应记录 ${name}(${raw})`).toBe(true)
+    }
   })
 })

@@ -188,7 +188,129 @@ it('keeps status visible on screen, excludes it from report and voucher PDFs, an
   }
 }, 60_000)
 
-it('发版复核P1: 报销凭证在推荐偏移(+10mm,+10mm,1.1x)与12行工资/14行保险下无白纸尾页且不裁切金额与末行', async () => {
+function extractPdfPageTextPositionsMm(doc: PDFDocument): Array<Array<{ text: string; xMm: number; yMm: number }>> {
+  const ptToMm = 25.4 / 72
+  type Mat = [number, number, number, number, number, number]
+  const mul = (m1: Mat, m2: Mat): Mat => [
+    m1[0] * m2[0] + m1[2] * m2[1],
+    m1[1] * m2[0] + m1[3] * m2[1],
+    m1[0] * m2[2] + m1[2] * m2[3],
+    m1[1] * m2[2] + m1[3] * m2[3],
+    m1[0] * m2[4] + m1[2] * m2[5] + m1[4],
+    m1[1] * m2[4] + m1[3] * m2[5] + m1[5]
+  ]
+  return doc.getPages().map((page) => {
+    const pageHeightPt = page.getHeight()
+    const fontMaps = new Map<string, Map<string, string>>()
+    const resources = page.node.Resources()
+    const fonts = resources?.lookupMaybe(PDFName.of('Font'), PDFDict)
+    if (fonts) {
+      for (const [fontName, fontObj] of fonts.entries()) {
+        const fontDict = doc.context.lookupMaybe(fontObj, PDFDict)
+        const toUnicode = fontDict?.lookupMaybe(PDFName.of('ToUnicode'), PDFRawStream)
+        if (toUnicode) fontMaps.set(fontName.decodeText(), parseToUnicodeCMap(inflateStream(toUnicode)))
+      }
+    }
+    const contents = page.node.get(PDFName.of('Contents'))
+    const streamRefs: PDFRawStream[] = []
+    if (contents instanceof PDFRef) {
+      const s = doc.context.lookup(contents)
+      if (s instanceof PDFRawStream) streamRefs.push(s)
+      else if (s instanceof PDFArray) {
+        for (const item of s.asArray()) {
+          const inner = doc.context.lookup(item)
+          if (inner instanceof PDFRawStream) streamRefs.push(inner)
+        }
+      }
+    } else if (contents instanceof PDFRawStream) streamRefs.push(contents)
+    else if (contents instanceof PDFArray) {
+      for (const item of contents.asArray()) {
+        const inner = doc.context.lookup(item)
+        if (inner instanceof PDFRawStream) streamRefs.push(inner)
+      }
+    }
+
+    const items: Array<{ text: string; xMm: number; yMm: number }> = []
+    let ctm: Mat = [1, 0, 0, 1, 0, 0]
+    const stack: Mat[] = []
+    let tm: Mat = [1, 0, 0, 1, 0, 0]
+    let currentFont = ''
+    let runText = ''
+    let runStart: { xMm: number; yMm: number } | null = null
+    const flushRun = () => {
+      if (runText.trim() && runStart) {
+        items.push({ text: runText, xMm: runStart.xMm, yMm: runStart.yMm })
+      }
+      runText = ''
+      runStart = null
+    }
+    for (const stream of streamRefs) {
+      const content = inflateStream(stream)
+      const tokens = content.match(
+        /\bq\b|\bQ\b|\bBT\b|\bET\b|[+-]?\d*\.?\d+\s+[+-]?\d*\.?\d+\s+[+-]?\d*\.?\d+\s+[+-]?\d*\.?\d+\s+[+-]?\d*\.?\d+\s+[+-]?\d*\.?\d+\s+(?:cm|Tm)|[+-]?\d*\.?\d+\s+[+-]?\d*\.?\d+\s+Td|\/[^\s/\[\]()<>]+\s+[\d.]+\s+Tf|\[[\s\S]*?\]\s*TJ|<[0-9A-Fa-f]+>\s*Tj|\((?:\\.|[^\\)])*\)\s*Tj/g
+      ) ?? []
+      for (const token of tokens) {
+        if (token === 'q') { stack.push([...ctm]); continue }
+        if (token === 'Q') { ctm = stack.pop() ?? [1, 0, 0, 1, 0, 0]; continue }
+        if (token === 'BT') { flushRun(); tm = [1, 0, 0, 1, 0, 0]; continue }
+        if (token === 'ET') { flushRun(); continue }
+        if (token.endsWith('cm')) {
+          const nums = token.split(/\s+/).slice(0, 6).map(Number) as Mat
+          ctm = mul(ctm, nums)
+          continue
+        }
+        if (token.endsWith('Tm')) {
+          flushRun()
+          tm = token.split(/\s+/).slice(0, 6).map(Number) as Mat
+          continue
+        }
+        if (token.endsWith('Td')) {
+          const [tx, ty] = token.split(/\s+/).slice(0, 2).map(Number)
+          if (Math.abs(ty) > 1) flushRun()
+          tm = mul(tm, [1, 0, 0, 1, tx, ty])
+          continue
+        }
+        const tf = /^\/([^\s]+)\s+[\d.]+\s+Tf$/.exec(token)
+        if (tf) { currentFont = tf[1]; continue }
+        const cmap = fontMaps.get(currentFont)
+        const decodeHex = (hex: string) => {
+          const upper = hex.toUpperCase()
+          if (!cmap || cmap.size === 0) return Buffer.from(upper, 'hex').toString('latin1')
+          const keyLen = cmap.keys().next().value?.length ?? 4
+          let out = ''
+          for (let i = 0; i + keyLen <= upper.length; i += keyLen) {
+            out += cmap.get(upper.slice(i, i + keyLen)) ?? ''
+          }
+          return out
+        }
+        let chunk = ''
+        if (token.endsWith('TJ')) {
+          for (const part of token.matchAll(/<([0-9A-Fa-f]+)>|\((?:\\.|[^\\)])*\)/g)) {
+            chunk += part[1] ? decodeHex(part[1]) : part[0].slice(1, -1)
+          }
+        } else if (token.startsWith('<')) {
+          chunk = decodeHex(token.slice(1, token.indexOf('>')))
+        } else if (token.startsWith('(')) {
+          chunk = token.slice(1, token.lastIndexOf(')'))
+        }
+        if (chunk) {
+          if (!runStart) {
+            const combined = mul(ctm, tm)
+            runStart = {
+              xMm: combined[4] * ptToMm,
+              yMm: (pageHeightPt - combined[5]) * ptToMm
+            }
+          }
+          runText += chunk
+        }
+      }
+      flushRun()
+    }
+    return items
+  })
+}
+
+it('发版复核P1: 报销凭证在推荐偏移(+10mm,+10mm,1.1x)与多行/多位数附件下保持1:1纸面坐标且不裁切金额与末行', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'gongzi-voucher-clip-'))
   try {
     const source = readFileSync(resolve('src/renderer/src/components/MonthlyPayrollPage.vue'), 'utf8')
@@ -211,7 +333,7 @@ it('发版复核P1: 报销凭证在推荐偏移(+10mm,+10mm,1.1x)与12行工资/
       '个税1000', '合计13000'
     ]
 
-    // 与 MonthlyPayrollPage.vue 中 computeVoucherUsageLayout 完全一致的自适应字号计算
+    // 与 MonthlyPayrollPage.vue 中 computeVoucherUsageLayout / voucherTotalPagesStyle 一致
     const computeUsageStyle = (lines: string[], offsetX: number, offsetY: number, fontScale: number) => {
       const baseFontPt = 10.5 * fontScale
       const availWidthMm = Math.max(12, 229 - 180.34 - offsetX)
@@ -223,18 +345,37 @@ it('发版复核P1: 报销凭证在推荐偏移(+10mm,+10mm,1.1x)与12行工资/
       const lineHeight = fontSizePt < baseFontPt ? 1.03 : 1.08
       return `font-size:${fontSizePt}pt;line-height:${lineHeight};width:${availWidthMm.toFixed(2)}mm;height:auto;`
     }
+    const computePagesStyle = (pages: number, offsetX: number, fontScale: number) => {
+      const baseFontPt = 10.5 * fontScale
+      const availWidthMm = Math.max(4, 229.5 - 215.34 - offsetX)
+      const ptToMm = 25.4 / 72
+      const fitPt = availWidthMm / (Math.max(1, String(pages).length) * 0.56 * ptToMm)
+      const fontSizePt = Math.max(6.5, Math.min(baseFontPt, Math.floor(fitPt * 10) / 10))
+      return `font-size:${fontSizePt}pt;width:auto;`
+    }
 
     const html = `<style>${styles}</style>
       <section class="monthly-page"><section class="report-view"><div class="voucher-stack">
         <article class="voucher-page salary-voucher" style="--voucher-offset-x:10mm;--voucher-offset-y:10mm;--voucher-font-scale:1.1">
           <span class="voucher-item unit-name">测试学校</span>
-          <span class="voucher-item voucher-total-pages">8</span>
+          <span class="voucher-item voucher-year">2026</span>
+          <span class="voucher-item amount-number reimburse-number">190,000.00</span>
+          <span class="voucher-item voucher-total-pages" style="${computePagesStyle(128, 10, 1.1)}">128</span>
           <span class="voucher-item voucher-usage-print" style="${computeUsageStyle(salaryLines, 10, 10, 1.1)}">${salaryLines.join('\n')}</span>
         </article>
         <article class="voucher-page" style="--voucher-offset-x:10mm;--voucher-offset-y:10mm;--voucher-font-scale:1.1">
           <span class="voucher-item unit-name">测试学校</span>
-          <span class="voucher-item voucher-total-pages">5</span>
+          <span class="voucher-item voucher-year">2026</span>
+          <span class="voucher-item amount-number reimburse-number">13,000.00</span>
+          <span class="voucher-item voucher-total-pages" style="${computePagesStyle(17, 10, 1.1)}">17</span>
           <span class="voucher-item voucher-usage-print" style="${computeUsageStyle(insuranceLines, 10, 10, 1.1)}">${insuranceLines.join('\n')}</span>
+        </article>
+        <article class="voucher-page" style="--voucher-offset-x:20mm;--voucher-offset-y:10mm;--voucher-font-scale:1.1">
+          <span class="voucher-item unit-name">测试学校</span>
+          <span class="voucher-item voucher-year">2026</span>
+          <span class="voucher-item amount-number reimburse-number">13,000.00</span>
+          <span class="voucher-item voucher-total-pages" style="${computePagesStyle(17, 20, 1.1)}">17</span>
+          <span class="voucher-item voucher-usage-print" style="${computeUsageStyle(insuranceLines, 20, 10, 1.1)}">${insuranceLines.join('\n')}</span>
         </article>
       </div></section></section>
       <script>document.querySelectorAll('*').forEach(el => el.setAttribute('data-v-voucher-test', ''))</script>`
@@ -252,11 +393,11 @@ it('发版复核P1: 报销凭证在推荐偏移(+10mm,+10mm,1.1x)与12行工资/
           Array.from(document.querySelectorAll('.voucher-page')).map(page => {
             const pr = page.getBoundingClientRect();
             const ur = page.querySelector('.voucher-usage-print').getBoundingClientRect();
+            const tr = page.querySelector('.voucher-total-pages').getBoundingClientRect();
             return {
-              pageRight: pr.right, pageBottom: pr.bottom,
-              usageRight: ur.right, usageBottom: ur.bottom,
               fitsRight: ur.right <= pr.right + 1,
-              fitsBottom: ur.bottom <= pr.bottom + 1
+              fitsBottom: ur.bottom <= pr.bottom + 1,
+              pagesFitsRight: tr.right <= pr.right + 1
             };
           })
         \`);
@@ -271,20 +412,42 @@ it('发版复核P1: 报销凭证在推荐偏移(+10mm,+10mm,1.1x)与12行工资/
     expect(result.error, result.stderr).toBeUndefined()
     expect(result.status, result.stderr).toBe(0)
 
-    const metrics = JSON.parse(readFileSync(join(dir, 'metrics.json'), 'utf8')) as Array<{ fitsRight: boolean; fitsBottom: boolean }>
-    expect(metrics).toHaveLength(2)
-    expect(metrics.every((m) => m.fitsRight && m.fitsBottom)).toBe(true)
+    const metrics = JSON.parse(readFileSync(join(dir, 'metrics.json'), 'utf8')) as Array<{ fitsRight: boolean; fitsBottom: boolean; pagesFitsRight: boolean }>
+    expect(metrics).toHaveLength(3)
+    expect(metrics[0].fitsRight && metrics[0].fitsBottom && metrics[0].pagesFitsRight).toBe(true)
+    expect(metrics[1].fitsRight && metrics[1].fitsBottom && metrics[1].pagesFitsRight).toBe(true)
 
     const doc = await PDFDocument.load(readFileSync(join(dir, 'vouchers.pdf')))
-    // 两张凭证严格输出 2 页，无白纸尾页
-    expect(doc.getPageCount()).toBe(2)
+    // 三张凭证严格输出 3 页，无白纸尾页
+    expect(doc.getPageCount()).toBe(3)
     const texts = extractPdfPagesText(doc)
-    // 第 1 页（12 行工资）：首行、末行与长金额完整可读
+    // 第 1 页（12 行工资 + 3 位附件数 128）：首行、末行、长金额与多位数附件完整可读
     expect(texts[0]).toContain('123456.78')
     expect(texts[0]).toContain('190000.00')
-    // 第 2 页（14 行保险 + 补缴加行）：两条养老保险 1000 完整（不被截断为 10），末两行个税1000与合计13000完整
+    expect(texts[0]).toContain('128')
+    // 第 2 页（14 行保险 + 附件数 17）：末两行个税1000与合计13000完整
     expect(texts[1]).toContain('1000')
     expect(texts[1]).toContain('13000')
+    expect(texts[1]).toContain('17')
+
+    // 校验实际 PDF 纸面坐标无整页缩放：
+    // 第 2 页 (+10mm,+10mm): 年份 2026 左约 132.8mm，首笔 13,000.00 左约 154.65mm，附件数 17 左约 225.34mm
+    // 第 3 页 (+20mm,+10mm): X 偏移增加 10mm，实际 PDF 坐标精确右移 10mm 且 Y 不漂移
+    const positions = extractPdfPageTextPositionsMm(doc)
+    const findPos = (pageIdx: number, needle: string) => positions[pageIdx].find((p) => p.text.includes(needle))
+    const p2Year = findPos(1, '2026')
+    const p2Amt = findPos(1, '13,000.00')
+    const p2Pages = findPos(1, '17')
+    const p3Amt = findPos(2, '13,000.00')
+    expect(p2Year, '第2页应定位到年份2026').toBeDefined()
+    expect(p2Amt, '第2页应定位到金额13,000.00').toBeDefined()
+    expect(p2Pages, '第2页应定位到附件数17').toBeDefined()
+    expect(p3Amt, '第3页应定位到金额13,000.00').toBeDefined()
+    expect(Math.abs(p2Year!.xMm - 132.8)).toBeLessThan(1.5)
+    expect(Math.abs(p2Amt!.xMm - 154.65)).toBeLessThan(1.5)
+    expect(Math.abs(p2Pages!.xMm - 225.34)).toBeLessThan(1.5)
+    expect(Math.abs((p3Amt!.xMm - p2Amt!.xMm) - 10)).toBeLessThan(0.8)
+    expect(Math.abs(p3Amt!.yMm - p2Amt!.yMm)).toBeLessThan(0.8)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

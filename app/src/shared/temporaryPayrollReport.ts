@@ -109,10 +109,59 @@ export interface TemporaryPayrollOutputHistory {
   pushStatus?: TemporaryPayrollVoucherPushStatus
   pushError?: string
   pushAttempts?: TemporaryPayrollVoucherPushAttempt[]
+  /** 同业务组（同工资月/版本/报账月）其他历史记账输出中存在的最高推送风险，用于界面展示与失败后明确确认重试。 */
+  groupPushRiskStatus?: 'queued' | 'unknown' | 'success'
+  groupPushRiskOutputId?: number
   peopleCount?: number
   grossPay?: number
   personalDeduction?: number
   netPay?: number
+}
+
+export function resolveSchoolHirePushConfirmPlan(
+  output: Pick<TemporaryPayrollOutputHistory, 'period' | 'version' | 'pushStatus' | 'pushError' | 'groupPushRiskStatus'>
+): { confirmRepeat: boolean; title: string; message: string; confirmButtonText: string } {
+  const failDetail = output.pushStatus === 'failed' && output.pushError ? `（上次失败：${output.pushError}）` : ''
+  if (output.pushStatus === 'success') {
+    return {
+      confirmRepeat: true,
+      title: '推送校聘凭证',
+      message: '此校聘凭证已成功推送。确认仍要重复推送吗？',
+      confirmButtonText: '确认重复推送'
+    }
+  }
+  if (output.groupPushRiskStatus === 'unknown') {
+    const prefix = output.pushStatus === 'failed' ? `上次校聘凭证推送失败${failDetail}，` : ''
+    return {
+      confirmRepeat: true,
+      title: '确认重推（同组历史待核实）',
+      message: `${prefix}同组历史输出曾出现推送结果不明（待人工核实）。请先登录一体化门户核实尚未生成重复凭证，确认继续重新推送吗？`,
+      confirmButtonText: '已核实门户，确认重推'
+    }
+  }
+  if (output.groupPushRiskStatus === 'success') {
+    const prefix = output.pushStatus === 'failed' ? `上次校聘凭证推送失败${failDetail}，` : ''
+    return {
+      confirmRepeat: true,
+      title: '确认重推（同组历史已推送）',
+      message: `${prefix}同组历史输出已成功推送过。请先核对门户中是否已入账，避免重复生成，确认仍要重复推送吗？`,
+      confirmButtonText: '已核实门户，确认重推'
+    }
+  }
+  if (output.pushStatus === 'failed') {
+    return {
+      confirmRepeat: false,
+      title: '推送校聘凭证',
+      message: `上次校聘凭证推送失败${failDetail}，请先核对门户中是否已入账，避免重复。确认重新推送吗？`,
+      confirmButtonText: '确认推送'
+    }
+  }
+  return {
+    confirmRepeat: false,
+    title: '推送校聘凭证',
+    message: `推送${output.period.replace('-', '')}校聘工资第${output.version}版记账凭证？`,
+    confirmButtonText: '确认推送'
+  }
 }
 
 export interface SchoolHireMonthCloseResult {

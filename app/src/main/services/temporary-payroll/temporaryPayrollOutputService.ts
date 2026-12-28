@@ -472,7 +472,7 @@ export async function listTemporaryPayrollOutputs(): Promise<TemporaryPayrollOut
       (SELECT f.absolute_path FROM temporary_payroll_local_files f WHERE f.period_id=p.id AND f.role='salary-output:'||o.id ORDER BY f.id DESC LIMIT 1) AS salary_path
      FROM temporary_payroll_outputs o JOIN temporary_payroll_periods p ON p.id=o.period_id
      WHERE p.unit_key=? ORDER BY o.generated_at DESC,o.id DESC`, [unit.unitKey])
-  return records.map(row => {
+  const items: TemporaryPayrollOutputHistory[] = records.map(row => {
     const period = `${row.year}-${String(row.month).padStart(2, '0')}`
     const data = JSON.parse(row.report_json)
     const options = data.outputOptions ?? {}
@@ -493,6 +493,36 @@ export async function listTemporaryPayrollOutputs(): Promise<TemporaryPayrollOut
       ...(pushAttempts.length ? { pushAttempts } : {}),
       peopleCount: figures?.rows.length, grossPay: figures?.grossTotal, personalDeduction: figures?.personalDeductionTotal, netPay: figures?.totals.netPay }
   })
+  const riskPriority: Record<'queued' | 'unknown' | 'success', number> = { queued: 3, unknown: 2, success: 1 }
+  const accountingGroups = new Map<string, TemporaryPayrollOutputHistory[]>()
+  for (const item of items) {
+    if (!item.hasAccountingVoucher) continue
+    const key = `${item.period}|${item.version}|${item.reportPeriod}`
+    const list = accountingGroups.get(key)
+    if (list) list.push(item)
+    else accountingGroups.set(key, [item])
+  }
+  for (const group of accountingGroups.values()) {
+    if (group.length < 2) continue
+    for (const item of group) {
+      let highestRisk: 'queued' | 'unknown' | 'success' | undefined
+      let highestRiskId: number | undefined
+      for (const sibling of group) {
+        if (sibling.id === item.id) continue
+        if (sibling.pushStatus === 'queued' || sibling.pushStatus === 'unknown' || sibling.pushStatus === 'success') {
+          if (!highestRisk || riskPriority[sibling.pushStatus] > riskPriority[highestRisk]) {
+            highestRisk = sibling.pushStatus
+            highestRiskId = sibling.id
+          }
+        }
+      }
+      if (highestRisk) {
+        item.groupPushRiskStatus = highestRisk
+        item.groupPushRiskOutputId = highestRiskId
+      }
+    }
+  }
+  return items
   })
 }
 

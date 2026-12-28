@@ -663,4 +663,61 @@ describe('第一批回归（02、06）：校聘凭证状态保留、双文件摘
     const qDec = await setTemporaryPayrollVoucherPush({ outputId: dec.outputId, status: 'queued' })
     expect(qDec.attemptId).toBeTruthy()
   })
+
+  it('发版复核P1: 旧A为unknown或success时重建B失败后，界面可识别同组历史风险并按风险明确确认重试，未确认仍被服务端拦截', async () => {
+    const { resolveSchoolHirePushConfirmPlan } = await import('../../src/shared/temporaryPayrollReport')
+    await schoolHireSeed()
+    const fs = await vi.importActual<typeof import('node:fs')>('node:fs')
+
+    for (const [idx, priorStatus] of (['unknown', 'success'] as const).entries()) {
+      const reportPeriod = idx === 0 ? '2026-11' : '2026-12'
+      // 1) 生成 A 并推进到 unknown / success
+      const a = await generateTemporaryPayrollAccounting({ ...request, reportPeriod })
+      const qa = await setTemporaryPayrollVoucherPush({ outputId: a.outputId, status: 'queued' })
+      await setTemporaryPayrollVoucherPush({
+        outputId: a.outputId,
+        status: priorStatus,
+        attemptId: qa.attemptId,
+        ...(priorStatus === 'unknown' ? { error: '网络超时' } : {})
+      })
+
+      // 2) 损坏 A 的工资报表，重建 B
+      fs.appendFileSync(a.salaryFilePath, 'salary-tampered')
+      const b = await generateTemporaryPayrollAccounting({ ...request, reportPeriod })
+      expect(b.outputId).not.toBe(a.outputId)
+
+      // 3) 首次以明确确认发起 B 推送，但结果记录为 failed
+      const qb1 = await setTemporaryPayrollVoucherPush({ outputId: b.outputId, status: 'queued', confirmRepeat: true })
+      await setTemporaryPayrollVoucherPush({ outputId: b.outputId, status: 'failed', attemptId: qb1.attemptId, error: '门户校验失败' })
+
+      // 4) 列表能向界面透出同组历史风险，且确认方案给出风险提示并置 confirmRepeat=true
+      const outputs = await listTemporaryPayrollOutputs()
+      const bItem = outputs.find((item) => item.id === b.outputId)!
+      expect(bItem.pushStatus).toBe('failed')
+      expect(bItem.groupPushRiskStatus).toBe(priorStatus)
+      expect(bItem.groupPushRiskOutputId).toBe(a.outputId)
+
+      const plan = resolveSchoolHirePushConfirmPlan(bItem)
+      expect(plan.confirmRepeat).toBe(true)
+      expect(plan.message).toContain(priorStatus === 'unknown' ? '待人工核实' : '已成功推送')
+
+      // 5) 未确认（confirmRepeat=false）仍被服务端严格拦截
+      await expect(setTemporaryPayrollVoucherPush({ outputId: b.outputId, status: 'queued', confirmRepeat: false }))
+        .rejects.toThrow(priorStatus === 'unknown' ? '待人工核实' : '已推送')
+
+      // 6) 经界面风险确认（confirmRepeat=true）后可顺利重试入队
+      const qb2 = await setTemporaryPayrollVoucherPush({ outputId: b.outputId, status: 'queued', confirmRepeat: plan.confirmRepeat })
+      expect(qb2.attemptId).toBeTruthy()
+      await setTemporaryPayrollVoucherPush({ outputId: b.outputId, status: 'failed', attemptId: qb2.attemptId, error: '清理测试态' })
+    }
+
+    // 7) 无同组历史风险的普通失败重试仍保持 confirmRepeat=false，不无条件放宽
+    const normalPlan = resolveSchoolHirePushConfirmPlan({
+      period: '2026-10',
+      version: 1,
+      pushStatus: 'failed',
+      pushError: '网络抖动'
+    })
+    expect(normalPlan.confirmRepeat).toBe(false)
+  })
 })

@@ -388,11 +388,14 @@ function parseStrictMoneyField(
   }
   const str = String(raw).trim()
   if (!str) return 0
-  const cleaned = str.replace(/,/g, '')
-  if (!/^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$/.test(cleaned)) {
+  // 先校验普通数字或合规千分位格式，再去逗号解析，避免把 88,00 / 8,80 / 1,23,4 / 880, 误放大或静默解析。
+  const isPlainNumber = /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$/.test(str)
+  const isGroupedNumber = /^[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?$/.test(str)
+  if (!isPlainNumber && !isGroupedNumber) {
     invalidFields.push({ field, rawValue: str })
     return 0
   }
+  const cleaned = isGroupedNumber ? str.replace(/,/g, '') : str
   const parsed = Number(cleaned)
   if (!Number.isFinite(parsed)) {
     invalidFields.push({ field, rawValue: str })

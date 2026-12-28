@@ -2523,6 +2523,23 @@ function computeVoucherUsageLayout(row: unknown[]): { fontSizePt: number; lineHe
   return { fontSizePt, lineHeight, widthMm: availWidthMm, overflow }
 }
 
+function voucherTotalPagesStyle(row: unknown[]): Record<string, string> {
+  const totalPages = voucherPrintTotalPagesForRow(row)
+  if (totalPages === null) return {}
+  const digits = String(totalPages).length
+  const offsetX = Math.max(0, Number(voucherPrintProfile.value.offsetXmm) || 0)
+  const fontScale = Number(voucherPrintProfile.value.fontScale) || 1
+  const baseFontPt = 10.5 * fontScale
+  const availWidthMm = Math.max(4, 229.5 - 215.34 - offsetX)
+  const ptToMm = 25.4 / 72
+  const fitPt = availWidthMm / (Math.max(1, digits) * 0.56 * ptToMm)
+  const fontSizePt = Math.max(6.5, Math.min(baseFontPt, Math.floor(fitPt * 10) / 10))
+  return {
+    fontSize: `${fontSizePt}pt`,
+    width: 'auto'
+  }
+}
+
 function voucherUsagePrintStyle(row: unknown[]): Record<string, string> {
   const layout = computeVoucherUsageLayout(row)
   return {
@@ -3118,7 +3135,7 @@ function formatVoucherCell(row: unknown[], value: unknown, colIndex: number): st
                 工资 {{ pushStatusText(row.salaryPushStatus) }}
               </el-tag>
             </div>
-          </template></template><template v-else-if="entry.schoolHire">{{ entry.schoolHire.hasAccountingVoucher ? pushStatusText(entry.schoolHire.pushStatus ?? 'pending') : '未生成凭证' }}</template></template>
+          </template></template><template v-else-if="entry.schoolHire"><span>{{ entry.schoolHire.hasAccountingVoucher ? pushStatusText(entry.schoolHire.pushStatus ?? 'pending') : '未生成凭证' }}</span><el-tag v-if="entry.schoolHire.groupPushRiskStatus === 'unknown'" type="warning" size="small" effect="plain" style="margin-left: 6px">同组历史待核实</el-tag><el-tag v-else-if="entry.schoolHire.groupPushRiskStatus === 'success'" type="warning" size="small" effect="plain" style="margin-left: 6px">同组历史已推送</el-tag><el-tag v-else-if="entry.schoolHire.groupPushRiskStatus === 'queued'" type="danger" size="small" effect="plain" style="margin-left: 6px">同组推送中</el-tag></template></template>
         </el-table-column>
         <el-table-column label="数据来源" width="120">
           <template #default="{ row: entry }"><template v-if="entry.regular"><template v-for="row in [entry.regular]" :key="row.id">
@@ -3470,6 +3487,7 @@ function formatVoucherCell(row: unknown[], value: unknown, colIndex: number): st
           <span
             v-if="voucherPrintTotalPagesForRow(row) !== null"
             class="voucher-item voucher-total-pages"
+            :style="voucherTotalPagesStyle(row)"
           >
             {{ voucherPrintTotalPagesForRow(row) }}
           </span>
@@ -4723,7 +4741,7 @@ function formatVoucherCell(row: unknown[], value: unknown, colIndex: number): st
 .voucher-total-pages {
   left: 215.34mm;
   top: 51.35mm;
-  width: 45mm;
+  width: auto;
   font-size: calc(10.5pt * var(--voucher-font-scale, 1));
   font-family: var(--voucher-print-font);
   line-height: 1;
@@ -4846,7 +4864,7 @@ function formatVoucherCell(row: unknown[], value: unknown, colIndex: number): st
     page: voucher-slip;
     width: 230mm;
     height: 131mm;
-    overflow: visible;
+    overflow: hidden;
     margin: 0;
     break-inside: avoid;
     page-break-inside: avoid;

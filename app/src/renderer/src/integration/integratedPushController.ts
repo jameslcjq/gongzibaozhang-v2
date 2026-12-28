@@ -19,6 +19,7 @@ import type {
   MonthlyPayrollPushTarget,
   MonthlyPayrollPushGuardResult
 } from '@shared/types'
+import { resolveSchoolHirePushConfirmPlan } from '@shared/temporaryPayrollReport'
 
 export function historyPushLabel(row: MonthlyPayrollRun): string {
   return `${row.year}-${String(row.month).padStart(2, '0')} ${row.unitFullName}`
@@ -440,10 +441,10 @@ export async function pushSchoolHireVoucher(output: import('@shared/temporaryPay
   if (schoolHirePreparing || queueHandoffPending || pushInProgress.value || pendingPushQueue.value.length || pendingPushAutomation.value) throw new Error('已有推送任务，请等待完成')
   if (output.outdated) throw new Error('该校聘凭证已过期，请重新生成')
   if (!output.hasAccountingVoucher) throw new Error('尚未生成校聘记账凭证')
-  if (output.pushStatus === 'queued') throw new Error('该校聘凭证正在推送，请先核实已有任务，不能绕过原任务')
+  if (output.pushStatus === 'queued' || output.groupPushRiskStatus === 'queued') throw new Error('该校聘凭证正在推送，请先核实已有任务，不能绕过原任务')
   schoolHirePreparing = true
   try {
-    let confirmRepeat = output.pushStatus === 'success'
+    let confirmRepeat = false
     if (output.pushStatus === 'unknown') {
       try {
         await ElMessageBox.confirm(
@@ -473,8 +474,13 @@ export async function pushSchoolHireVoucher(output: import('@shared/temporaryPay
         confirmRepeat = true
       }
     } else {
-      const failDetail = output.pushStatus === 'failed' && output.pushError ? `（上次失败：${output.pushError}）` : ''
-      await ElMessageBox.confirm(output.pushStatus === 'success' ? '此校聘凭证已成功推送。确认仍要重复推送吗？' : output.pushStatus === 'failed' ? `上次校聘凭证推送失败${failDetail}，请先核对门户中是否已入账，避免重复。确认重新推送吗？` : `推送${output.period.replace('-', '')}校聘工资第${output.version}版记账凭证？`, '推送校聘凭证', { type: 'warning', confirmButtonText: '确认推送', cancelButtonText: '取消' })
+      const plan = resolveSchoolHirePushConfirmPlan(output)
+      await ElMessageBox.confirm(plan.message, plan.title, {
+        type: 'warning',
+        confirmButtonText: plan.confirmButtonText,
+        cancelButtonText: '取消'
+      })
+      confirmRepeat = plan.confirmRepeat
     }
     const prepared = await window.salaryApi.setTemporaryPayrollVoucherPush({ outputId: output.id, status: 'queued', confirmRepeat })
     try {

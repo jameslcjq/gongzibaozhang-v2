@@ -45,10 +45,16 @@ it('R-PRINT-20261021-02 真实模板打印设置居右对齐、默认折叠、�
     </script></body></html>`)
   writeFileSync(join(dir, 'harness.cjs'), `
     const {app,BrowserWindow}=require('electron'),fs=require('node:fs'),path=require('node:path');
+    app.disableHardwareAcceleration();
     app.setPath('userData',path.join(__dirname,'profile'));
     app.whenReady().then(async()=>{
-      const win=new BrowserWindow({show:false,width:1100,height:720});await win.loadFile(path.join(__dirname,'view.html'));
+      const win=new BrowserWindow({show:false,width:1100,height:720,useContentSize:true,enableLargerThanScreen:true,webPreferences:{zoomFactor:1}});
+      win.setContentSize(1100,720);
+      await win.loadFile(path.join(__dirname,'view.html'));
+      win.webContents.setZoomFactor(1);
+      await new Promise(resolve=>setTimeout(resolve,50));
       const result=await win.webContents.executeJavaScript(\`(async()=>{
+        const wideViewportWidth=window.innerWidth;
         const panel=document.querySelector('details'),grid=document.querySelector('.print-settings-grid'),buttons=document.querySelector('.print-button-row');
         const initial={open:panel.open,visible:grid.checkVisibility({contentVisibilityAuto:true}),buttonsOutside:!panel.contains(buttons),actions:buttons.textContent};
         panel.querySelector('summary').click();await Vue.nextTick();
@@ -62,9 +68,17 @@ it('R-PRINT-20261021-02 真实模板打印设置居右对齐、默认折叠、�
         Array.from(panel.querySelectorAll('.el-radio-button')).find(e=>e.textContent.includes('横向')).querySelector('input').click();await new Promise(requestAnimationFrame);await Vue.nextTick();
         const summary=panel.querySelector('summary').textContent;
         panel.querySelector('summary').click();await Vue.nextTick();
-        return {initial,columns,aligned,rightAligned,summary,changes:window.changes,closed:!panel.open,buttonsVisible:buttons.getBoundingClientRect().height>0};
+        return {wideViewportWidth,initial,columns,aligned,rightAligned,summary,changes:window.changes,closed:!panel.open,buttonsVisible:buttons.getBoundingClientRect().height>0};
       })()\`);
-      fs.writeFileSync(path.join(__dirname,'result.json'),JSON.stringify(result));
+      // 校验窄屏（<=960px）断点切换为上下单列布局
+      win.setContentSize(760,720);
+      await new Promise(resolve=>setTimeout(resolve,80));
+      const narrow=await win.webContents.executeJavaScript(\`(()=>{
+        const info=document.querySelector('.report-info').getBoundingClientRect(),right=document.querySelector('.print-controls').getBoundingClientRect();
+        return {narrowViewportWidth:window.innerWidth,stacked:right.top>=info.bottom-1};
+      })()\`);
+      win.setContentSize(1100,720);
+      fs.writeFileSync(path.join(__dirname,'result.json'),JSON.stringify({...result,...narrow}));
       await win.webContents.executeJavaScript("new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))");
       fs.writeFileSync(path.join(__dirname,'collapsed.png'),(await win.webContents.capturePage()).toPNG());
       await win.webContents.executeJavaScript("document.querySelector('details').open=true;new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))");
@@ -77,6 +91,7 @@ it('R-PRINT-20261021-02 真实模板打印设置居右对齐、默认折叠、�
   expect(run.error, run.stderr).toBeUndefined()
   expect(run.status, run.stderr).toBe(0)
   const result = JSON.parse(readFileSync(join(dir, 'result.json'), 'utf8'))
+  expect(result.wideViewportWidth).toBeGreaterThanOrEqual(1000)
   expect(result.initial).toMatchObject({ open: false, visible: false, buttonsOutside: true })
   for (const label of ['打印当前视图', '全部打印', '导出PDF', '导出Excel']) expect(result.initial.actions).toContain(label)
   expect(result.initial.actions).not.toContain('月结该月')
@@ -86,5 +101,7 @@ it('R-PRINT-20261021-02 真实模板打印设置居右对齐、默认折叠、�
   expect(result.changes).toEqual([{ orientation: 'landscape' }])
   expect(result.summary).toContain('横向')
   expect(result.closed && result.buttonsVisible).toBe(true)
+  expect(result.narrowViewportWidth).toBeLessThanOrEqual(960)
+  expect(result.stacked).toBe(true)
   console.log('打印布局截图:', join(dir, 'expanded.png'))
 }, 60000)
