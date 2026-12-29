@@ -5,6 +5,7 @@ import { spawnSync } from 'node:child_process'
 import { inflateSync } from 'node:zlib'
 import { compileStyle, parse } from '@vue/compiler-sfc'
 import electronPath from 'electron'
+import { buildSync } from 'esbuild'
 import { PDFArray, PDFDict, PDFDocument, PDFName, PDFRawStream, PDFRef } from 'pdf-lib'
 import { expect, it } from 'vitest'
 
@@ -357,28 +358,68 @@ it('发版复核P1: 报销凭证在推荐偏移(+10mm,+10mm,1.1x)与多行/多�
     const html = `<style>${styles}</style>
       <section class="monthly-page"><section class="report-view"><div class="voucher-stack">
         <article class="voucher-page salary-voucher" style="--voucher-offset-x:10mm;--voucher-offset-y:10mm;--voucher-font-scale:1.1">
-          <span class="voucher-item unit-name">测试学校</span>
+          <span class="voucher-item unit-name" data-field="单位名称">测试学校</span>
           <span class="voucher-item voucher-year">2026</span>
           <span class="voucher-item amount-number reimburse-number">190,000.00</span>
-          <span class="voucher-item voucher-total-pages" style="${computePagesStyle(128, 10, 1.1)}">128</span>
+          <span class="voucher-item amount-number order-number" data-field="支票金额（小写）">190,000.00</span>
+          <span class="voucher-item voucher-total-pages" data-field="附件张数" style="${computePagesStyle(128, 10, 1.1)}">128</span>
           <span class="voucher-item voucher-usage-print" style="${computeUsageStyle(salaryLines, 10, 10, 1.1)}">${salaryLines.join('\n')}</span>
         </article>
         <article class="voucher-page" style="--voucher-offset-x:10mm;--voucher-offset-y:10mm;--voucher-font-scale:1.1">
-          <span class="voucher-item unit-name">测试学校</span>
+          <span class="voucher-item unit-name" data-field="单位名称">测试学校</span>
           <span class="voucher-item voucher-year">2026</span>
           <span class="voucher-item amount-number reimburse-number">13,000.00</span>
-          <span class="voucher-item voucher-total-pages" style="${computePagesStyle(17, 10, 1.1)}">17</span>
+          <span class="voucher-item voucher-total-pages" data-field="附件张数" style="${computePagesStyle(17, 10, 1.1)}">17</span>
           <span class="voucher-item voucher-usage-print" style="${computeUsageStyle(insuranceLines, 10, 10, 1.1)}">${insuranceLines.join('\n')}</span>
         </article>
         <article class="voucher-page" style="--voucher-offset-x:20mm;--voucher-offset-y:10mm;--voucher-font-scale:1.1">
-          <span class="voucher-item unit-name">测试学校</span>
+          <span class="voucher-item unit-name" data-field="单位名称">测试学校</span>
           <span class="voucher-item voucher-year">2026</span>
           <span class="voucher-item amount-number reimburse-number">13,000.00</span>
-          <span class="voucher-item voucher-total-pages" style="${computePagesStyle(17, 20, 1.1)}">17</span>
+          <span class="voucher-item voucher-total-pages" data-field="附件张数" style="${computePagesStyle(17, 20, 1.1)}">17</span>
           <span class="voucher-item voucher-usage-print" style="${computeUsageStyle(insuranceLines, 20, 10, 1.1)}">${insuranceLines.join('\n')}</span>
         </article>
       </div></section></section>
       <script>document.querySelectorAll('*').forEach(el => el.setAttribute('data-v-voucher-test', ''))</script>`
+    // 使用生产检查函数在 Chromium 中测量文字。保留第 3 页越界样张作坐标对照，
+    // 直接生成 PDF 仅用于测试，实际打印入口必须拒绝这页。
+    buildSync({
+      entryPoints: [resolve('src/renderer/src/monthly-payroll/voucherPrintBounds.ts')],
+      bundle: true, globalName: 'bounds', outfile: join(dir, 'bounds.js')
+    })
+    writeFileSync(join(dir, 'check.js'), `
+      (async () => {
+        await document.fonts.ready
+        const stack = document.querySelector('.voucher-stack')
+        const [salary, insurance] = stack.querySelectorAll('.voucher-page')
+        const check = pages => {
+          try { bounds.assertVoucherPrintBounds(stack, 3, pages); return 'OK' }
+          catch (error) { return error.message }
+        }
+        const results = { selected: check([1, 2]), all: check() }
+        salary.style.setProperty('--voucher-offset-x', '12mm')
+        results.threeDigits = check([1])
+        insurance.style.setProperty('--voucher-offset-x', '12mm')
+        results.twoDigits = check([2])
+        insurance.querySelector('.voucher-total-pages').textContent = '7'
+        insurance.style.setProperty('--voucher-offset-x', '15mm')
+        results.oneDigit = check([2])
+        salary.style.setProperty('--voucher-offset-x', '10mm')
+        const order = salary.querySelector('.order-number')
+        for (const y of [10, 20, 25]) {
+          salary.style.setProperty('--voucher-offset-y', y + 'mm')
+          results['bottom' + y] = check([1])
+        }
+        salary.style.setProperty('--voucher-offset-y', '10mm')
+        order.textContent = ''
+        order.style.left = '250mm'
+        results.empty = check([1])
+        const unit = salary.querySelector('.unit-name')
+        unit.textContent = '超长单位名称'.repeat(20)
+        results.longText = check([1])
+        return results
+      })()
+    `)
     writeFileSync(join(dir, 'fixture.html'), html)
     writeFileSync(join(dir, 'harness.cjs'), `
       const { app, BrowserWindow } = require('electron');
@@ -403,6 +444,10 @@ it('发版复核P1: 报销凭证在推荐偏移(+10mm,+10mm,1.1x)与多行/多�
         \`);
         fs.writeFileSync(path.join(__dirname, 'metrics.json'), JSON.stringify(metrics));
         fs.writeFileSync(path.join(__dirname, 'vouchers.pdf'), await win.webContents.printToPDF({ preferCSSPageSize: true, printBackground: true }));
+        const guard = fs.readFileSync(path.join(__dirname, 'bounds.js'), 'utf8');
+        const check = fs.readFileSync(path.join(__dirname, 'check.js'), 'utf8');
+        const results = await win.webContents.executeJavaScript(guard + ';' + check);
+        fs.writeFileSync(path.join(__dirname, 'bounds.json'), JSON.stringify(results));
         win.destroy(); app.quit();
       }).catch(error => { console.error(error); app.exit(1); });
     `)
@@ -413,6 +458,18 @@ it('发版复核P1: 报销凭证在推荐偏移(+10mm,+10mm,1.1x)与多行/多�
     expect(result.status, result.stderr).toBe(0)
 
     const metrics = JSON.parse(readFileSync(join(dir, 'metrics.json'), 'utf8')) as Array<{ fitsRight: boolean; fitsBottom: boolean; pagesFitsRight: boolean }>
+    const bounds = JSON.parse(readFileSync(join(dir, 'bounds.json'), 'utf8'))
+    expect(bounds.selected).toBe('OK')
+    expect(bounds.all).toMatch(/第 3 页.*附件张数.*右边界.*横向偏移/)
+    for (const key of ['threeDigits', 'twoDigits', 'oneDigit']) {
+      expect(bounds[key], key).toMatch(/附件张数.*右边界.*已停止打印.*横向偏移/)
+    }
+    expect(bounds.bottom10).toBe('OK')
+    for (const key of ['bottom20', 'bottom25']) {
+      expect(bounds[key], key).toMatch(/支票金额.*下边界.*已停止打印.*纵向偏移/)
+    }
+    expect(bounds.empty).toBe('OK')
+    expect(bounds.longText).toContain('单位名称')
     expect(metrics).toHaveLength(3)
     expect(metrics[0].fitsRight && metrics[0].fitsBottom && metrics[0].pagesFitsRight).toBe(true)
     expect(metrics[1].fitsRight && metrics[1].fitsBottom && metrics[1].pagesFitsRight).toBe(true)

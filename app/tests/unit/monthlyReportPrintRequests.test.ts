@@ -157,6 +157,8 @@ describe('R-PRINT-20261017-01 月度报表真实请求与历史来源', () => {
     const bindings = {
       availablePrintAllSheets: { value: ['报销凭证'] }, resolveSalaryPrintPaths: () => null,
       printSettings: { value: settings() }, printing: { value: false }, activeReportSheet,
+      activeSheet: { get value() { return { name: activeReportSheet.value } } },
+      voucherStack: { value: {} }, printablePageCountForSheet: () => 1, assertVoucherPrintBounds: vi.fn(),
       salaryPdfExporting: { value: false }, report: { value: { period: '2026-10', sheets: [] } },
       printPageRangeText: { value: '' },
       voucherPrintProfile: { value: { fontFamily: '', fontScale: 1.1, offsetXmm: 10, offsetYmm: 10 } },
@@ -174,13 +176,68 @@ describe('R-PRINT-20261017-01 月度报表真实请求与历史来源', () => {
       printCurrentViewForSheet: async () => { sentPageCounts.push(voucherPrintTotalPages.value) },
       sendOrdinaryReportToPrinter: vi.fn(), window: { salaryApi: { printSalaryWorkbookHtml: vi.fn() } }, ElMessage: messages
     }
-    api = componentFunctions(['printAllReports', 'refreshVoucherPrintTotalPages', 'printContextKey', 'assertPrintContext'], bindings)
+    api = componentFunctions(['printAllReports', 'prepareVoucherPrint', 'refreshVoucherPrintTotalPages', 'printContextKey', 'assertPrintContext'], bindings)
     const job = api.printAllReports()
     await new Promise<void>((resolve) => setImmediate(resolve))
     releaseBackground?.({ totalPages: 24 })
     await job
     expect(sentPageCounts).toEqual([24])
     expect(messages.error).not.toHaveBeenCalled()
+  })
+
+  it('凭证越界时单打和全部打印均不发任务，修正后按原顺序打印', async () => {
+    const activeReportSheet = { value: '报销凭证' }
+    const printing = { value: false }
+    const printPageRangeText = { value: '2' }
+    const sent: string[] = []
+    const error = vi.fn()
+    const message = '报销凭证第 2 页「附件张数」超出右边界，已停止打印'
+    const check = vi.fn<() => void>().mockImplementation(() => { throw new Error(message) })
+    const removeStyle = vi.fn()
+    const bindings = {
+      activeReportSheet, printing, printPageRangeText, isVoucherPrintSheet, normalizeSalaryPrintPaper,
+      activeSheet: { get value() { return { name: activeReportSheet.value } } },
+      printSettings: { value: settings() }, currentPrinterName: { value: '虚构针打' },
+      availablePrintAllSheets: { value: ['五险一金', '报销凭证', '退休房补'] },
+      isSalaryWebPreviewActive: { value: false }, isOrdinaryHtmlPreviewActive: { value: false },
+      salaryPdfExporting: { value: false }, voucherPrintProfile: { value: { fontFamily: '' } },
+      allReportPrintProfiles: { value: {} }, report: { value: {} }, resolveSalaryPrintPaths: () => ({ salaryWorkbookPath: '工资.xlsx' }),
+      document: { fonts: { ready: Promise.resolve() } }, nextTick: async () => {},
+      ensurePrintFontAvailable: async () => {}, refreshVoucherPrintTotalPages: async () => true,
+      voucherStack: { value: {} }, printablePageCountForSheet: () => 2, assertVoucherPrintBounds: check,
+      installPrintPageSelectionStyle: vi.fn(() => removeStyle), installVoucherPrintPageStyle: vi.fn(() => removeStyle),
+      sendOrdinaryReportToPrinter: async (name: string) => sent.push(name),
+      window: { salaryApi: {
+        printCurrentView: vi.fn(async () => sent.push('报销凭证')),
+        printSalaryWorkbookHtml: async () => sent.push('工资表')
+      } },
+      ElMessage: { error, success: vi.fn(), warning: vi.fn() }
+    }
+    const api = componentFunctions([
+      'printCurrentReport', 'printAllReports', 'prepareVoucherPrint', 'printCurrentViewForSheet',
+      'parsePrintPageSelection', 'currentPrintRequest', 'printContextKey', 'assertPrintContext'
+    ], bindings)
+
+    await api.printCurrentReport()
+    expect(check).toHaveBeenCalledWith(bindings.voucherStack.value, 2, [2])
+    expect(error).toHaveBeenCalledWith(message)
+    expect(printing.value).toBe(false)
+    activeReportSheet.value = '五险一金'
+    await api.printAllReports()
+    expect(check).toHaveBeenLastCalledWith(bindings.voucherStack.value, 2)
+    expect(error).toHaveBeenCalledTimes(2)
+    expect(sent).toEqual([])
+    expect(bindings.installVoucherPrintPageStyle).not.toHaveBeenCalled()
+    expect(printing.value).toBe(false)
+
+    check.mockImplementation(() => {})
+    await api.printAllReports()
+    expect(error).toHaveBeenCalledTimes(2)
+    expect(sent).toEqual(['工资表', '五险一金', '报销凭证', '退休房补'])
+    expect(bindings.window.salaryApi.printCurrentView).toHaveBeenCalledWith({
+      printerName: '虚构针打', scaleFactor: 100, pageSize: { width: 230000, height: 132000 }
+    })
+    expect(removeStyle).toHaveBeenCalledTimes(2)
   })
 
   it('临时工资重新打开预览时，设置读取期间清除旧样张并阻止发送打印或PDF', async () => {

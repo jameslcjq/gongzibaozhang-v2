@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import TemporaryPayrollPage from './TemporaryPayrollPage.vue'
+import { assertVoucherPrintBounds } from '../monthly-payroll/voucherPrintBounds'
 import { composePayrollReportSheets, type SchoolHireReportBundle } from '@shared/payrollReportComposition'
 import { computed, h, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { HIDDEN_TAB_SHEETS, INSURANCE_VOUCHER_ATTACHMENT_PAGES, PrintPageSelection, ProcessMode, VOUCHER_ATTACHMENT_PAGES_INDEX, cleanRemoteErrorMessage, clearLegacyDataSourceMode, dataSourceModeTagType, dataSourceModeText, escapeHtml, firstVisibleSheetName, formatMoney, hasSalaryPushFiles, historySocialTaxTotal, insertSalaryWebTabsBeforeRetiredHousing, installPrintPageSelectionStyle, installVoucherPrintPageStyle, isReportPrintSheet, isSalaryWebSheetName, isVoucherPrintSheet, parsePeriodKey, periodKey, pickLatestMonthRun, pushStatusTagType, pushStatusText, readLegacyDataSourceMode, reconciliationStatusText, reconciliationTagType, salaryPrintPageNumbersToRanges, salaryWorkbookSheetCandidates, shouldApplySalaryPreviewResponse, shouldApplyVoucherPageSummary, sourceKindText, splitAutomaticReportSheet } from './monthlyPayrollPageHelpers'
@@ -141,6 +142,7 @@ const payrollSettings = reactive<MonthlyPayrollSettings>({
   remoteTownshipAllowance: 0
 })
 const printing = ref(false)
+const voucherStack = ref<HTMLElement | null>(null)
 const voucherPrintTotalPages = ref<number | null>(null)
 const voucherPrintTotalPagesLoading = ref(false)
 let voucherPageSummaryRequestId = 0
@@ -1676,9 +1678,22 @@ function parsePrintPageSelection(value: string, totalPages: number): PrintPageSe
   return { ok: true, pages: Array.from(pages).sort((a, b) => a - b) }
 }
 
+async function prepareVoucherPrint(contextKey: string): Promise<void> {
+  await ensurePrintFontAvailable(voucherPrintProfile.value.fontFamily)
+  await document.fonts.ready
+  if (!await refreshVoucherPrintTotalPages()) throw new Error('附件页数计算期间排版已变化，请重新打印')
+  // 计页完成后才渲染附件张数，等待最终字体及排版再测量。
+  await document.fonts.ready
+  assertPrintContext(contextKey)
+  if (!isVoucherPrintSheet(activeSheet.value?.name)) throw new Error('当前报表已切换，请重新打印')
+}
+
 async function printCurrentViewForSheet(printerName: string, sheetName = activeSheet.value?.name): Promise<void> {
   const pageSelection = parsePrintPageSelection(printPageRangeText.value, printablePageCountForSheet(sheetName))
   if (!pageSelection.ok) throw new Error(pageSelection.message)
+  if (isVoucherPrintSheet(sheetName)) {
+    assertVoucherPrintBounds(voucherStack.value, printablePageCountForSheet(sheetName), pageSelection.pages)
+  }
   const removePageSelectionStyle = installPrintPageSelectionStyle(pageSelection.pages, sheetName)
   const removeVoucherPrintStyle = isVoucherPrintSheet(sheetName)
     ? installVoucherPrintPageStyle()
@@ -1711,11 +1726,7 @@ async function printCurrentReport(): Promise<void> {
   const sheetName = activeSheet.value.name
   const contextKey = printContextKey()
   try {
-    if (isVoucherPrintSheet(sheetName)) {
-      await ensurePrintFontAvailable(voucherPrintProfile.value.fontFamily)
-      await document.fonts.ready
-      if (!await refreshVoucherPrintTotalPages()) throw new Error('附件页数计算期间排版已变化，请重新打印')
-    }
+    if (isVoucherPrintSheet(sheetName)) await prepareVoucherPrint(contextKey)
     assertPrintContext(contextKey)
     if (activeSheet.value?.name !== sheetName) throw new Error('当前报表已切换，请重新打印')
     await printCurrentViewForSheet(printerName, sheetName)
@@ -1872,22 +1883,33 @@ async function printAllReports(): Promise<void> {
   }
   const needsReport =
     Boolean(htmlPaths) || targets.some((name) => !isVoucherPrintSheet(name))
-  const needsVoucher = targets.some((name) => isVoucherPrintSheet(name))
+  const voucherSheet = targets.find(isVoucherPrintSheet)
   if (needsReport && !printSettings.value.reportPrinterName) {
     ElMessage.warning('请先选择报表打印机')
     return
   }
-  if (needsVoucher && !printSettings.value.voucherPrinterName) {
+  if (voucherSheet && !printSettings.value.voucherPrinterName) {
     ElMessage.warning('请先选择报销凭证打印机')
     return
   }
   printing.value = true
+  if (voucherSheet) {
+    // 全部打印不沿用当前视图的页码。切页会重置页码，先同步再记录打印上下文。
+    printPageRangeText.value = ''
+    activeReportSheet.value = voucherSheet
+  }
   const contextKey = printContextKey()
   const reportPrinterName = printSettings.value.reportPrinterName
   const voucherPrinterName = printSettings.value.voucherPrinterName
   const paper = normalizeSalaryPrintPaper(printSettings.value.salaryPaper)
   const printProfiles = allReportPrintProfiles.value
   try {
+    // 首个任务发送前预检整批凭证，避免前面的工资表已出纸才发现越界。
+    if (voucherSheet) {
+      await nextTick()
+      await prepareVoucherPrint(contextKey)
+      assertVoucherPrintBounds(voucherStack.value, printablePageCountForSheet(voucherSheet))
+    }
     let count = 0
     // 普通报表与工资表使用同一 HTML 排版服务；凭证按固定物理纸型套打。
     // 注意用 resolveSalaryPrintPaths（带归档回退），历史报表下 salarySourcePath 为空时也能取到工资表。
@@ -1902,13 +1924,6 @@ async function printAllReports(): Promise<void> {
     for (const name of targets) {
       assertPrintContext(contextKey)
       if (isVoucherPrintSheet(name)) {
-        activeReportSheet.value = name
-        await nextTick()
-        await ensurePrintFontAvailable(voucherPrintProfile.value.fontFamily)
-        await document.fonts.ready
-        // 激活凭证之后再等待计页，避免切换页面的后台刷新清空刚算好的附件数。
-        if (!await refreshVoucherPrintTotalPages()) throw new Error('附件页数计算期间排版已变化，请重新打印')
-        assertPrintContext(contextKey)
         if (activeReportSheet.value !== name) throw new Error('当前报表已切换，请重新打印')
         await printCurrentViewForSheet(voucherPrinterName, name)
       } else {
@@ -3451,7 +3466,7 @@ function formatVoucherCell(row: unknown[], value: unknown, colIndex: number): st
         </table>
       </div>
 
-      <div v-else-if="activeSheet?.name === '报销凭证'" class="voucher-stack">
+      <div v-else-if="activeSheet?.name === '报销凭证'" ref="voucherStack" class="voucher-stack">
         <el-alert
           v-if="voucherPrintOverflowWarning"
           :title="voucherPrintOverflowWarning"
@@ -3468,30 +3483,30 @@ function formatVoucherCell(row: unknown[], value: unknown, colIndex: number): st
           :data-print-page-index="index + 1"
           :style="voucherPageStyle"
         >
-          <span class="voucher-item unit-name">{{ row[1] }}</span>
-          <span class="voucher-item voucher-year">{{ row[10] }}</span>
-          <span class="voucher-item voucher-month">{{ row[11] }}</span>
-          <span class="voucher-item voucher-day">{{ row[12] }}</span>
+          <span class="voucher-item unit-name" data-field="单位名称">{{ row[1] }}</span>
+          <span class="voucher-item voucher-year" data-field="年">{{ row[10] }}</span>
+          <span class="voucher-item voucher-month" data-field="月">{{ row[11] }}</span>
+          <span class="voucher-item voucher-day" data-field="日">{{ row[12] }}</span>
 
-          <span class="voucher-item amount-upper reimburse-upper">{{ voucherUpperAmount(row, 2) }}</span>
-          <span class="voucher-item amount-number reimburse-number">{{ voucherAmount(row[2]) }}</span>
-          <span class="voucher-item amount-upper unpaid-upper">{{ voucherUpperAmount(row, 3) }}</span>
-          <span class="voucher-item amount-number unpaid-number">{{ voucherAmount(row[3]) }}</span>
-          <span class="voucher-item amount-upper actual-upper">{{ voucherUpperAmount(row, 4) }}</span>
-          <span class="voucher-item amount-number actual-number">{{ voucherAmount(row[4]) }}</span>
-          <span class="voucher-item amount-upper order-upper">{{ voucherUpperAmount(row, 4) }}</span>
-          <span class="voucher-item amount-number order-number">{{ voucherAmount(row[4]) }}</span>
-          <span class="voucher-item amount-upper transfer-upper">{{ Number(row[6] || 0) ? voucherUpperAmount(row, 6) : '' }}</span>
-          <span class="voucher-item amount-number transfer-number">{{ voucherAmount(row[6]) }}</span>
+          <span class="voucher-item amount-upper reimburse-upper" data-field="报销金额（大写）">{{ voucherUpperAmount(row, 2) }}</span>
+          <span class="voucher-item amount-number reimburse-number" data-field="报销金额（小写）">{{ voucherAmount(row[2]) }}</span>
+          <span class="voucher-item amount-upper unpaid-upper" data-field="未付金额（大写）">{{ voucherUpperAmount(row, 3) }}</span>
+          <span class="voucher-item amount-number unpaid-number" data-field="未付金额（小写）">{{ voucherAmount(row[3]) }}</span>
+          <span class="voucher-item amount-upper actual-upper" data-field="实付金额（大写）">{{ voucherUpperAmount(row, 4) }}</span>
+          <span class="voucher-item amount-number actual-number" data-field="实付金额（小写）">{{ voucherAmount(row[4]) }}</span>
+          <span class="voucher-item amount-upper order-upper" data-field="支票金额（大写）">{{ voucherUpperAmount(row, 4) }}</span>
+          <span class="voucher-item amount-number order-number" data-field="支票金额（小写）">{{ voucherAmount(row[4]) }}</span>
+          <span class="voucher-item amount-upper transfer-upper" data-field="转账金额（大写）">{{ Number(row[6] || 0) ? voucherUpperAmount(row, 6) : '' }}</span>
+          <span class="voucher-item amount-number transfer-number" data-field="转账金额（小写）">{{ voucherAmount(row[6]) }}</span>
 
           <span
             v-if="voucherPrintTotalPagesForRow(row) !== null"
-            class="voucher-item voucher-total-pages"
+            class="voucher-item voucher-total-pages" data-field="附件张数"
             :style="voucherTotalPagesStyle(row)"
           >
             {{ voucherPrintTotalPagesForRow(row) }}
           </span>
-          <span class="voucher-item voucher-usage-print" :style="voucherUsagePrintStyle(row)">{{ voucherUsagePrintText(row) }}</span>
+          <span class="voucher-item voucher-usage-print" data-field="用途明细" :style="voucherUsagePrintStyle(row)">{{ voucherUsagePrintText(row) }}</span>
         </article>
       </div>
 
