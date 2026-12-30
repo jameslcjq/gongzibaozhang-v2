@@ -17,7 +17,8 @@ import { assertDevelopmentExternalAction, isIsolatedDevelopment } from '../confi
 import { dataRoot } from '../config/paths'
 import { buildSchoolTeacherIndex, getEnrichedArchivePageDetail } from './archiveAutoMatchService'
 import { checkArchiveArithmetic } from '../../shared/archiveArithmetic'
-import { getArchiveBatchMetadata, getArchivePageBusinessYear, listArchiveBatches, listArchiveBatchPages } from './archiveService'
+import { getArchiveBatchMetadata, getArchivePageBusinessYear, isPerspectiveReviewPending, listArchiveBatches, listArchiveBatchPages } from './archiveService'
+import { computePageWhitelistMaskLayout } from './archivePublishService'
 
 import { getHardwareIdentity } from './hardwareFingerprint'
 import { getSavedLicenseKey } from './licenseService'
@@ -1097,6 +1098,8 @@ function hasBlockingCalibrationIssue(row: ArchivePageDetail['rows'][number]): bo
 
 function isAutomaticPageReady(detail:ArchivePageDetail):boolean {
   if(!detail.page.runCount || detail.orientationReview || !detail.layoutMeta?.bands.length || detail.layoutMeta.templateVerified===false) return false
+  if(isPerspectiveReviewPending(detail.layoutMeta)) return false
+  if(computePageWhitelistMaskLayout(detail)?.maskBlockedReason) return false
   const latestRows = detail.rows.filter(r=>r.runId===detail.runs.at(-1)?.runId)
   const hasBlocking = latestRows.some(r=>
     (['duplicate_name','suspected_void'].includes(r.matchStatus??'') ||
@@ -1215,6 +1218,9 @@ async function publishArchivePageToHubLocked(
   }
 
   if(getArchivePageBusinessYear(db,unitId,input.pageId)===0)throw new Error('归属年份仍待确认，请确认整页年份后发布')
+  if(isPerspectiveReviewPending(detail.layoutMeta))throw new Error('本页经透视矫正重识，需人工确认复核后才允许发布')
+  const maskCheck = computePageWhitelistMaskLayout(detail)
+  if(maskCheck?.maskBlockedReason)throw new Error(maskCheck.maskBlockedReason)
   if(detail.layoutMeta?.templateVerified===false || (detail.layoutMeta?.templateVerified===true && detail.rows.some(r=>r.runId===detail.runs.at(-1)?.runId&&r.matchStatus==='ready'&&(hasBlockingCalibrationIssue(r)||checkArchiveArithmetic(r.latestRevision?.reviewedCells??r.rawCells,detail.layoutMeta!.headings).conflict)))){
     throw new Error('表格版式或金额算式仍待确认，不允许自动或手工发布该页')
   }

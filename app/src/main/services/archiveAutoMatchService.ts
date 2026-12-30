@@ -1,4 +1,5 @@
 import { cleanArchiveName, cleanArchiveNumber } from '../../shared/archiveName'
+import { isArchiveNonPersonRow } from '../../shared/archiveArithmetic'
 import { createHash, randomUUID } from 'node:crypto'
 import type { Database } from 'better-sqlite3'
 import type {
@@ -258,7 +259,7 @@ export function extractRowStructuredSummary(
 
   const firstThree = safeCells.slice(0, 3).join('')
   const isSummaryRow =
-    isSummaryRowText(name) || isSummaryRowText(firstThree) || isOcrTableHeaderRow(safeCells)
+    isSummaryRowText(name) || isSummaryRowText(firstThree) || isOcrTableHeaderRow(safeCells) || isArchiveNonPersonRow(safeCells)
 
   const fields: Record<string, string> = {}
   const maxLen = Math.max(safeCells.length, normHeadings.length)

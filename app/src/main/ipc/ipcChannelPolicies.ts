@@ -83,6 +83,7 @@ export const IPC_CHANNEL_POLICIES: Record<string, IpcChannelPolicy> = {
   "payroll-archive:fix-row-and-rematch": {"module":"archive","action":"payroll-archive:fix-row-and-rematch","permission":"archive.review","audit":true,"sensitiveLevel":"sensitive"},
   "payroll-archive:set-row-local-only": {"module":"archive","action":"payroll-archive:set-row-local-only","permission":"archive.review","audit":true,"sensitiveLevel":"sensitive"},
   "payroll-archive:dismiss-suspected-void": {"module":"archive","action":"payroll-archive:dismiss-suspected-void","permission":"archive.review","audit":true,"sensitiveLevel":"sensitive"},
+  "payroll-archive:confirm-perspective-review": {"module":"archive","action":"payroll-archive:confirm-perspective-review","permission":"archive.review","audit":true,"sensitiveLevel":"sensitive"},
   "payroll-archive:get-mask-layout": {"module":"archive","action":"payroll-archive:get-mask-layout","permission":"archive.view","sensitiveLevel":"sensitive"},
   "payroll-archive:auto-sync-targets": {"module":"archive","action":"payroll-archive:auto-sync-targets","permission":"archive.review","sensitiveLevel":"sensitive"},
   "payroll-archive:auto-backup": {"module":"archive","action":"payroll-archive:auto-backup","permission":"archive.export","sensitiveLevel":"restricted"},

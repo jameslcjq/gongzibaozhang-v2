@@ -860,6 +860,30 @@ function parseLayoutJob(job?: { payload_json: string }): ArchivePageOcrLayoutMet
       return null
     }
     const turn = Number(parsed.turn)
+    const parseQuad = (q: unknown): [[number, number], [number, number], [number, number], [number, number]] | null => {
+      if (!Array.isArray(q) || q.length !== 4) return null
+      const pts: Array<[number, number]> = []
+      for (const p of q) {
+        if (!Array.isArray(p) || p.length !== 2) return null
+        const x = Number(p[0]), y = Number(p[1])
+        if (!Number.isFinite(x) || !Number.isFinite(y)) return null
+        pts.push([x, y])
+      }
+      return pts as [[number, number], [number, number], [number, number], [number, number]]
+    }
+    const rawQuads = Array.isArray(parsed.rowQuads) ? parsed.rowQuads.map(parseQuad) : null
+    const rowQuads = rawQuads && rawQuads.every((q): q is NonNullable<typeof q> => q !== null) ? rawQuads : undefined
+    const rawInv = Array.isArray(parsed.perspectiveInvMatrix) && parsed.perspectiveInvMatrix.length === 3 &&
+      parsed.perspectiveInvMatrix.every((row) => Array.isArray(row) && row.length === 3 && row.every((n) => typeof n === 'number' && Number.isFinite(n)))
+      ? (parsed.perspectiveInvMatrix as number[][])
+      : undefined
+    const perspectiveCorrected = typeof parsed.perspectiveCorrected === 'boolean' ? parsed.perspectiveCorrected : undefined
+    const perspectiveReviewStatus =
+      parsed.perspectiveReviewStatus === 'pending' || parsed.perspectiveReviewStatus === 'confirmed'
+        ? parsed.perspectiveReviewStatus
+        : perspectiveCorrected
+          ? 'pending'
+          : undefined
     return {
       runId: parsed.runId,
       template: String(parsed.template ?? ''),
@@ -880,11 +904,77 @@ function parseLayoutJob(job?: { payload_json: string }): ArchivePageOcrLayoutMet
       mergedNameLinks:Array.isArray(parsed.mergedNameLinks)?parsed.mergedNameLinks as ArchivePageOcrLayoutMeta['mergedNameLinks']:undefined,
       suspectedVoidIndices: Array.isArray(parsed.suspectedVoidIndices)
         ? parsed.suspectedVoidIndices.filter((n): n is number => Number.isInteger(n) && n >= 0)
-        : []
+        : [],
+      ...(perspectiveCorrected !== undefined ? { perspectiveCorrected } : {}),
+      ...(perspectiveReviewStatus !== undefined ? { perspectiveReviewStatus } : {}),
+      ...(typeof parsed.perspectiveReviewedAt === 'string' && parsed.perspectiveReviewedAt ? { perspectiveReviewedAt: parsed.perspectiveReviewedAt } : {}),
+      ...(typeof parsed.perspectiveReviewedBy === 'string' && parsed.perspectiveReviewedBy ? { perspectiveReviewedBy: parsed.perspectiveReviewedBy } : {}),
+      ...(parsed.perspectiveFallbackMeta && typeof parsed.perspectiveFallbackMeta === 'object'
+        ? { perspectiveFallbackMeta: parsed.perspectiveFallbackMeta as ArchivePageOcrLayoutMeta['perspectiveFallbackMeta'] }
+        : {}),
+      ...(rowQuads ? { rowQuads } : {}),
+      ...(rawInv ? { perspectiveInvMatrix: rawInv } : {})
     }
   } catch {
     return null
   }
+}
+
+export function isPerspectiveReviewPending(meta?: ArchivePageOcrLayoutMeta | null): boolean {
+  return Boolean(meta?.perspectiveCorrected === true && meta.perspectiveReviewStatus !== 'confirmed')
+}
+
+export function confirmArchivePagePerspectiveReview(
+  db: Database,
+  unitId: string,
+  pageId: string,
+  actor: string
+): ArchivePageDetail {
+  const cleanActor = requireActor(actor)
+  const cleanPageId = String(pageId ?? '').trim()
+  if (!cleanPageId) throw new Error('缺少档案页标识，无法确认透视矫正复核。')
+
+  const job = db
+    .prepare<[string, string], { job_id: string; payload_json: string }>(
+      `SELECT job_id, payload_json
+       FROM archive_jobs
+       WHERE unit_id = ? AND job_kind = 'ocr' AND target_ref = ? AND status = 'succeeded'
+       ORDER BY rowid DESC
+       LIMIT 1`
+    )
+    .get(unitId, cleanPageId)
+  if (!job?.payload_json) {
+    throw new Error('未找到本页的识别结果，无法确认透视矫正复核。')
+  }
+  const parsed = JSON.parse(job.payload_json) as Record<string, unknown>
+  if (parsed.perspectiveCorrected !== true) {
+    return getArchivePageDetail(db, unitId, cleanPageId)
+  }
+  const now = new Date().toISOString()
+  parsed.perspectiveReviewStatus = 'confirmed'
+  parsed.perspectiveReviewedAt = now
+  parsed.perspectiveReviewedBy = cleanActor
+
+  db.transaction(() => {
+    db.prepare(
+      `UPDATE archive_jobs
+       SET payload_json = ?, updated_at = CURRENT_TIMESTAMP
+       WHERE unit_id = ? AND job_id = ?`
+    ).run(JSON.stringify(parsed), unitId, job.job_id)
+    db.prepare(
+      `INSERT INTO archive_activity(unit_id, activity_id, action, actor, target_type, target_id, basis_ref, detail_json)
+       VALUES(?, ?, 'confirm_perspective_review', ?, 'page', ?, ?, ?)`
+    ).run(
+      unitId,
+      randomUUID(),
+      cleanActor,
+      cleanPageId,
+      job.job_id,
+      JSON.stringify({ runId: parsed.runId ?? '', confirmedAt: now })
+    )
+  })()
+
+  return getArchivePageDetail(db, unitId, cleanPageId)
 }
 
 export function getArchivePageDetail(db: Database, unitId: string, pageId: string): ArchivePageDetail {

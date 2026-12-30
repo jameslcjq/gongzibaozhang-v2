@@ -139,6 +139,17 @@ export type ArchiveDocumentMetadata = {
   backpayEndYm?: string
 }
 
+export type ArchiveQuad = [[number, number], [number, number], [number, number], [number, number]]
+
+export type ArchivePerspectiveFallbackMeta = {
+  attemptedTurns: Array<0 | 1 | 2 | 3>
+  skippedTurns: Array<0 | 1 | 2 | 3>
+  errors?: string[]
+  elapsedMs: number
+  adopted: boolean
+  ambiguous?: boolean
+}
+
 export type ArchivePageOcrLayoutMeta = {
   runId: string
   template: string
@@ -154,6 +165,13 @@ export type ArchivePageOcrLayoutMeta = {
   document?: ArchiveDocumentMetadata
   templateVerified?: boolean
   mergedNameLinks?: Array<{rowIndex:number;nameRowIndex:number}>
+  perspectiveCorrected?: boolean
+  perspectiveReviewStatus?: 'pending' | 'confirmed'
+  perspectiveReviewedAt?: string
+  perspectiveReviewedBy?: string
+  perspectiveFallbackMeta?: ArchivePerspectiveFallbackMeta
+  rowQuads?: ArchiveQuad[]
+  perspectiveInvMatrix?: number[][]
 }
 
 export type ArchiveRowMatchStatus =
@@ -562,7 +580,9 @@ export type ArchivePageWhitelistMaskLayout = {
   headerBox: ArchiveMaskRect
   footerStampBoxes: ArchiveMaskRect[]
   rowBoxes: Record<string, ArchiveMaskRect>
+  rowCoverBoxes?: Record<string, ArchiveMaskRect>
   summaryRowIds: string[]
+  maskBlockedReason?: string
 }
 
 export type ArchiveBatchPublishStatus = 'draft' | 'published' | 'recalled'
@@ -572,6 +592,7 @@ export type ArchiveBatchIssueKind =
   | 'suspected_void'
   | 'unmatched'
   | 'unknown_layout'
+  | 'perspective_review_pending'
   | 'arithmetic_mismatch'
   | 'standard_mismatch'
   | 'required_missing'

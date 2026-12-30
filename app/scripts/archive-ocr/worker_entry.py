@@ -84,6 +84,7 @@ def _parse_cli_flags(argv):
     forced_turn = None
     skip_no_grid = False
     fast_probe = False
+    perspective_fallback = False
     for arg in argv[2:]:
         if arg.startswith("--turn="):
             raw = arg.split("=", 1)[1].strip()
@@ -95,7 +96,9 @@ def _parse_cli_flags(argv):
             skip_no_grid = True
         elif arg == "--fast-probe":
             fast_probe = True
-    return forced_turn, skip_no_grid, fast_probe
+        elif arg == "--perspective-fallback":
+            perspective_fallback = True
+    return forced_turn, skip_no_grid, fast_probe, perspective_fallback
 
 
 _IMAGE_CACHE = {"sha": None, "im": None, "deskewed": None, "angle": 0.0}
@@ -304,6 +307,7 @@ sys.path.insert(0, str(base_dir))
 import core
 import grid_adapter
 import document_meta
+import perspective_fallback as perspective_fallback_mod
 
 
 changes = grid_adapter.attach(core)
@@ -311,12 +315,108 @@ changes = grid_adapter.attach(core)
 core.read_totals = lambda *args, **kwargs: []
 
 
-def recognize(data, job, forced_turn, skip_no_grid=False, fast_orientation_probe=False):
+def _recognize_perspective_fallback(raw_im, job, sha, forced_turn):
+    target_turn = int(forced_turn) if forced_turn is not None else (0 if raw_im.shape[1] >= raw_im.shape[0] else 1)
+    oriented = np.ascontiguousarray(np.rot90(raw_im, -target_turn))
+    orig_h, orig_w = oriented.shape[:2]
+
+    def _skipped_result(applied=False):
+        label = "(透视矫正未通过版式校验)" if applied else "(透视矫正未命中)"
+        return dict(
+            v=1,
+            job=job,
+            sha=sha,
+            engine=digest,
+            turn=int(target_turn),
+            angle=0.0,
+            width=int(orig_w),
+            height=int(orig_h),
+            xs=[],
+            bands=[],
+            headings=["文本待核"],
+            document={},
+            templateVerified=False,
+            suspectedVoidIndices=[],
+            mergedNameLinks=[],
+            rows=[[label]],
+            warnings=[label],
+            perspectiveFallbackSkipped=not applied,
+            perspectiveCorrected=False,
+        )
+
+    warped = perspective_fallback_mod.warp_longline_perspective(oriented)
+    if warped is None:
+        return _skipped_result(applied=False)
+
+    warped_im, m_total, map_orig_w, map_orig_h = warped
+    w_angle = _hough_deskew_angle(warped_im)
+    w_deskewed = _warp_deskew(warped_im, w_angle)
+    im, _turn, xs, bands, rows, notes, meta = _parse_at_turn(
+        core, warped_im, w_deskewed, w_angle, 0,
+        skip_no_grid=False,
+        fast_orientation_probe=False,
+    )
+    if not rows or not bands or not xs:
+        return _skipped_result(applied=True)
+    if id(xs) in changes and rows:
+        notes = ["竖线重检，请复核列位 " + note for note in notes]
+
+    headings = core.headers(len(xs) - 1, xs) if xs else ["文本待核"]
+    warnings = [(note + " " + core.validate(row, xs)).strip() if xs else note for row, note in zip(rows, notes)]
+    is_plausible, rank = _evaluate_roster_rows(xs, rows)
+    if rank[3] == 0 and rank[2] < 4:
+        return _skipped_result(applied=True)
+
+    document, headings, verified, strike, merged_links = document_meta.analyze_document(
+        core._engine, im, xs, bands, rows, warnings, headings, allow_heavy_retry=bool(is_plausible)
+    )
+    if not verified or any(re.fullmatch(r"列\d+", str(h)) for h in headings):
+        return _skipped_result(applied=True)
+
+    final_angle = float(meta.get("deskew", w_angle))
+    m_final = perspective_fallback_mod.compose_deskew_homography(
+        m_total, warped_im.shape[1], warped_im.shape[0], final_angle
+    )
+    mapped = perspective_fallback_mod.map_layout_to_original(
+        xs, bands, map_orig_w, map_orig_h, m_final, im.shape[1], im.shape[0]
+    )
+    if mapped is None:
+        return _skipped_result(applied=True)
+    orig_xs, orig_bands, row_quads, inv_matrix = mapped
+    warnings = [("透视矫正重识，请复核 " + w).strip() for w in warnings]
+    return dict(
+        v=1,
+        job=job,
+        sha=sha,
+        engine=digest,
+        turn=int(target_turn),
+        angle=0.0,
+        width=int(map_orig_w),
+        height=int(map_orig_h),
+        xs=list(map(int, orig_xs)),
+        bands=[[int(a), int(b)] for a, b in orig_bands],
+        rowQuads=row_quads,
+        perspectiveInvMatrix=inv_matrix,
+        headings=headings,
+        document=document,
+        templateVerified=True,
+        suspectedVoidIndices=strike,
+        mergedNameLinks=merged_links,
+        rows=rows,
+        warnings=warnings,
+        perspectiveFallbackSkipped=False,
+        perspectiveCorrected=True,
+    )
+
+
+def recognize(data, job, forced_turn, skip_no_grid=False, fast_orientation_probe=False, perspective_fallback=False):
     changes.clear()
     if len(data) > 12 * 1024 * 1024:
         raise ValueError("too large")
     sha = hashlib.sha256(data).hexdigest()
     raw_im, deskewed_im, deskew_angle = _decode_and_cache_image(data, sha)
+    if perspective_fallback:
+        return _recognize_perspective_fallback(raw_im, job, sha, forced_turn)
 
     if forced_turn is not None:
         try:
@@ -470,6 +570,7 @@ def serve():
         encoded = request.get("image")
         skip_no_grid = bool(request.get("skipNoGridFallback", False))
         fast_probe = bool(request.get("fastOrientationProbe", False))
+        perspective_fallback = bool(request.get("perspectiveFallback", False))
         if (not isinstance(job, str) or not 0 < len(job) <= 128
                 or not isinstance(request_id, str) or not 0 < len(request_id) <= 128
                 or (turn is not None and (type(turn) is not int or turn not in (0, 1, 2, 3)))
@@ -478,7 +579,12 @@ def serve():
         data = base64.b64decode(encoded, validate=True)
         if not data or len(data) > MAX_IMAGE_BYTES:
             raise ValueError("invalid image length")
-        result = recognize(data, job, turn, skip_no_grid=skip_no_grid, fast_orientation_probe=fast_probe)
+        result = recognize(
+            data, job, turn,
+            skip_no_grid=skip_no_grid,
+            fast_orientation_probe=fast_probe,
+            perspective_fallback=perspective_fallback,
+        )
         result["requestId"] = request_id
         write_frame(result)
         del result
@@ -518,7 +624,12 @@ if __name__ == "__main__":
     elif len(sys.argv) == 2 and sys.argv[1] == "--stream":
         serve_legacy_stream()
     else:
-        forced_turn, skip_no_grid, fast_probe = _parse_cli_flags(sys.argv)
+        forced_turn, skip_no_grid, fast_probe, perspective_fallback = _parse_cli_flags(sys.argv)
         data = sys.stdin.buffer.read(MAX_IMAGE_BYTES + 1)
-        result = recognize(data, sys.argv[1], forced_turn, skip_no_grid=skip_no_grid, fast_orientation_probe=fast_probe)
+        result = recognize(
+            data, sys.argv[1], forced_turn,
+            skip_no_grid=skip_no_grid,
+            fast_orientation_probe=fast_probe,
+            perspective_fallback=perspective_fallback,
+        )
         sys.stdout.buffer.write(json.dumps(result, ensure_ascii=False, allow_nan=False).encode("utf-8"))

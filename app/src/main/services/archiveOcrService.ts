@@ -7,14 +7,17 @@ import type { Database } from 'better-sqlite3'
 import type {
   ArchiveBatchOcrPageItem,
   ArchiveBatchOcrResult,
+  ArchiveDocumentMetadata,
   ArchiveOcrEngineStatus,
   ArchivePageOcrResult,
+  ArchivePerspectiveFallbackMeta,
+  ArchiveQuad,
   ArchiveRowKind
 } from '../../shared/archiveTypes'
 import { ARCHIVE_MAX_ORIGINAL_BYTES, readArchiveOriginal } from './archiveStorage'
-import { recordArchiveOcrRun,saveArchiveReviewRevision,getArchivePageDetail,getArchiveUnitStandardName,exifOrientation } from './archiveService'
+import { recordArchiveOcrRun,saveArchiveReviewRevision,getArchivePageDetail,getArchiveUnitStandardName,exifOrientation,isPerspectiveReviewPending } from './archiveService'
 import { calibrateArchiveSalaryRow } from '../../shared/officialSalaryStandards'
-import { checkArchiveArithmetic } from '../../shared/archiveArithmetic'
+import { checkArchiveArithmetic, isArchiveNonPersonRow } from '../../shared/archiveArithmetic'
 import { detectSuspectedVoidRowIndices } from './archiveStrikethrough'
 import { ArchiveOcrPersistentWorkerPool, resolveArchiveOcrPoolSize } from './archiveOcrPersistentWorker'
 
@@ -23,8 +26,6 @@ export const ARCHIVE_OCR_EXPECTED_ENGINE_SHA256 =
 
 const MAX_STDOUT_BYTES = 2 * 1024 * 1024
 const DEFAULT_OCR_TIMEOUT_MS = 90_000
-
-import type { ArchiveDocumentMetadata } from '../../shared/archiveTypes'
 
 export type ArchiveOcrWorkerPayload = {
   v: 1
@@ -46,6 +47,10 @@ export type ArchiveOcrWorkerPayload = {
   mergedNameLinks?: Array<{rowIndex:number;nameRowIndex:number}>
   skippedNoGrid?: boolean
   fastRejectedOrientation?: boolean
+  perspectiveFallbackSkipped?: boolean
+  perspectiveCorrected?: boolean
+  rowQuads?: ArchiveQuad[]
+  perspectiveInvMatrix?: number[][]
 }
 
 export type ArchiveOcrRuntimeConfig = {
@@ -156,6 +161,21 @@ export function validateArchiveOcrPayload(
     r.mergedNameLinks.some(l=>!l||!Number.isInteger(l.rowIndex)||!Number.isInteger(l.nameRowIndex)||l.rowIndex<0||l.nameRowIndex<=l.rowIndex||l.nameRowIndex>=(rows as unknown[]).length)))throw new Error('合并姓名行位置无效')
   if(r.skippedNoGrid!==undefined&&typeof r.skippedNoGrid!=='boolean')throw new Error('无网格快筛标志无效')
   if(r.fastRejectedOrientation!==undefined&&typeof r.fastRejectedOrientation!=='boolean')throw new Error('方向快筛标志无效')
+  if(r.perspectiveFallbackSkipped!==undefined&&typeof r.perspectiveFallbackSkipped!=='boolean')throw new Error('透视兜底跳过标志无效')
+  if(r.perspectiveCorrected!==undefined&&typeof r.perspectiveCorrected!=='boolean')throw new Error('透视矫正标志无效')
+  if(r.rowQuads!==undefined){
+    const validQuad=(q:unknown)=>Array.isArray(q)&&q.length===4&&q.every(p=>Array.isArray(p)&&p.length===2&&
+      typeof p[0]==='number'&&typeof p[1]==='number'&&Number.isFinite(p[0])&&Number.isFinite(p[1])&&
+      p[0]>=0&&p[0]<=width&&p[1]>=0&&p[1]<=height)
+    if(!Array.isArray(r.rowQuads)||r.rowQuads.length!==(bands as unknown[]).length||!r.rowQuads.every(validQuad)){
+      throw new Error('透视行四边形坐标校验失败')
+    }
+  }
+  if(r.perspectiveInvMatrix!==undefined){
+    const validMat=Array.isArray(r.perspectiveInvMatrix)&&r.perspectiveInvMatrix.length===3&&
+      r.perspectiveInvMatrix.every(row=>Array.isArray(row)&&row.length===3&&row.every(n=>typeof n==='number'&&Number.isFinite(n)))
+    if(!validMat)throw new Error('逆透视矩阵格式无效')
+  }
   return r as unknown as ArchiveOcrWorkerPayload
 }
 
@@ -353,6 +373,7 @@ export function invokeArchiveOcrWorker(
     forcedTurn?: 0 | 1 | 2 | 3
     skipNoGridFallback?: boolean
     fastOrientationProbe?: boolean
+    perspectiveFallback?: boolean
     timeoutMs?: number
     signal?: AbortSignal
   }
@@ -381,6 +402,7 @@ export function invokeArchiveOcrWorker(
       turn: options.forcedTurn,
       skipNoGridFallback: options.skipNoGridFallback,
       fastOrientationProbe: options.fastOrientationProbe,
+      perspectiveFallback: options.perspectiveFallback,
       timeoutMs,
       signal: options.signal,
       validate: raw => {
@@ -408,7 +430,8 @@ export function invokeArchiveOcrWorker(
     const turnArgs = [
       ...(options.forcedTurn !== undefined ? [`--turn=${options.forcedTurn}`] : []),
       ...(options.skipNoGridFallback ? ['--skip-no-grid'] : []),
-      ...(options.fastOrientationProbe ? ['--fast-probe'] : [])
+      ...(options.fastOrientationProbe ? ['--fast-probe'] : []),
+      ...(options.perspectiveFallback ? ['--perspective-fallback'] : [])
     ]
     const spawnArgs = options.runtime.executablePath
       ? [options.jobId, ...turnArgs]
@@ -703,10 +726,10 @@ export async function recognizeArchiveOrientation(
   accepted.sort((a,b)=>b.score-a.score)
   if(accepted.length){
     if(accepted.length===1||accepted[1].score<accepted[0].score*.8)return {accepted:true as const,page:accepted[0].page}
-    return {accepted:false as const,page:accepted[0].page,message:'多个方向存在相近的可靠行证据，待人工确认原件方向'}
+    return {accepted:false as const,ambiguousOrientation:true as const,page:accepted[0].page,message:'多个方向存在相近的可靠行证据，待人工确认原件方向'}
   }
   const prefix=forcedTurn===undefined?'四个方向均未可靠识别':'指定方向未可靠识别'
-  return {accepted:false as const,page:best,message:prefix+'，待人工核验'+(best||!lastError?'':'：'+lastError)}
+  return {accepted:false as const,ambiguousOrientation:false as const,page:best,message:prefix+'，待人工核验'+(best||!lastError?'':'：'+lastError)}
 }
 
 export function cancelArchiveOcrJob(jobId: string): boolean {
@@ -1080,6 +1103,7 @@ export function loadBatchVerifiedPeerMetas(
     try {
       const parsed = JSON.parse(row.payload_json) as Record<string, unknown>
       if (parsed.templateVerified !== true || parsed.runId !== row.run_id) continue
+      if (parsed.perspectiveCorrected === true && parsed.perspectiveReviewStatus !== 'confirmed') continue
       const doc = parsed.document && typeof parsed.document === 'object'
         ? (parsed.document as NonNullable<ReturnType<typeof getArchivePageDetail>['layoutMeta']>['document'])
         : undefined
@@ -1207,7 +1231,7 @@ function persistOcrResult(
   actor: string,
   candidate: ArchiveOcrWorkerPayload,
   suspectedVoidIndices: number[],
-  job?: { jobId: string; attempts: number }
+  job?: { jobId: string; attempts: number; perspectiveFallbackMeta?: ArchivePerspectiveFallbackMeta }
 ): ArchivePageOcrResult {
   const strictUnitName = getArchiveUnitStandardName(db, unitId, candidate.document?.unitName)
   const classified = classifyOcrRows(candidate)
@@ -1234,7 +1258,7 @@ function persistOcrResult(
       const calibrate = (cells: string[]) => calibrateArchiveSalaryRow(cells, candidate.headings, options)
       for (const [rowIndex, row] of classified.rows.entries()) {
         if (row.kind === 'unknown' || suspectedVoidIndices.includes(rowIndex)) continue
-        if (/合计|小计|总计|姓名/.test(row.cells.slice(0, 3).join(''))) continue
+        if (/合计|小计|总计|姓名/.test(row.cells.slice(0, 3).join('')) || isArchiveNonPersonRow(row.cells)) continue
         const strict = calibrate(row.cells)
         const corrections = strict.corrections ?? []
         const corrected = [...row.cells]
@@ -1271,7 +1295,16 @@ function persistOcrResult(
       suspectedVoidIndices,
       document: candidate.document,
       templateVerified: candidate.templateVerified,
-      mergedNameLinks: candidate.mergedNameLinks
+      mergedNameLinks: candidate.mergedNameLinks,
+      ...(candidate.perspectiveCorrected === true
+        ? {
+            perspectiveCorrected: true,
+            perspectiveReviewStatus: 'pending' as const,
+            ...(candidate.rowQuads ? { rowQuads: candidate.rowQuads } : {}),
+            ...(candidate.perspectiveInvMatrix ? { perspectiveInvMatrix: candidate.perspectiveInvMatrix } : {})
+          }
+        : {}),
+      ...(job?.perspectiveFallbackMeta ? { perspectiveFallbackMeta: job.perspectiveFallbackMeta } : {})
     })
     if (job) {
       db.prepare(
@@ -1318,7 +1351,7 @@ export async function reverifyBatchUnverifiedPagesWithPeer(
 ): Promise<string[]> {
   const sourceDetail = getArchivePageDetail(db, input.unitId, input.sourcePageId)
   const sourceMeta = sourceDetail.layoutMeta
-  if (sourceMeta?.templateVerified !== true || !sourceMeta.document?.changeType || sourceMeta.xs.length <= 1 ||
+  if (sourceMeta?.templateVerified !== true || isPerspectiveReviewPending(sourceMeta) || !sourceMeta.document?.changeType || sourceMeta.xs.length <= 1 ||
       sourceDetail.orientationReview || sourceMeta.runId !== sourceDetail.runs.at(-1)?.runId ||
       sourceDetail.runs.at(-1)?.engine === 'manual') {
     return []
@@ -1428,6 +1461,7 @@ export async function runArchivePageOcr(
 
   let attempts = 0
   let review: { turn: Turn; rows: string[][] } | undefined
+  let perspectiveFallbackMeta: ArchivePerspectiveFallbackMeta | undefined
   try {
     activeOcrJobs.set(jobId, { controller, db, unitId: input.unitId, batchId, pageId: input.pageId, headingsReady })
     input.onJobCreated?.(jobId)
@@ -1448,37 +1482,136 @@ export async function runArchivePageOcr(
       return reuseVerifiedHeadings(page, current.page.pageNo, peers ??= readPeers())
     }
     const auto = input.forcedTurn === undefined
+    const preferredTurns = auto ? getPreferredOcrTurns(original.bytes) : undefined
     const result = await recognizeArchiveOrientation(
       turn => invokeAndReuse(turn, auto),
       input.forcedTurn,
       controller.signal,
-      auto ? getPreferredOcrTurns(original.bytes) : undefined,
+      preferredTurns,
       auto ? turn => invokeAndReuse(turn, false) : undefined
     )
     if (controller.signal.aborted) throw new Error('离线 OCR 识别已取消')
-    if (!result.accepted) {
-      // 失败候选只留在任务记录，不生成正式行，不触发人员匹配及发布。
-      review = { turn: result.page?.turn ?? input.forcedTurn ?? 0, rows: result.page?.rows ?? [] }
-      throw new Error(result.message)
-    }
-    let payload = result.page
-    if (payload.templateVerified === false) {
-      // 未验证页先发信号再等同批正在处理的页，避免相互等待。已验证页在提交后发信号。
-      // 这里尚未创建行或自动绑定，手选、拖入、批量重识均可安全复用刚完成的表头。
-      releaseHeadings()
-      const pending = inBatch().filter(job => job.pageId !== input.pageId)
-      if (pending.length) {
-        let aborted!: () => void
-        const cancelled = new Promise<void>(resolve => { aborted = resolve })
-        controller.signal.addEventListener('abort', aborted, { once: true })
-        try {
-          await Promise.race([Promise.all(pending.map(job => job.headingsReady)), cancelled])
-        } finally {
-          controller.signal.removeEventListener('abort', aborted)
-        }
+
+    const tryPerspectiveFallback = async (
+      candidateTurns: readonly Turn[],
+      allowConflictCheck: boolean
+    ): Promise<{
+      page: ArchiveOcrWorkerPayload | null
+      ambiguous: boolean
+      meta: ArchivePerspectiveFallbackMeta
+    }> => {
+      const startedAt = Date.now()
+      const attemptedTurns: Turn[] = []
+      const skippedTurns: Turn[] = []
+      const errors: string[] = []
+      const acceptedCandidates: Array<{ page: ArchiveOcrWorkerPayload; score: number }> = []
+      const tried = new Set<Turn>()
+      for (const turn of candidateTurns) {
+        if (tried.has(turn)) continue
+        tried.add(turn)
         if (controller.signal.aborted) throw new Error('离线 OCR 识别已取消')
+        attemptedTurns.push(turn)
+        try {
+          const candidate = await invokeArchiveOcrWorker(original.bytes, {
+            jobId,
+            runtime,
+            forcedTurn: turn,
+            perspectiveFallback: true,
+            timeoutMs: input.timeoutMs,
+            signal: controller.signal
+          })
+          if (controller.signal.aborted) throw new Error('离线 OCR 识别已取消')
+          if (candidate.turn !== turn) {
+            errors.push(`turn=${turn}: 返回方向不一致(${candidate.turn})`)
+            continue
+          }
+          if (candidate.perspectiveFallbackSkipped) {
+            skippedTurns.push(turn)
+            continue
+          }
+          if (candidate.perspectiveCorrected !== true || candidate.templateVerified !== true) continue
+          if (candidate.headings.some((h) => /^列\d+$/.test(h))) continue
+          const evidence = archiveOrientationEvidence(candidate)
+          if (!evidence.accepted || !evidence.headerAgreement) continue
+          acceptedCandidates.push({ page: candidate, score: evidence.score })
+          if (!allowConflictCheck || (evidence.decisive && acceptedCandidates.length === 1)) {
+            break
+          }
+        } catch (error) {
+          if (controller.signal.aborted) throw error
+          errors.push(`turn=${turn}: ${error instanceof Error ? error.message : String(error)}`)
+        }
       }
-      payload = reuseVerifiedHeadings(payload, current.page.pageNo, readPeers())
+
+      acceptedCandidates.sort((a, b) => b.score - a.score)
+      const ambiguous =
+        allowConflictCheck &&
+        acceptedCandidates.length >= 2 &&
+        acceptedCandidates[1].score >= acceptedCandidates[0].score * 0.8
+      const chosen = !ambiguous && acceptedCandidates.length > 0 ? acceptedCandidates[0].page : null
+      if (chosen) attempts++
+      const meta: ArchivePerspectiveFallbackMeta = {
+        attemptedTurns,
+        skippedTurns,
+        ...(errors.length ? { errors } : {}),
+        elapsedMs: Date.now() - startedAt,
+        adopted: Boolean(chosen),
+        ...(ambiguous ? { ambiguous: true } : {})
+      }
+      return { page: chosen, ambiguous, meta }
+    }
+
+    let payload: ArchiveOcrWorkerPayload
+    if (!result.accepted) {
+      if (result.ambiguousOrientation) {
+        // 多个方向存在相近的可靠行证据：严禁由透视兜底强行选边，保留人工确认方向。
+        review = { turn: result.page?.turn ?? input.forcedTurn ?? 0, rows: result.page?.rows ?? [] }
+        throw new Error(result.message)
+      }
+      const fallbackTurns: Turn[] = input.forcedTurn !== undefined
+        ? [input.forcedTurn]
+        : result.page
+          ? [result.page.turn, ((result.page.turn + 2) % 4) as Turn]
+          : [...(preferredTurns ? preferredTurns.slice(0, 2) : ([0, 2] as const))]
+      const fallbackOutcome = await tryPerspectiveFallback(fallbackTurns, input.forcedTurn === undefined)
+      perspectiveFallbackMeta = fallbackOutcome.meta
+      if (fallbackOutcome.ambiguous) {
+        review = { turn: result.page?.turn ?? fallbackTurns[0] ?? 0, rows: result.page?.rows ?? [] }
+        throw new Error('透视矫正后多个方向存在相近的可靠行证据，待人工确认原件方向')
+      }
+      if (!fallbackOutcome.page) {
+        // 失败候选只留在任务记录，不生成正式行，不触发人员匹配及发布。
+        review = { turn: result.page?.turn ?? input.forcedTurn ?? 0, rows: result.page?.rows ?? [] }
+        throw new Error(result.message)
+      }
+      payload = fallbackOutcome.page
+    } else {
+      payload = result.page
+      if (payload.templateVerified === false) {
+        // 未验证页先发信号再等同批正在处理的页，避免相互等待。已验证页在提交后发信号。
+        // 这里尚未创建行或自动绑定，手选、拖入、批量重识均可安全复用刚完成的表头。
+        releaseHeadings()
+        const pending = inBatch().filter(job => job.pageId !== input.pageId)
+        if (pending.length) {
+          let aborted!: () => void
+          const cancelled = new Promise<void>(resolve => { aborted = resolve })
+          controller.signal.addEventListener('abort', aborted, { once: true })
+          try {
+            await Promise.race([Promise.all(pending.map(job => job.headingsReady)), cancelled])
+          } finally {
+            controller.signal.removeEventListener('abort', aborted)
+          }
+          if (controller.signal.aborted) throw new Error('离线 OCR 识别已取消')
+        }
+        payload = reuseVerifiedHeadings(payload, current.page.pageNo, readPeers())
+        if (payload.templateVerified === false) {
+          const fallbackOutcome = await tryPerspectiveFallback([payload.turn], false)
+          perspectiveFallbackMeta = fallbackOutcome.meta
+          if (fallbackOutcome.page) {
+            payload = fallbackOutcome.page
+          }
+        }
+      }
     }
     const suspectedVoidIndices = payload.suspectedVoidIndices ?? detectSuspectedVoidRowIndices(original.bytes, {
       turn: payload.turn,
@@ -1497,7 +1630,11 @@ export async function runArchivePageOcr(
           !current.rows.some(old => old.activeBinding?.bindingId === row.activeBinding?.bindingId))) {
       throw new Error('识别期间本页已有新的录入、复核或人员确认，已保留最新结果')
     }
-    return persistOcrResult(db, input.unitId, input.pageId, actor, payload, suspectedVoidIndices, { jobId, attempts })
+    return persistOcrResult(db, input.unitId, input.pageId, actor, payload, suspectedVoidIndices, {
+      jobId,
+      attempts,
+      ...(perspectiveFallbackMeta ? { perspectiveFallbackMeta } : {})
+    })
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
     const cancelled = controller.signal.aborted
@@ -1506,7 +1643,17 @@ export async function runArchivePageOcr(
        SET status = ?, error_message = ?, attempts = ?, updated_at = CURRENT_TIMESTAMP,
            payload_json = json_patch(payload_json, ?)
        WHERE unit_id = ? AND job_id = ?`
-    ).run(cancelled ? 'cancelled' : 'failed', message, attempts, JSON.stringify({ orientationReview: review }), input.unitId, jobId)
+    ).run(
+      cancelled ? 'cancelled' : 'failed',
+      message,
+      attempts,
+      JSON.stringify({
+        orientationReview: review,
+        ...(perspectiveFallbackMeta ? { perspectiveFallbackMeta } : {})
+      }),
+      input.unitId,
+      jobId
+    )
     throw error
   } finally {
     releaseHeadings()

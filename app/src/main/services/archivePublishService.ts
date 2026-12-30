@@ -17,7 +17,12 @@ import type {
   ArchiveUnitInfo
 } from '../../shared/archiveTypes'
 import { getUniqueDataOutputPath } from '../config/paths'
-import { getArchiveBatchMetadata, getArchivePageBusinessYear, listArchiveBatchPages } from './archiveService'
+import {
+  getArchiveBatchMetadata,
+  getArchivePageBusinessYear,
+  isPerspectiveReviewPending,
+  listArchiveBatchPages
+} from './archiveService'
 import { buildSchoolTeacherIndex, getEnrichedArchivePageDetail } from './archiveAutoMatchService'
 import { readArchiveOriginal } from './archiveStorage'
 
@@ -54,6 +59,114 @@ export function computePageWhitelistMaskLayout(detail: ArchivePageDetail): Archi
   if (!meta || meta.width <= 0 || meta.height <= 0) return null
 
   const { width, height, xs, bands, turn } = meta
+  const latestRunId = detail.runs[detail.runs.length - 1]?.runId ?? meta.runId
+
+  // 透视矫正页：严格使用逐行四边形外接框并向外扩张安全遮盖边距；
+  // 一旦存在相邻行外接框重叠或缺少完整四边形坐标，直接禁止脱敏预览，严防邻行泄露。
+  if (meta.perspectiveCorrected === true) {
+    const quads = meta.rowQuads
+    if (!quads || quads.length === 0 || quads.length !== bands.length) {
+      return {
+        pageId: detail.page.pageId,
+        turn,
+        width,
+        height,
+        headerBox: [0, 0, width, 0],
+        footerStampBoxes: [],
+        rowBoxes: {},
+        rowCoverBoxes: {},
+        summaryRowIds: [],
+        maskBlockedReason: '透视矫正页缺少完整四边形行定位，无法保证脱敏遮盖完整，已禁止脱敏预览，请查看原图并人工复核。'
+      }
+    }
+    const rawBboxes: ArchiveMaskRect[] = []
+    const heights: number[] = []
+    for (const q of quads) {
+      const qxs = q.map((p) => p[0])
+      const qys = q.map((p) => p[1])
+      const minX = clamp(Math.floor(Math.min(...qxs)), 0, width - 1)
+      const minY = clamp(Math.floor(Math.min(...qys)), 0, height - 1)
+      const maxX = clamp(Math.ceil(Math.max(...qxs)), minX + 1, width)
+      const maxY = clamp(Math.ceil(Math.max(...qys)), minY + 1, height)
+      rawBboxes.push([minX, minY, maxX, maxY])
+      heights.push(maxY - minY)
+    }
+    const sortedH = [...heights].sort((a, b) => a - b)
+    const medH = sortedH[Math.floor(sortedH.length / 2)] ?? 24
+    const expandY = Math.max(4, Math.round(medH * 0.08))
+    const expandX = Math.max(4, Math.round(width * 0.003))
+    const coverBboxes: ArchiveMaskRect[] = rawBboxes.map(([x0, y0, x1, y1]) => [
+      clamp(x0 - expandX, 0, width - 1),
+      clamp(y0 - expandY, 0, height - 1),
+      clamp(x1 + expandX, 1, width),
+      clamp(y1 + expandY, 1, height)
+    ])
+
+    const headerBottom = clamp(Math.min(...coverBboxes.map((c) => c[1])), 0, height)
+    const footerTop = clamp(Math.max(...coverBboxes.map((c) => c[3])), headerBottom, height)
+    const headerBox: ArchiveMaskRect = [0, 0, width, headerBottom]
+    const footerStampBoxes: ArchiveMaskRect[] =
+      height - footerTop >= 16 ? [[0, footerTop, width, height]] : []
+
+    let overlapDetected = headerBottom <= 0
+    if (!overlapDetected) {
+      for (let i = 0; i < rawBboxes.length && !overlapDetected; i++) {
+        for (let j = 0; j < coverBboxes.length; j++) {
+          if (i === j) continue
+          if (rawBboxes[i][1] < coverBboxes[j][3] && rawBboxes[i][3] > coverBboxes[j][1]) {
+            overlapDetected = true
+            break
+          }
+        }
+      }
+    }
+
+    const summaryRowIds: string[] = []
+    for (const row of detail.rows) {
+      if (latestRunId && row.runId !== latestRunId) continue
+      if (row.structured?.isSummaryRow) summaryRowIds.push(row.rowId)
+    }
+
+    if (overlapDetected) {
+      return {
+        pageId: detail.page.pageId,
+        turn,
+        width,
+        height,
+        headerBox,
+        footerStampBoxes,
+        rowBoxes: {},
+        rowCoverBoxes: {},
+        summaryRowIds,
+        maskBlockedReason: '透视倾斜导致行四边形外接框与邻行安全遮罩重叠，无法保证脱敏遮盖完整，已禁止脱敏预览，请查看原图四边形定位并人工复核。'
+      }
+    }
+
+    const rowBoxes: Record<string, ArchiveMaskRect> = {}
+    const rowCoverBoxes: Record<string, ArchiveMaskRect> = {}
+    for (const row of detail.rows) {
+      if (latestRunId && row.runId !== latestRunId) continue
+      const bbox = rawBboxes[row.rowIndex]
+      const cover = coverBboxes[row.rowIndex]
+      if (!bbox || !cover) continue
+      rowCoverBoxes[row.rowId] = cover
+      if (!row.structured?.isSummaryRow) {
+        rowBoxes[row.rowId] = bbox
+      }
+    }
+    return {
+      pageId: detail.page.pageId,
+      turn,
+      width,
+      height,
+      headerBox,
+      footerStampBoxes,
+      rowBoxes,
+      rowCoverBoxes,
+      summaryRowIds
+    }
+  }
+
   const firstBandTop = bands.length > 0 ? clamp(bands[0][0], 0, height) : Math.round(height * 0.28)
   const lastBandBottom = bands.length > 0 ? clamp(bands[bands.length - 1][1], firstBandTop, height) : Math.round(height * 0.88)
 
@@ -63,7 +176,6 @@ export function computePageWhitelistMaskLayout(detail: ArchivePageDetail): Archi
 
   const tableLeft = xs.length >= 2 ? clamp(xs[0], 0, width) : 0
   const tableRight = xs.length >= 2 ? clamp(xs[xs.length - 1], tableLeft + 1, width) : width
-  const latestRunId = detail.runs[detail.runs.length - 1]?.runId ?? meta.runId
 
   const rowBoxes: Record<string, ArchiveMaskRect> = {}
   const summaryRowIds: string[] = []
@@ -156,6 +268,7 @@ function persistPublishMeta(db: Database, unitId: string, meta: StoredPublishMet
 const ISSUE_KIND_ORDER: Record<ArchiveBatchIssueKind, number> = {
   duplicate_name: 0,
   suspected_void: 1,
+  perspective_review_pending: 2,
   unknown_layout: 2,
   arithmetic_mismatch: 2,
   standard_mismatch: 2,
@@ -204,6 +317,9 @@ export function getArchiveBatchPublishState(
     const latestRunId = detail.runs[detail.runs.length - 1]?.runId ?? ''
     if(detail.layoutMeta?.templateVerified===false){
       unknownLayoutRowCount++;issues.push({kind:'unknown_layout',pageId:page.pageId,pageNo:page.pageNo,name:'整页版式',changeSummary:'',note:'标题已识别，但列名及列结构未充分验证，请核对原件后重新识别'})
+    }
+    if(isPerspectiveReviewPending(detail.layoutMeta)){
+      issues.push({kind:'perspective_review_pending',pageId:page.pageId,pageNo:page.pageNo,name:'透视矫正待复核',changeSummary:'',note:'本页经 OpenCV 透视矫正重识，需人工对照原图核对并确认复核后才可发布'})
     }
     for (const row of detail.rows) {
       if (latestRunId && row.runId !== latestRunId) continue
@@ -483,9 +599,10 @@ export function buildArchiveBatchPublishPayload(
 
   for (const page of batchPages) {
     const detail = getEnrichedArchivePageDetail(db, unit.unitId, page.pageId, unit.unitKey, teachers)
-    if(getArchivePageBusinessYear(db,unit.unitId,page.pageId)===0||detail.layoutMeta?.templateVerified===false||
+    if(getArchivePageBusinessYear(db,unit.unitId,page.pageId)===0||detail.layoutMeta?.templateVerified===false||isPerspectiveReviewPending(detail.layoutMeta)||
       (detail.layoutMeta?.templateVerified===true&&detail.rows.some(r=>r.runId===detail.runs.at(-1)?.runId&&r.matchStatus==='ready'&&((r.calibration?.issues??[]).some(i=>i.kind!=='context_missing')||checkArchiveArithmetic(r.latestRevision?.reviewedCells??r.rawCells,detail.layoutMeta!.headings).conflict))))continue
     const layout = computePageWhitelistMaskLayout(detail)
+    if (layout?.maskBlockedReason) continue
     const latestRunId = detail.runs[detail.runs.length - 1]?.runId ?? ''
 
     const readyItemsForPage: ArchivePublishPayloadItem[] = []

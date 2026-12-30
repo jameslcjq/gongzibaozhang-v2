@@ -1054,7 +1054,7 @@ export function recomputeArchivePagesRules(
     const pool: Array<{ pageId: string; pageNo: number; meta: ArchivePageOcrLayoutMeta }> = []
     for (const bp of batchPages) {
       const m = getArchivePageDetail(db, unitId, bp.page_id).layoutMeta
-      if (m?.templateVerified === true && m.document?.changeType && m.xs.length > 1) {
+      if (m?.templateVerified === true && !(m.perspectiveCorrected === true && m.perspectiveReviewStatus !== 'confirmed') && m.document?.changeType && m.xs.length > 1) {
         pool.push({ pageId: bp.page_id, pageNo: bp.page_no, meta: m })
       }
     }

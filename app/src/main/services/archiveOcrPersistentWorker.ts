@@ -39,6 +39,7 @@ type Request<T> = {
   turn?: 0 | 1 | 2 | 3
   skipNoGridFallback?: boolean
   fastOrientationProbe?: boolean
+  perspectiveFallback?: boolean
   timeoutMs: number
   signal?: AbortSignal
   validate: (value: unknown) => T
@@ -80,7 +81,7 @@ export class ArchiveOcrPersistentWorker<T> {
   }
 
   invoke(input: {
-    job: string; bytes: Buffer; turn?: 0 | 1 | 2 | 3; skipNoGridFallback?: boolean; fastOrientationProbe?: boolean; timeoutMs: number;
+    job: string; bytes: Buffer; turn?: 0 | 1 | 2 | 3; skipNoGridFallback?: boolean; fastOrientationProbe?: boolean; perspectiveFallback?: boolean; timeoutMs: number;
     signal?: AbortSignal; validate: (value: unknown) => T
   }): Promise<T> {
     if (this.closed) return Promise.reject(new Error('离线 OCR 常驻进程已关闭'))
@@ -215,6 +216,7 @@ export class ArchiveOcrPersistentWorker<T> {
       }
       if (request.skipNoGridFallback) payload.skipNoGridFallback = true
       if (request.fastOrientationProbe) payload.fastOrientationProbe = true
+      if (request.perspectiveFallback) payload.perspectiveFallback = true
       const message = JSON.stringify(payload) + '\n'
       this.child.stdin.write(message)
     } catch { this.failChild('离线 OCR 输入传输中断') }
@@ -291,6 +293,7 @@ export class ArchiveOcrPersistentWorkerPool<T> {
     turn?: 0 | 1 | 2 | 3
     skipNoGridFallback?: boolean
     fastOrientationProbe?: boolean
+    perspectiveFallback?: boolean
     timeoutMs: number
     signal?: AbortSignal
     validate: (value: unknown) => T

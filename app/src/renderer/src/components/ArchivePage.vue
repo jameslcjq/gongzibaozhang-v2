@@ -735,7 +735,7 @@ function isPersonPendingIssue(issue: Pick<ArchiveUiIssue, 'kind'>): boolean {
   return issue.kind === 'unmatched' || issue.kind === 'duplicate_name'
 }
 function isPageErrorIssue(issue: Pick<ArchiveUiIssue, 'kind'>): boolean {
-  return issue.kind === 'unknown_layout' || issue.kind === 'unprocessed_page'
+  return issue.kind === 'unknown_layout' || issue.kind === 'unprocessed_page' || issue.kind === 'perspective_review_pending'
 }
 function isSalaryCheckIssue(issue: Pick<ArchiveUiIssue, 'kind'>): boolean {
   return ['arithmetic_mismatch', 'standard_mismatch', 'required_missing', 'suspected_void'].includes(issue.kind)
@@ -1705,6 +1705,8 @@ function issueKindBadge(kind: ArchiveUiIssue['kind']): { label: string; type: 'd
     case 'standard_mismatch':return {label:'标准不符',type:'warning'}
     case 'required_missing':return {label:'必填或依据待核',type:'warning'}
     case 'arithmetic_mismatch':return {label:'金额校验',type:'warning'}
+    case 'perspective_review_pending':
+      return { label: '透视待复核', type: 'warning' }
     case 'unknown_layout':
       return { label: '未知版式', type: 'warning' }
     case 'unprocessed_page':
@@ -1869,6 +1871,10 @@ async function renderWhitelistMaskCanvas(): Promise<void> {
   const layout = maskLayout.value
   const row = activeRow.value
   if (!canvas || !srcUrl || !layout || !canViewOriginal.value) return
+  if (layout.maskBlockedReason) {
+    maskPreviewError.value = layout.maskBlockedReason
+    return
+  }
   const scope = archiveScope
   const request = pageRequest
 
@@ -1933,6 +1939,7 @@ function drawArchiveMask(canvas:HTMLCanvasElement,img:HTMLImageElement,layout:Ar
       }
       if (rowsToReveal.length === 0) rowsToReveal.push(row)
     }
+    const revealedIds = new Set(rowsToReveal.map((r) => r.rowId))
     for (const revealRow of rowsToReveal) {
       const box = layout.rowBoxes[revealRow.rowId]
       if (!box) continue
@@ -1946,6 +1953,20 @@ function drawArchiveMask(canvas:HTMLCanvasElement,img:HTMLImageElement,layout:Ar
         Math.round((x1 - x0) * scaleX),
         Math.round((y1 - y0) * scaleY)
       )
+    }
+
+    // 5. 透视矫正页二次严格遮盖：对所有非目标行（含合计行）按向外扩张的四边形外接框重新盖死，严防邻行漏出。
+    if (layout.rowCoverBoxes) {
+      ctx.fillStyle = '#e5e7eb'
+      for (const [otherRowId, coverRect] of Object.entries(layout.rowCoverBoxes)) {
+        if (revealedIds.has(otherRowId)) continue
+        const [x0, y0, x1, y1] = coverRect
+        const sx = Math.max(0, Math.round(x0 * scaleX))
+        const sy = Math.max(0, Math.round(y0 * scaleY))
+        const sw = Math.max(0, Math.min(imgW - sx, Math.round((x1 - x0) * scaleX)))
+        const sh = Math.max(0, Math.min(imgH - sy, Math.round((y1 - y0) * scaleY)))
+        if (sw > 0 && sh > 0) ctx.fillRect(sx, sy, sw, sh)
+      }
     }
 
     // 5. 遮罩区域提示文字 + 斜向本人防泄密淡水印
@@ -2798,6 +2819,17 @@ async function dismissSuspectedVoid(row: ArchiveRowDetail): Promise<void> {
       pageId: target.pageId, rowId: row.rowId
     }))) return
     if (await refreshReviewedBatch(target)) ElMessage.success('已确认保留有效并重新匹配')
+  })
+}
+
+function quadToSvgPoints(quad: [[number, number], [number, number], [number, number], [number, number]]): string {
+  return quad.map(([x, y]) => `${x},${y}`).join(' ')
+}
+
+async function confirmPerspectiveReviewAction(): Promise<void> {
+  await runPageReview(async target => {
+    if (!await acceptReviewedPage(target, window.salaryApi.payrollArchive.confirmPerspectiveReview(target.pageId))) return
+    if (await refreshReviewedBatch(target)) ElMessage.success('已确认透视矫正复核结果')
   })
 }
 
@@ -3925,6 +3957,22 @@ onBeforeUnmount(() => {
             </el-button>
           </div>
 
+          <div
+            v-if="pageDetail?.layoutMeta?.perspectiveCorrected && pageDetail.layoutMeta.perspectiveReviewStatus !== 'confirmed'"
+            class="rotate-pending-bar"
+          >
+            <span>本页经 OpenCV 透视矫正重识，当前禁止发布；请对照原图四边形定位核对姓名与金额后确认复核。</span>
+            <el-button
+              v-if="canReview"
+              size="small"
+              type="warning"
+              :disabled="ocrRunning"
+              @click="confirmPerspectiveReviewAction"
+            >
+              确认复核无误
+            </el-button>
+          </div>
+
           <div class="preview-body" v-loading="originalLoading || rotatingPreview">
             <template v-if="!canViewOriginal">
               <div class="empty-hint">当前账号无原件查看权限</div>
@@ -3934,6 +3982,9 @@ onBeforeUnmount(() => {
             </template>
             <template v-else-if="previewMode === 'mask'">
               <div v-if="!maskLayout" class="empty-hint">本页尚未识别</div>
+              <div v-else-if="maskLayout.maskBlockedReason" class="empty-hint">
+                {{ maskLayout.maskBlockedReason }}
+              </div>
               <div v-else class="mask-preview-box">
                 <div class="mask-caption">
                   <strong>{{ activeRow?.matchedTeacher?.name || activeRow?.structured?.name || '未选中行' }}</strong>
@@ -3954,8 +4005,17 @@ onBeforeUnmount(() => {
                   preserveAspectRatio="none"
                 >
                   <g v-for="row in currentRunRows" :key="row.rowId">
+                    <polygon
+                      v-if="pageDetail.layoutMeta.rowQuads?.[row.rowIndex]"
+                      :points="quadToSvgPoints(pageDetail.layoutMeta.rowQuads[row.rowIndex])"
+                      :fill="rowBoxColor(row).fill"
+                      :stroke="rowBoxColor(row).stroke"
+                      stroke-width="2"
+                      style="cursor: pointer"
+                      @click="selectRow(row)"
+                    />
                     <rect
-                      v-if="pageDetail.layoutMeta.bands[row.rowIndex]"
+                      v-else-if="pageDetail.layoutMeta.bands[row.rowIndex]"
                       :x="pageDetail.layoutMeta.xs[0] ?? 0"
                       :y="pageDetail.layoutMeta.bands[row.rowIndex][0]"
                       :width="(pageDetail.layoutMeta.xs[pageDetail.layoutMeta.xs.length - 1] ?? pageDetail.layoutMeta.width) - (pageDetail.layoutMeta.xs[0] ?? 0)"
@@ -4459,6 +4519,9 @@ onBeforeUnmount(() => {
                 <el-button v-if="row.kind==='sync_failed'" size="small" type="primary" link @click="retryAfter.delete(row.pageId);scheduleAutomaticArchiveCycle()">重试连接</el-button>
                 <el-button v-else-if="canReview && ['arithmetic_mismatch','standard_mismatch','required_missing'].includes(row.kind)" size="small" link type="primary" @click="editArchiveRecord(row)">修正明细</el-button>
                 <el-button v-else-if="canReview && row.kind === 'year_unconfirmed'" size="small" type="primary" link :disabled="issueActionBusy || pageYearSaving" @click="editIssuePageYear(row)">改年份</el-button>
+                <template v-else-if="row.kind === 'perspective_review_pending'">
+                  <el-button size="small" type="warning" link @click="jumpToArchiveRow(row.batchId || selectedBatchId, row.pageId, row.rowId || '')">前往核对确认</el-button>
+                </template>
                 <template v-else-if="row.kind === 'unknown_layout' || row.kind === 'unprocessed_page'">
                   <el-button size="small" type="primary" link @click="jumpToArchiveRow(row.batchId || selectedBatchId, row.pageId, row.rowId || '')">前往原件页</el-button>
                   <el-button v-if="canCollect" size="small" link :disabled="!ocrStatus?.available || issueActionBusy || batchOcrRunning || ocrRunning" @click="runOcrForIssuePage(row)">{{ issuePageRecognized(row) ? '重识' : '识别' }}</el-button>

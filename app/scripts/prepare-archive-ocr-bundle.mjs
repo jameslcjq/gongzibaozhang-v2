@@ -139,11 +139,26 @@ try {
       throw new Error('常驻 OCR 与单次 OCR 结果不一致，拒绝启用')
     }
   }
+  const sourceFiles = {
+    'scripts/archive-lab/core.py': join(LAB_DIR, 'core.py'),
+    'scripts/archive-lab/grid_adapter.py': join(LAB_DIR, 'grid_adapter.py'),
+    'scripts/archive-ocr/worker_entry.py': join(APP_ROOT, 'scripts', 'archive-ocr', 'worker_entry.py'),
+    'scripts/archive-ocr/document_meta.py': join(APP_ROOT, 'scripts', 'archive-ocr', 'document_meta.py'),
+    'scripts/archive-ocr/perspective_fallback.py': join(APP_ROOT, 'scripts', 'archive-ocr', 'perspective_fallback.py'),
+    'scripts/archive-ocr/archive-ocr-worker.spec': SPEC_PATH
+  }
+  const sourceSha256 = Object.fromEntries(
+    Object.entries(sourceFiles).map(([rel, full]) => [
+      rel,
+      createHash('sha256').update(readFileSync(full)).digest('hex')
+    ])
+  )
   writeFileSync(join(builtDir, 'persistent-v1.json'), JSON.stringify({
     protocol: 'jsonl-v1', engineSha256: EXPECTED_CORE_SHA,
     executableSha256: createHash('sha256').update(readFileSync(builtExe)).digest('hex'),
-    gridAdapterSha256: createHash('sha256').update(readFileSync(join(builtDir, 'grid_adapter.py'))).digest('hex')
-  }))
+    gridAdapterSha256: createHash('sha256').update(readFileSync(join(builtDir, 'grid_adapter.py'))).digest('hex'),
+    sourceSha256
+  }, null, 2))
   console.log('[prepare-archive-ocr] 常驻协议三次合成图片结果与单次模式一致。')
 
   // 同盘符原子移入目标内置目录（保留 README.txt 便于仓库结构稳定）

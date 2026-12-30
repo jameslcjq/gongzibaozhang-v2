@@ -41,6 +41,7 @@ import {
   batchCreateArchivePeopleFromCandidates,
   buildArchiveAuditSummary,
   confirmArchiveBinding,
+  confirmArchivePagePerspectiveReview,
   createArchivePerson,
   deleteArchivePages,
   ensureArchiveUnit,
@@ -808,6 +809,19 @@ export function registerArchiveIpc(ipcMain: Pick<IpcMain, 'handle'>): void {
         },
         actor
       )
+      invalidateArchiveBridgeReadinessCache()
+      return detail
+    }
+  )
+
+  ipcMain.handle(
+    'payroll-archive:confirm-perspective-review',
+    async (_event, pageId: string): Promise<ArchivePageDetail> => {
+      const actor = resolveSessionActor()
+      const { database, unit } = await resolveCurrentArchiveUnit()
+      const cleanPageId = String(pageId ?? '').trim()
+      confirmArchivePagePerspectiveReview(database, unit.unitId, cleanPageId, actor)
+      const detail = getEnrichedArchivePageDetail(database, unit.unitId, cleanPageId, unit.unitKey)
       invalidateArchiveBridgeReadinessCache()
       return detail
     }

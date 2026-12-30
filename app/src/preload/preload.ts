@@ -831,6 +831,10 @@ const salaryApi = {
       rowId: string
     }): Promise<import('@shared/archiveTypes').ArchivePageDetail> =>
       ipcRenderer.invoke('payroll-archive:dismiss-suspected-void', input),
+    confirmPerspectiveReview: (
+      pageId: string
+    ): Promise<import('@shared/archiveTypes').ArchivePageDetail> =>
+      ipcRenderer.invoke('payroll-archive:confirm-perspective-review', pageId),
     getMaskLayout: (
       pageId: string
     ): Promise<import('@shared/archiveTypes').ArchivePageWhitelistMaskLayout | null> =>
